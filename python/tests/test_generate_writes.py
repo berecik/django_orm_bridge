@@ -7,7 +7,7 @@ import pytest
 from django_orm_bridge.export import describe
 from django_orm_bridge.generate import write
 from django_orm_bridge.targets import TargetError, get_target
-from django_orm_bridge.targets.seaorm.writes import constant
+from django_orm_bridge.targets.seaorm.writes import _shown, constant
 from tests.helpers import REPO, cargo, field, model, relation, render, write_native_members
 
 
@@ -22,7 +22,9 @@ def test_write_defaults(crate):
             '        model.name = sea_orm::ActiveValue::Set("The \\"Corner\\" \\\\ Café".to_owned());\n'
             "    }\n") in src
     assert "        model.meta = sea_orm::ActiveValue::Set(serde_json::json!({}));\n" in src
-    assert "        model.opened = sea_orm::ActiveValue::Set(now);\n" in src
+    # auto_now_add: set on insert even over a value given, as Django's pre_save does
+    assert "    if insert {\n        model.opened = sea_orm::ActiveValue::Set(now);\n    }\n" in src
+    assert "model.opened.is_not_set()" not in src
     assert "    model.changed = sea_orm::ActiveValue::Set(now);\n" in src
     user = (crate / "src/generated/auth/user.rs").read_text()
     assert "        model.is_active = sea_orm::ActiveValue::Set(true);\n" in user
@@ -61,6 +63,20 @@ def with_more_defaults():
         {**title, "name": "since", "column": "since", "class": "django.db.models.DateField", "auto_now_add": True},
         {**title, "name": "big", "column": "big", "class": "django.db.models.IntegerField",
          "default": {"kind": "constant", "value": 2 ** 40}},
+        {**title, "name": "blob", "column": "blob", "class": "django.db.models.BinaryField",
+         "default": {"kind": "opaque", "repr": "b'\\x00\\n'"}},
+        {**title, "name": "part", "column": "part", "default": {"kind": "callable", "path": None,
+                                                                "of": "functools.partial"}},
+        {**title, "name": "naive", "column": "naive", "class": "django.db.models.DateTimeField",
+         "default": {"kind": "constant", "type": "datetime", "value": "2000-01-01T00:00:00"}},
+        {**title, "name": "at", "column": "at", "class": "django.db.models.TimeField",
+         "default": {"kind": "constant", "type": "time", "value": "12:30:00.000005"}},
+        {**title, "name": "far", "column": "far", "class": "django.contrib.gis.db.models.PointField",
+         "db_type": "geometry(POINT,4326)",
+         "default": {"kind": "constant", "type": "point", "value": {"x": 1.0, "y": 2.0, "srid": 3857}}},
+        {**title, "name": "line", "column": "line", "class": "django.contrib.gis.db.models.LineStringField",
+         "db_type": "geometry(LINESTRING,4326)",
+         "default": {"kind": "opaque", "repr": "GEOSGeometry('SRID=4326;LINESTRING (0 0, 1 1)')"}},
     ]
     return desc
 
@@ -76,7 +92,27 @@ def test_supported_and_python_only_defaults():
     assert ('        model.tags = sea_orm::ActiveValue::Set(serde_json::json!({"a\\"b": ["\\\\", null, true, 1.5]}));\n'
             ) in src
     assert "        model.items = sea_orm::ActiveValue::Set(serde_json::json!([]));\n" in src
-    assert "        model.since = sea_orm::ActiveValue::Set(django_orm_bridge::today());\n" in src
+    assert "    if insert {\n        model.since = sea_orm::ActiveValue::Set(django_orm_bridge::today());\n" in src
+    assert "        model.at = sea_orm::ActiveValue::Set(Time::from_hms_micro_opt(12, 30, 0, 5).unwrap());\n" in src
+
+
+def test_defaults_without_a_rust_value_are_comments():
+    src = render(with_more_defaults()).always["src/generated/shop/product.rs"]
+    for comment in [
+        "// default b'\\x00\\n' has no Rust value: set this column yourself (blob)",
+        "// default <a functools.partial> is Python-only: set this column yourself (part)",
+        # a naive datetime's instant depends on Django's TIME_ZONE
+        "// default datetime '2000-01-01T00:00:00' has no Rust value of DateTimeWithTimeZone: "
+        "set this column yourself (naive)",
+        # Django would transform a point of another SRID into the column's
+        "// default point {'x': 1.0, 'y': 2.0, 'srid': 3857} has no Rust value of django_orm_bridge::Geometry: "
+        "set this column yourself (far)",
+        "// default GEOSGeometry('SRID=4326;LINESTRING (0 0, 1 1)') has no Rust value: set this column yourself (line)",
+    ]:
+        assert f"    {comment}\n" in src, comment
+    for name in ("blob", "part", "naive", "far", "line"):
+        assert f"model.{name} =" not in src, name
+    assert _shown({"kind": "opaque", "repr": "<A\nB\r>"}) == "<A\\nB\\r>"   # a comment stays on one line
 
 
 @pytest.mark.rust
@@ -194,3 +230,31 @@ def test_constant_defaults(cls, null, value, rust):
     f = {"name": "f", "column": "f", "class": cls, "null": null, "db_type": "numeric(5, 2)", "max_length": None,
          "pk": False, "target_class": None}
     assert constant(SimpleNamespace(label="shop.Product"), f, value) == rust
+
+
+@pytest.mark.parametrize(("cls", "null", "tag", "value", "rust"), [
+    ("django.db.models.DecimalField", False, "decimal", "0.00", '"0.00".parse::<Decimal>().unwrap()'),
+    ("django.db.models.DecimalField", True, "decimal", "1E+2", 'Some("100".parse::<Decimal>().unwrap())'),
+    ("django.db.models.DecimalField", False, "decimal", "NaN", None),
+    ("django.db.models.UUIDField", False, "uuid", "12345678-1234-5678-1234-567812345678",
+     "Uuid::from_u128(0x12345678123456781234567812345678)"),
+    ("django.db.models.CharField", False, "uuid", "12345678-1234-5678-1234-567812345678", None),
+    ("django.db.models.DateField", False, "date", "2000-01-02", "Date::from_ymd_opt(2000, 1, 2).unwrap()"),
+    ("django.db.models.DateTimeField", False, "date", "2000-01-02", None),
+    ("django.db.models.TimeField", False, "time", "01:02:03", "Time::from_hms_micro_opt(1, 2, 3, 0).unwrap()"),
+    ("django.db.models.TimeField", False, "time", "01:02:03+01:00", None),
+    ("django.db.models.DateTimeField", False, "datetime", "2000-01-03T04:05:06.000007+02:00",
+     'DateTimeWithTimeZone::parse_from_rfc3339("2000-01-03T04:05:06.000007+02:00").unwrap()'),
+    ("django.db.models.DateTimeField", False, "datetime", "2000-01-03T04:05:06+00:00:30", None),
+    ("django.db.models.DateTimeField", False, "datetime", "2000-01-03T04:05:06", None),
+    ("django.contrib.gis.db.models.PointField", True, "point", {"x": -0.5, "y": 1e+20, "srid": 4326},
+     "Some(django_orm_bridge::Geometry::point(-0.5, 1e+20, 4326))"),
+    ("django.contrib.gis.db.models.PointField", False, "point", {"x": float("inf"), "y": 0.0, "srid": 4326}, None),
+    ("django.contrib.gis.db.models.PointField", False, "point", {"x": 0.0, "y": 0.0, "srid": None}, None),
+])
+def test_constant_defaults_with_a_type(cls, null, tag, value, rust):
+    f = {"name": "f", "column": "f", "class": cls, "null": null, "db_type": "numeric(5, 2)", "max_length": None,
+         "pk": False, "target_class": None}
+    if "gis" in cls:
+        f["db_type"] = "geography(POINT,4326)"
+    assert constant(SimpleNamespace(label="shop.Product"), f, value, tag) == rust

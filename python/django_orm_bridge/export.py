@@ -1,7 +1,10 @@
 """Describe every installed Django model as one JSON-able dict: the only input of the generators."""
 
+import datetime
+import decimal
 import hashlib
 import json
+import uuid
 
 from django.apps import apps
 from django.conf import settings
@@ -101,18 +104,52 @@ def _column_class(field) -> str | None:
     return class_path(type(target))
 
 
+def _geometry_default(field, value) -> dict:
+    """A GEOS constant: a 2D point as its coordinates and SRID (Django saves a point without an
+    SRID in the field's); any other geometry as opaque, by its EWKT."""
+    from django.contrib.gis.geos import Point
+
+    if isinstance(value, Point) and not value.hasz:
+        srid = value.srid if value.srid is not None else getattr(field, "srid", None)
+        return {"kind": "constant", "type": "point", "value": {"x": value.x, "y": value.y, "srid": srid}}
+    return {"kind": "opaque", "repr": f"GEOSGeometry({value.ewkt!r})"}
+
+
+def _typed(field, value) -> dict | None:
+    """A constant JSON has no value for, as text with its type; None for an unknown one."""
+    if isinstance(value, decimal.Decimal):
+        return {"kind": "constant", "type": "decimal", "value": str(value)}
+    if isinstance(value, uuid.UUID):
+        return {"kind": "constant", "type": "uuid", "value": str(value)}
+    for kind in (datetime.datetime, datetime.date, datetime.time):   # a datetime is a date too
+        if isinstance(value, kind):
+            return {"kind": "constant", "type": kind.__name__, "value": value.isoformat()}
+    if type(value).__module__.startswith("django.contrib.gis.geos."):
+        return _geometry_default(field, value)
+    return None
+
+
 def _default(field, where: str) -> dict:
+    """A field's default: none, a constant (JSON, or text with a type tag), a callable by its dotted
+    path (`path` None when it has none, e.g. a `functools.partial`), or opaque (by its repr)."""
     if not field.has_default():
         return {"kind": "none"}
     value = field.default
     if callable(value):
-        if "<" in value.__qualname__:
+        qualname, module = getattr(value, "__qualname__", None), getattr(value, "__module__", None)
+        if not (isinstance(qualname, str) and isinstance(module, str)):
+            kind = type(value)
+            return {"kind": "callable", "path": None, "of": f"{kind.__module__}.{kind.__qualname__}"}
+        if "<" in qualname:
             raise ExportError(f"{where} has a default that is a lambda or local function; use a named function")
-        return {"kind": "callable", "path": f"{value.__module__}.{value.__qualname__}"}
+        return {"kind": "callable", "path": f"{module}.{qualname}"}
+    typed = _typed(field, value)
+    if typed is not None:
+        return typed
     try:
         json.dumps(value)
-    except TypeError:
-        raise ExportError(f"{where} has a default that is not JSON-serialisable: {value!r}") from None
+    except (TypeError, ValueError):
+        return {"kind": "opaque", "repr": repr(value)}
     return {"kind": "constant", "value": value}
 
 

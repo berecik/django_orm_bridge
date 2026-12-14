@@ -117,9 +117,9 @@ async fn constant_defaults_are_what_django_writes() -> TestResult {
     // alone: those are the first rows; a row inserted from Rust the same way must hold the same values
     let db = connect().await?;
     let django = defaults::Entity::find().order_by_asc(defaults::Column::Id).one(&db).await?.expect("rows.py");
-    let rust = defaults::ActiveModel::default().insert(&db).await?;
+    let rust = defaults::ActiveModel { ..Default::default() }.insert(&db).await?;
     assert_eq!(defaults::Model { id: django.id, ..rust.clone() }, django);
-    assert_eq!(rust.price.to_string(), "0.00");
+    assert_eq!(rust.price, Decimal::new(0, 2));
     assert_eq!(rust.spot, Geometry::point(1.5, -2.25, 4326));
 
     let django = place::Entity::find().order_by_asc(place::Column::Id).one(&db).await?.expect("rows.py");

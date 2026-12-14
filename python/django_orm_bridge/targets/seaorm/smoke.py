@@ -105,9 +105,9 @@ def _block(entity, entities: dict, row: dict[str, str], inserted: set[str]) -> l
     sets, set_fields, left_out = [], [], False
     for n, f in enumerate(entity.desc["fields"], start=1):
         name = types.rust_name(f["name"], label)
-        if f["auto_now"] or (f is pk and "auto_increment = false" not in types.column_attrs(
-                {**f, "model": label})):
-            left_out = True   # Django's write defaults (`before_save`) or the database fill it in
+        generated_key = f is pk and "auto_increment = false" not in types.column_attrs({**f, "model": label})
+        if f["auto_now"] or f["auto_now_add"] or generated_key:
+            left_out = True   # Django's write defaults (`before_save` overwrites these) or the database fill it in
             continue
         r = relations.get(f["column"])
         if r is None:

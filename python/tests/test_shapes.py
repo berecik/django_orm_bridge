@@ -1,13 +1,15 @@
 """The unusual shapes of `tests/example/shapes`: each was a defect in the export or the SeaORM target.
 `tests/test_e2e.py` runs the crate of these models (smoke, parity, clippy) end to end."""
 
+import datetime
 import functools
 import re
 
 import pytest
+from django.contrib.gis.geos import LineString, Point
 from django.db import connection, models
 
-from django_orm_bridge.export import _default, _relation, describe
+from django_orm_bridge.export import ExportError, _default, _relation, describe
 from django_orm_bridge.targets import get_target
 from django_orm_bridge.translate import TranslationError, translate
 from tests.example.shapes.models import Account, Base, Child, Defaults, Place, Token
@@ -51,6 +53,18 @@ def test_other_defaults_are_opaque_or_unknown_callables():
 
     assert default(functools.partial(int, "3")) == {"kind": "callable", "path": None, "of": "functools.partial"}
     assert default(b"\x00") == {"kind": "opaque", "repr": "b'\\x00'"}
+    assert default(LineString((0, 0), (1, 1), srid=4326)) == {
+        "kind": "opaque", "repr": "GEOSGeometry('SRID=4326;LINESTRING (0 0, 1 1)')"}
+    assert default(Point(1, 2, 3, srid=4326))["kind"] == "opaque"   # a Z coordinate: Geometry is 2D
+    assert default(datetime.datetime(2000, 1, 1)) == {"kind": "constant", "type": "datetime",
+                                                      "value": "2000-01-01T00:00:00"}
+    assert default(datetime.time(1, 2, 3, 4)) == {"kind": "constant", "type": "time", "value": "01:02:03.000004"}
+
+
+def test_a_lambda_default_still_stops():
+    with pytest.raises(ExportError, match=r"^x\.Y\.f has a default that is a lambda or local function; "
+                                          r"use a named function$"):
+        _default(models.IntegerField(default=lambda: 1), "x.Y.f")
 
 
 # --- C2: geography columns ------------------------------------------------------------------------

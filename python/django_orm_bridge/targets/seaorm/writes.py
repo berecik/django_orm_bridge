@@ -6,6 +6,7 @@ delete). So every model gets `apply_write_defaults`, which the custom file's `be
 bulk functions that apply it as well, and `delete_cascade`, which follows `on_delete`.
 """
 
+import datetime
 import decimal
 import math
 import uuid
@@ -86,14 +87,73 @@ def _plain(rust: str, value) -> str | None:
     return None
 
 
-def constant(entity, f: dict, value) -> str | None:
-    """A constant default as a Rust value of the field's type, `Option` included; None when it has none."""
+def _point(f: dict, value) -> str | None:
+    """A point default as a `Geometry` of the column; None unless its SRID is the column's (Django
+    would transform it) and its coordinates are finite."""
+    try:
+        _, _, srid = types.geometry_type(f)
+    except TargetError:
+        return None
+    x, y = value.get("x"), value.get("y")
+    if value.get("srid") != int(srid) or not all(isinstance(c, float) and math.isfinite(c) for c in (x, y)):
+        return None
+    return f"django_orm_bridge::Geometry::point({x!r}, {y!r}, {srid})"
+
+
+def _tagged(rust: str, f: dict, tag: str, value) -> str | None:
+    """A constant exported as text with a type tag, as a Rust value of the column type; None when
+    it has none (a naive datetime, whose instant depends on Django's TIME_ZONE, has none)."""
+    if tag in ("decimal", "uuid") and isinstance(value, str):
+        return _plain(rust, value) if rust == {"decimal": "Decimal", "uuid": "Uuid"}[tag] else None
+    if tag == "date" and rust == "Date":
+        d = datetime.date.fromisoformat(value)
+        return f"Date::from_ymd_opt({d.year}, {d.month}, {d.day}).unwrap()"
+    if tag == "time" and rust == "Time":
+        t = datetime.time.fromisoformat(value)
+        if t.tzinfo is not None:
+            return None
+        return f"Time::from_hms_micro_opt({t.hour}, {t.minute}, {t.second}, {t.microsecond}).unwrap()"
+    if tag == "datetime" and rust == "DateTimeWithTimeZone":
+        moment = datetime.datetime.fromisoformat(value)
+        offset = moment.utcoffset()
+        if offset is None or offset.seconds % 60 or offset.microseconds:   # RFC 3339 offsets are whole minutes
+            return None
+        return f"DateTimeWithTimeZone::parse_from_rfc3339({types.rust_string(moment.isoformat())}).unwrap()"
+    if tag == "point" and rust == types.GEOMETRY_RUST and isinstance(value, dict):
+        return _point(f, value)
+    return None
+
+
+def constant(entity, f: dict, value, tag: str | None = None) -> str | None:
+    """A constant default as a Rust value of the field's type, `Option` included; None when it has none.
+    `tag` is the type of a constant exported as text (`decimal`, `uuid`, `date`, `time`, `datetime`, `point`)."""
     if value is None:
         return "None" if f["null"] else None
-    text = _plain(_rust(entity, f), value)
+    rust = _rust(entity, f)
+    text = _plain(rust, value) if tag is None else _tagged(rust, {**f, "model": entity.label}, tag, value)
     if text is None or not f["null"]:
         return text
     return f"Some({text})"
+
+
+def default_value(entity, f: dict) -> str | None:
+    """The Rust value of a field's constant default; None when it has no constant one or no Rust value."""
+    default = f["default"]
+    if default["kind"] != "constant":
+        return None
+    return constant(entity, f, default["value"], default.get("type"))
+
+
+def _shown(default: dict) -> str:
+    """A default as a comment shows it, on one line."""
+    match default["kind"]:
+        case "constant":
+            text = repr(default["value"]) if "type" not in default else f"{default['type']} {default['value']!r}"
+        case "opaque":
+            text = default["repr"]
+        case _:
+            text = default["path"] or f"<a {default['of']}>"
+    return text.replace("\r", "\\r").replace("\n", "\\n")
 
 
 def _optional(f: dict, value: str) -> str:
@@ -104,7 +164,7 @@ def _optional(f: dict, value: str) -> str:
 
 
 def apply_write_defaults(entity) -> str:
-    on_insert, always, comments = [], [], []
+    unset, on_insert, always, comments = [], [], [], []
     for f in entity.desc["fields"]:
         name = types.rust_name(f["name"], entity.label)
         rust = _rust(entity, f)
@@ -115,31 +175,39 @@ def apply_write_defaults(entity) -> str:
                 comments.append(f"// {f['name']} is auto_now on a {rust} column, which has no clock here: "
                                 "set this column yourself")
                 continue
+            # as Django's `pre_save`: auto_now_add overwrites on insert even a value the caller set
             (always if f["auto_now"] else on_insert).append((name, _optional(f, value)))
         elif default["kind"] == "constant":
-            value = constant(entity, f, default["value"])
+            value = default_value(entity, f)
             if value is None:
-                comments.append(f"// default {default['value']!r} has no Rust value of {rust}: "
+                comments.append(f"// default {_shown(default)} has no Rust value of {rust}: "
                                 f"set this column yourself ({f['name']})")
                 continue
-            on_insert.append((name, value))
+            unset.append((name, value))
+        elif default["kind"] == "opaque":
+            comments.append(f"// default {_shown(default)} has no Rust value: set this column yourself ({f['name']})")
         elif default["kind"] == "callable":
             fits, value = _CALLABLES.get(default["path"], (None, None))
             if fits != rust:
-                comments.append(f"// default {default['path']} is Python-only: set this column yourself ({f['name']})")
+                comments.append(f"// default {_shown(default)} is Python-only: set this column yourself ({f['name']})")
                 continue
-            on_insert.append((name, _optional(f, value)))
+            unset.append((name, _optional(f, value)))
     statements = [f"    {c}" for c in comments]
-    if any(value in ("now", "Some(now)") for _, value in on_insert + always):
+    if any(value in ("now", "Some(now)") for _, value in unset + on_insert + always):
         statements.append("    let now = django_orm_bridge::now();")
-    for name, value in on_insert:
+    for name, value in unset:
         statements.append(f"    if insert && model.{name}.is_not_set() {{\n"
                           f"        model.{name} = {SET}({value});\n    }}")
+    if on_insert:
+        statements.append("    if insert {\n" + "".join(f"        model.{name} = {SET}({value});\n"
+                                                    for name, value in on_insert) + "    }")
     statements += [f"    model.{name} = {SET}({value});" for name, value in always]
     doc = ("/// Django's write-time values: on insert, the defaults of the columns left `NotSet` and the\n"
-           "/// `auto_now_add` timestamps; on every save, the `auto_now` timestamps. The custom file's\n"
-           "/// `before_save` calls it, and `insert_many` does for every row.\n")
-    model, insert = "model" if on_insert or always else "_model", "insert" if on_insert else "_insert"
+           "/// `auto_now_add` timestamps (set even over a value given, as Django does); on every save, the\n"
+           "/// `auto_now` timestamps. The custom file's `before_save` calls it, and `insert_many` does for\n"
+           "/// every row.\n")
+    model = "model" if unset or on_insert or always else "_model"
+    insert = "insert" if unset or on_insert else "_insert"
     params = f"{model}: &mut ActiveModel, {insert}: bool"
     if not statements:
         return f"{doc}pub fn apply_write_defaults({params}) {{}}"
@@ -241,7 +309,7 @@ def _on_delete(entity, source, r: dict, values: str) -> list[str]:
             value = "None"
             if r["on_delete"] == "SET_DEFAULT":
                 default = own["default"]
-                value = constant(source, own, default["value"]) if default["kind"] == "constant" else None
+                value = default_value(source, own)
                 if value is None:
                     raise TargetError(f"{where}: on_delete SET_DEFAULT needs a constant default with a Rust value; "
                                       f"{own['name']} has {default}")
