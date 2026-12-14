@@ -1,6 +1,8 @@
 import pytest
+from django.db import models
+from django.db.models import Count
 
-from django_orm_bridge import members_of, shared
+from django_orm_bridge import expression, members_of, shared
 from tests.conftest import make_product, make_shop
 from tests.example.shop.models import Shop
 
@@ -34,3 +36,46 @@ def test_expression_uses_the_annotation_when_loaded_with_it(db, django_assert_nu
 def test_annotation_is_required():
     with pytest.raises(TypeError, match="a return type annotation is required"):
         shared(lambda self: 1)
+
+
+class _Base(models.Model):
+    class Meta:
+        abstract = True
+
+    @property
+    @shared
+    def one(self) -> int:
+        return 1
+
+    @property
+    @shared
+    def two(self) -> int:
+        return 2
+
+    @expression(Count("products"))
+    def total(self) -> int: ...
+
+
+class _Child(_Base):
+    class Meta:
+        abstract = True
+
+    @property
+    @shared
+    def three(self) -> int:
+        return 3
+
+    @property
+    def two(self):
+        return 22
+
+
+def test_members_are_inherited_and_the_subclass_wins():
+    assert [m.name for m in members_of(_Base)] == ["one", "two", "total"]
+    assert [m.name for m in members_of(_Child)] == ["one", "total", "three"]
+
+
+def test_expression_on_an_unsaved_row_says_so():
+    with pytest.raises(AttributeError, match=r"Shop\.product_count needs a saved row"):
+        Shop().product_count
+    assert not hasattr(Shop(), "product_count")

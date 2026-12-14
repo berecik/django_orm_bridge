@@ -49,6 +49,8 @@ class Expression:
             return self
         if self.name in instance.__dict__:
             return instance.__dict__[self.name]
+        if instance.pk is None:
+            raise AttributeError(f"{type(instance).__name__}.{self.name} needs a saved row")
         queryset = type(instance)._default_manager.filter(pk=instance.pk)
         return queryset.annotate(_bridge_value=self.expr).values_list("_bridge_value", flat=True).get()
 
@@ -66,16 +68,25 @@ def expression(expr, *, rust: Rust = "generated"):
     return decorate
 
 
+def _member_of(value) -> Member | None:
+    if isinstance(value, Expression):
+        return value.member
+    if isinstance(value, property):
+        value = value.fget
+    return getattr(value, "__orm_bridge__", None)
+
+
 def members_of(model) -> list[Member]:
-    """The bridge members declared on `model`, in declaration order."""
-    found = []
-    for value in vars(model).values():
-        if isinstance(value, Expression):
-            found.append(value.member)
-        elif isinstance(value, property):
-            member = getattr(value.fget, "__orm_bridge__", None)
-            if member:
-                found.append(member)
-        elif member := getattr(value, "__orm_bridge__", None):
-            found.append(member)
-    return found
+    """The bridge members of `model`, inherited ones included, in declaration order.
+
+    A subclass overrides a base member by name; overriding without a decorator removes it.
+    """
+    found: dict[str, Member | None] = {}
+    for klass in reversed(model.__mro__):
+        for name, value in vars(klass).items():
+            member = _member_of(value)
+            if member is not None:
+                found[name] = member
+            elif name in found:
+                found[name] = None
+    return [m for m in found.values() if m is not None]
