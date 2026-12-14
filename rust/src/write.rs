@@ -93,8 +93,9 @@ impl Deletion {
         self.updates.push(Box::new(write));
     }
 
-    /// A delete of collected rows; the deletes run in the reverse order of collecting, so the
-    /// rows that point to others go first.
+    /// A delete of collected rows; the deletes run in the order recorded. A generated `collect`
+    /// records the deletes of the rows that point to a row before the delete of that row, so
+    /// children go before their parents, as an immediate foreign key needs.
     pub fn delete<F>(&mut self, write: F)
     where
         F: for<'a> FnOnce(&'a DatabaseTransaction) -> WriteFuture<'a> + Send + 'static,
@@ -119,7 +120,7 @@ impl Deletion {
             update(db).await?;
         }
         let mut deleted = 0;
-        for delete in self.deletes.into_iter().rev() {
+        for delete in self.deletes {
             deleted += delete(db).await?;
         }
         Ok(deleted)
