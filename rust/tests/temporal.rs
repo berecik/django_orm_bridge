@@ -122,3 +122,16 @@ fn decimals_write_django_text_at_the_columns_scale() {
         json!({"price": "0.00", "maybe": "1.500"})
     );
 }
+
+#[test]
+fn a_leap_second_is_refused() {
+    for row in [
+        json!({"at": "2016-12-31T23:59:60Z", "maybe": null, "time": "10:00:00", "maybe_time": null}),
+        json!({"at": "2016-12-31T23:59:59+00:00", "maybe": "2016-12-31T23:59:60.5+00:00", "time": "10:00:00", "maybe_time": null}),
+        json!({"at": "2016-12-31T23:59:59+00:00", "maybe": null, "time": "23:59:60", "maybe_time": null}),
+        json!({"at": "2016-12-31T23:59:59+00:00", "maybe": null, "time": "10:00:00", "maybe_time": "23:59:60.000001"}),
+    ] {
+        let error = serde_json::from_value::<Row>(row.clone()).unwrap_err();
+        assert!(error.to_string().contains("leap second"), "{row}: {error}");
+    }
+}

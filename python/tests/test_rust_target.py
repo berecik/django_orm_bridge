@@ -460,3 +460,20 @@ def test_a_nullable_decimal_carries_it_too():
     assert ('#[serde(serialize_with = "django_orm_bridge::serde_decimal::option::serialize::<3, _>", '
             'deserialize_with = "django_orm_bridge::serde_decimal::option::deserialize")]\n'
             '    pub maybe: Option<django_orm_bridge::types::Decimal>,') in text
+
+
+@pytest.mark.parametrize(("serde_with", "expected"), [
+    ("my_crate::money", ['with = "my_crate::money"']),
+    (None, []),
+])
+def test_a_project_decimal_type_takes_its_own_serde_module(settings, t, serde_with, expected):
+    entry = {"rust": "django_orm_bridge::types::Decimal", "attrs": [], "sample": "Default::default()"}
+    if serde_with:
+        entry["serde_with"] = serde_with
+    settings.ORM_BRIDGE = {"TYPES": {"rust": {"django.db.models.DecimalField": entry}}}
+    # a db_type the built-in helper could not read the scale of: not needed here
+    f = {"class": "django.db.models.DecimalField", "null": False, "model": "x.Y", "name": "price",
+         "db_type": "money"}
+    from django_orm_bridge.targets.rust.types import serde_attrs
+
+    assert serde_attrs(f, "price") == expected

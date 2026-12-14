@@ -11,7 +11,7 @@ use crate::types::{DateTime, Time};
 /// The fraction of a second as Python writes it: none, or microseconds (nanoseconds when the
 /// value holds more than Python can).
 fn fraction(nanos: u32) -> String {
-    let nanos = nanos % 1_000_000_000; // a leap second's extra second is not a fraction
+    let nanos = nanos % 1_000_000_000; // a leap second (never read: refused) is not a fraction
     match nanos {
         0 => String::new(),
         n if n.is_multiple_of(1000) => format!(".{:06}", n / 1000),
@@ -55,7 +55,31 @@ pub fn datetime_text(value: &DateTime) -> String {
 
 /// RFC 3339 (`Z` or `+hh:mm`), or an offset with seconds (`-05:50:36`), which Python writes for
 /// an old local mean time and RFC 3339 has no room for.
+/// A leap second (`23:59:60`), which chrono reads as a second's 1_000_000_000th nanosecond and
+/// would write back as `23:59:59`: refused, as Python has none.
+fn no_leap_second(nanos: u32, text: &str) -> Result<(), String> {
+    if nanos >= 1_000_000_000 {
+        Err(format!(
+            "a leap second, which Python has no value for: {text}"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn parse_datetime(text: &str) -> Result<DateTime, String> {
+    let value = parse_datetime_any(text)?;
+    no_leap_second(value.nanosecond(), text)?;
+    Ok(value)
+}
+
+fn parse_time(text: &str) -> Result<Time, String> {
+    let value: Time = text.parse().map_err(|e| format!("{e}: {text}"))?;
+    no_leap_second(value.nanosecond(), text)?;
+    Ok(value)
+}
+
+fn parse_datetime_any(text: &str) -> Result<DateTime, String> {
     let rfc3339 = DateTime::parse_from_rfc3339(text).map_err(|e| format!("{e}: {text}"));
     if rfc3339.is_ok() || text.len() < 9 || !text.is_char_boundary(text.len() - 9) {
         return rfc3339;
@@ -130,9 +154,7 @@ pub mod serde_time {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Time, D::Error> {
-        String::deserialize(deserializer)?
-            .parse()
-            .map_err(serde::de::Error::custom)
+        parse_time(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 
     /// The same for a nullable column: `null` for `None`.
@@ -153,7 +175,7 @@ pub mod serde_time {
             deserializer: D,
         ) -> Result<Option<Time>, D::Error> {
             Option::<String>::deserialize(deserializer)?
-                .map(|text| text.parse().map_err(serde::de::Error::custom))
+                .map(|text| parse_time(&text).map_err(serde::de::Error::custom))
                 .transpose()
         }
     }

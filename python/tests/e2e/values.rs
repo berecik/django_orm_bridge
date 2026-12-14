@@ -18,22 +18,24 @@ use serde_json::Value;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// Compares every row Django wrote for `label` with the row SeaORM reads; the number compared and
-/// the number of datetimes whose text differs in the offset only.
+/// Compares every row Django wrote for `label` (the rows file may hold a row more than once, in
+/// other time zones) with the row SeaORM reads; the number of rows compared and the number of
+/// datetimes whose text differs in the offset only.
 async fn compare<E>(db: &DatabaseConnection, label: &str, django: &[Value]) -> Result<(usize, usize), Box<dyn std::error::Error>>
 where
     E: EntityTrait,
     E::Model: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
 {
-    let read: Vec<E::Model> = E::find().all(db).await?;
-    let read: Vec<Value> = read.iter().map(serde_json::to_value).collect::<Result<_, _>>()?;
-    let (mut rows, mut offsets) = (0, 0);
+    let models: Vec<E::Model> = E::find().all(db).await?;
+    let read: Vec<(Value, &E::Model)> =
+        models.iter().map(|m| Ok((serde_json::to_value(m)?, m))).collect::<Result<_, serde_json::Error>>()?;
+    let (mut rows, mut offsets) = (std::collections::BTreeSet::new(), 0);
     for row in django.iter().filter(|e| e["model"] == label).map(|e| &e["row"]) {
-        let found = read.iter().find(|r| r["id"] == row["id"]).ok_or_else(|| format!("{label} {}: not read", row["id"]))?;
-        // equal as values
+        let (found, seaorm_model) =
+            read.iter().find(|(r, _)| r["id"] == row["id"]).ok_or_else(|| format!("{label} {}: not read", row["id"]))?;
+        // equal as values: the model SeaORM read against the one Django's JSON gives
         let django_model: E::Model = serde_json::from_value(row.clone())?;
-        let seaorm_model: E::Model = serde_json::from_value(found.clone())?;
-        assert_eq!(django_model, seaorm_model, "{label} {}", row["id"]);
+        assert_eq!(&django_model, *seaorm_model, "{label} {}", row["id"]);
         // equal as text, but for a datetime's offset
         for (key, value) in row.as_object().expect("a row is an object") {
             let other = &found[key];
@@ -46,9 +48,9 @@ where
                 _ => panic!("{label} {} {key}: Django {value}, SeaORM {other}", row["id"]),
             }
         }
-        rows += 1;
+        rows.insert(row["id"].to_string());
     }
-    Ok((rows, offsets))
+    Ok((rows.len(), offsets))
 }
 
 #[tokio::test]

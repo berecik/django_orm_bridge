@@ -182,6 +182,8 @@ _TYPES = "django_orm_bridge::types::"
 DATETIME, DATE, TIME, DECIMAL, UUID, JSON, IP = (
     _TYPES + name for name in ("DateTime", "Date", "Time", "Decimal", "Uuid", "Json", "IpNetwork"))
 GEOMETRY_RUST = "django_orm_bridge::Geometry"
+# The support crate's decimal module, whose serializer takes the column's scale.
+SERDE_DECIMAL = "django_orm_bridge::serde_decimal"
 # PostGIS casts both `geometry` and `geography` to and from EWKB `bytea`.
 GEOMETRY_ATTRS = ('column_type = "custom(\\"geometry\\")"', 'select_as = "bytea"', 'save_as = "geometry"')
 GEOGRAPHY_ATTRS = ('column_type = "custom(\\"geography\\")"', 'select_as = "bytea"', 'save_as = "geography"')
@@ -199,7 +201,7 @@ _BUILT_IN = {
     _M + "BooleanField": Entry("bool", (), lambda f, n: "true" if n % 2 else "false"),
     _M + "FloatField": Entry("f64", (), lambda f, n: f"{n}.5"),
     # a string at the column's scale, whatever features other crates enable in rust_decimal
-    _M + "DecimalField": Entry(DECIMAL, (), _decimal, "django_orm_bridge::serde_decimal"),
+    _M + "DecimalField": Entry(DECIMAL, (), _decimal, SERDE_DECIMAL),
     # Django writes a datetime with `+00:00` (chrono's serde: `Z`) and six-digit fractions
     _M + "DateTimeField": Entry(DATETIME, (), _datetime, "django_orm_bridge::serde_datetime"),
     _M + "DateField": Entry(DATE, (), _date),
@@ -290,11 +292,10 @@ def serde_attrs(field: dict, rust_name_: str) -> list[str]:
     the module that writes the JSON form when the type's own impl does not."""
     attrs = [f"rename = {rust_string(field['name'])}"] if rust_name_ != field["name"] else []
     found = entry(field)
-    with_ = found.serde_with
-    if not with_:
+    if not found.serde_with:
         return attrs
-    with_ += "::option" if field["null"] else ""
-    if found.rust == DECIMAL:   # written at the column's scale: `0.00`, as Django writes it
+    with_ = found.serde_with + ("::option" if field["null"] else "")
+    if found.serde_with == SERDE_DECIMAL:   # written at the column's scale: `0.00`, as Django writes it
         attrs += [f"serialize_with = {rust_string(f'{with_}::serialize::<{decimal_places(field)}, _>')}",
                   f"deserialize_with = {rust_string(with_ + '::deserialize')}"]
     else:
