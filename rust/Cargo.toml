@@ -1,0 +1,14 @@
+[package]
+name = "django_orm_bridge"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+geo-types = "0.7.21"
+geozero = { version = "0.15.1", default-features = false, features = ["with-wkb", "with-geo"] }
+# 1.1.x is the newest SeaORM line on sqlx 0.8 (2.x moved to sqlx 0.9); consumers pin sqlx 0.8.6.
+sea-orm = { version = "1.1.20", default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-chrono", "with-json", "with-uuid", "with-ipnetwork"] }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }
