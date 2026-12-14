@@ -4,6 +4,7 @@ from django.db.models import Count
 
 from django_orm_bridge import expression, members_of, shared
 from tests.conftest import make_product, make_shop
+from tests.example.shapes.models import Club, Membership, Person
 from tests.example.shop.models import Shop
 
 
@@ -79,3 +80,17 @@ def test_expression_on_an_unsaved_row_says_so():
     with pytest.raises(AttributeError, match=r"Shop\.product_count needs a saved row"):
         Shop().product_count
     assert not hasattr(Shop(), "product_count")
+
+
+@pytest.mark.parametrize("decorate", [lambda: shared(rust="nativ"), lambda: expression(Count("x"), rust="Native")])
+def test_rust_must_be_generated_or_native(decorate):
+    with pytest.raises(ValueError, match=r'^rust must be "generated" or "native", not \'(nativ|Native)\'$'):
+        decorate()
+
+
+def test_an_expression_reads_rows_its_default_manager_leaves_out(db):
+    # the export compiles the expression on `_base_manager`, and so does reading it
+    hidden = Club.objects.create(name="")
+    assert not Club.objects.filter(pk=hidden.pk).exists()
+    Membership.objects.create(club=hidden, person=Person.objects.create(name="p"))
+    assert hidden.member_count == 1

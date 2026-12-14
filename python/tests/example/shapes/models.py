@@ -15,8 +15,9 @@ from django.contrib.auth.models import AbstractUser, Group, Permission
 from django.contrib.gis.db.models import PointField, PolygonField
 from django.contrib.gis.geos import Point
 from django.db import models
+from django.db.models import Count
 
-from django_orm_bridge import shared
+from django_orm_bridge import expression, shared
 
 
 class Base(models.Model):
@@ -89,8 +90,20 @@ class Person(models.Model):
     clubs = models.ManyToManyField("Club", through="Membership", through_fields=("person", "club"))
 
 
+class Named(models.Manager):
+    """A default manager that leaves rows out: what `@expression` reads must not depend on it."""
+
+    def get_queryset(self):
+        return super().get_queryset().exclude(name="")
+
+
 class Club(models.Model):
     name = models.CharField(max_length=32)
+
+    objects = Named()
+
+    @expression(Count("membership"))
+    def member_count(self) -> int: ...
 
 
 class Membership(models.Model):

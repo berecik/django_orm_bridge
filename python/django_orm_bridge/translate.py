@@ -14,6 +14,8 @@ import types
 import typing
 
 from django.core.exceptions import FieldDoesNotExist
+from django.core.files.storage import FileSystemStorage
+from django.utils.functional import LazyObject, empty
 
 from .fields import class_path
 
@@ -72,6 +74,31 @@ def translate(member, model) -> dict:
     return _Translator(member, model).run()
 
 
+def _where(func) -> tuple[str, int]:
+    """The file and first line of a function, as well as they are known."""
+    code = getattr(func, "__code__", None)
+    path, line = (code.co_filename, code.co_firstlineno) if code else ("<unknown>", 0)
+    try:
+        return inspect.getsourcefile(func) or path, line
+    except TypeError:
+        return path, line
+
+
+def returns_of(member):
+    """The return annotation of a member, evaluated when it is a string (a module with
+    `from __future__ import annotations`, or a quoted annotation); a TranslationError naming the
+    member's file and line when it cannot be evaluated."""
+    annotation = member.returns
+    if not isinstance(annotation, str):
+        return annotation
+    try:
+        return inspect.get_annotations(member.func, eval_str=True)["return"]
+    except Exception as error:
+        path, line = _where(member.func)
+        raise TranslationError(path, line, f"the return annotation {annotation!r} cannot be resolved: "
+                                           f"{type(error).__name__}: {error}") from error
+
+
 def _optional(t):
     return {"optional": t}
 
@@ -115,9 +142,9 @@ def _settle(node, t):
 
 class _Translator:
     def __init__(self, member, model):
-        self.returns = member.returns
         self.model = model
         self.path, self.first_line, self.source = self.read(member.func)
+        self.returns = returns_of(member)
 
     @staticmethod
     def read(func):
@@ -302,7 +329,25 @@ class _Translator:
             if x["op"] != "field":
                 self.unsupported(e)
             self.fail(e.value, f"self.{x['name']} can be empty here; check it first")
+        if fn == "file_url":
+            self.check_storage(e, x["name"])
         return {"op": "attr", "fn": fn, "type": t, "x": x}
+
+    def check_storage(self, e, name):
+        """Refuse `.url` unless the field's storage builds it as the Rust `media_url` does: a plain
+        `FileSystemStorage` on `MEDIA_URL` (its default `location` and `base_url`)."""
+        storage = self.model._meta.get_field(name).storage
+        if isinstance(storage, LazyObject):   # `default_storage`
+            if storage._wrapped is empty:
+                storage._setup()
+            storage = storage._wrapped
+        cls = type(storage)
+        if cls is FileSystemStorage and storage._location is None and storage._base_url is None:
+            return
+        own = " with its own location or base_url" if cls is FileSystemStorage else ""
+        self.fail(e, f"self.{name}.url: the field is stored in {cls.__module__}.{cls.__qualname__}{own}, whose "
+                     "URLs are not translated (only a plain FileSystemStorage on MEDIA_URL is); "
+                     'write the member with rust="native"')
 
     def field(self, e, narrowed):
         name, meta = e.attr, self.model._meta
@@ -310,6 +355,11 @@ class _Translator:
             field = meta.get_field(name)
         except FieldDoesNotExist:
             self.fail(e, f"self.{name} is not a field of {meta.object_name}")
+        owner = getattr(field, "model", None)
+        if owner is not None and owner._meta.concrete_model is not meta.concrete_model:
+            # multi-table inheritance: the column is in the parent's table, not in this entity
+            self.fail(e, f"self.{name} is a field of the parent model {owner._meta.label}; "
+                         "members that reach a parent row are not translated")
         column = field
         if field.is_relation:
             if getattr(field, "attname", None) != name or field.name == name:

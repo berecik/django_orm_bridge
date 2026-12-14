@@ -2,6 +2,7 @@ import re
 from pathlib import Path
 
 import pytest
+from django.core.files.storage import FileSystemStorage, InMemoryStorage
 from django.core.management import CommandError, call_command
 
 from django_orm_bridge.export import describe
@@ -492,3 +493,24 @@ def test_more_refusals():
     assert refusal(str_times_int) == "unsupported construct: BinOp"
     assert refusal(str_modulo) == "unsupported construct: BinOp"
     assert refusal(primary_key_alias) == "self.pk is not a field of Product"
+
+
+@pytest.mark.parametrize(("storage", "shown"), [
+    (InMemoryStorage(), "django.core.files.storage.memory.InMemoryStorage"),
+    (FileSystemStorage(base_url="https://cdn.example/other/"),
+     "django.core.files.storage.filesystem.FileSystemStorage with its own location or base_url"),
+    (FileSystemStorage(location="/elsewhere"),
+     "django.core.files.storage.filesystem.FileSystemStorage with its own location or base_url"),
+])
+def test_a_file_url_is_translated_only_on_the_plain_file_system_storage(monkeypatch, storage, shown):
+    # Rust builds the URL as FileSystemStorage on MEDIA_URL does; any other storage would differ silently
+    monkeypatch.setattr(Shop._meta.get_field("logo"), "storage", storage)
+    with pytest.raises(TranslationError) as e:
+        tree_of(Shop, "picture")
+    assert re.match(rf".*shop/models\.py:\d+: self\.logo\.url: the field is stored in {re.escape(shown)}, whose URLs "
+                    r"are not translated \(only a plain FileSystemStorage on MEDIA_URL is\); "
+                    r'write the member with rust="native"$', str(e.value)), str(e.value)
+
+
+def test_a_file_url_on_the_default_storage_is_translated():
+    assert tree_of(Shop, "picture")["then"]["fn"] == "file_url"
