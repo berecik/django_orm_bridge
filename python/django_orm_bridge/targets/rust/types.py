@@ -188,9 +188,10 @@ _BUILT_IN = {
     _M + "BooleanField": Entry("bool", (), lambda f, n: "true" if n % 2 else "false"),
     _M + "FloatField": Entry("f64", (), lambda f, n: f"{n}.5"),
     _M + "DecimalField": Entry(DECIMAL, (), _decimal),
-    _M + "DateTimeField": Entry(DATETIME, (), _datetime),
+    # Django writes a datetime with `+00:00` (chrono's serde: `Z`) and six-digit fractions
+    _M + "DateTimeField": Entry(DATETIME, (), _datetime, "django_orm_bridge::serde_datetime"),
     _M + "DateField": Entry(DATE, (), _date),
-    _M + "TimeField": Entry(TIME, (), _time),
+    _M + "TimeField": Entry(TIME, (), _time, "django_orm_bridge::serde_time"),
     _M + "UUIDField": Entry(UUID, (), lambda f, n: f"Uuid::from_u128({n})"),
     _M + "JSONField": Entry(JSON, (), _fixed("serde_json::json!({})")),
     _M + "BinaryField": Entry("Vec<u8>", (), lambda f, n: f"{n}u64.to_be_bytes().to_vec()"),

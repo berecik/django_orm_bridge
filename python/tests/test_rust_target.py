@@ -404,3 +404,28 @@ def test_a_crate_without_models_compiles(tmp_path, desc):
         result = cargo(tmp_path, "clippy", "--all-targets", *build, "--", "-D", "warnings", bridge_path=REPO / "rust")
         assert result.returncode == 0, result.stderr
         assert "warning" not in result.stderr, result.stderr
+
+
+def test_every_datetime_and_time_field_writes_django_text(desc, rendered):
+    """chrono's own serde writes `Z` for UTC and three-digit fractions; Django writes `+00:00` and six."""
+    seen = 0
+    for m in desc["models"]:
+        text = rendered[f"src/generated/{_module_path(m)}.rs"]
+        for f in m["fields"]:
+            module = {"django.db.models.DateTimeField": "serde_datetime",
+                      "django.db.models.TimeField": "serde_time"}.get(f["class"])
+            if module is None:
+                continue
+            seen += 1
+            with_ = f"django_orm_bridge::{module}" + ("::option" if f["null"] else "")
+            name = get_target("rust").rust_name(f["name"])
+            assert re.search(rf'#\[serde\((rename = "[^"]*", )?with = "{with_}"\)\]\n    pub {re.escape(name)}: ', text), \
+                (m["name"], f["name"])
+    assert seen >= 6
+
+
+def _module_path(m) -> str:
+    from django_orm_bridge.targets.rust.crate import _module
+
+    label = f"{m['app']}.{m['name']}"
+    return f"{_module(m['app'], label).removeprefix('r#')}/{_module(m['name'], label).removeprefix('r#')}"

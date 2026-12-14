@@ -8,7 +8,8 @@ A generated crate's parity test computes the same members in Rust on the same ro
 The crate's serde test reads every row as its model and writes it back; `rows` writes what it reads,
 `{"model", "row"}` per row (and the exact bits of its float columns, `"floats"`), the row in the
 JSON form of the models: the description's field names,
-dates and times ISO 8601 (a datetime in the current time zone, with its offset), decimals and UUIDs
+dates and times as Python's `isoformat()` writes them (a datetime in the current time zone, with
+its offset: `+00:00`, never `Z`; microseconds only when there are some), decimals and UUIDs
 as text, a geometry as `{"srid": 4326, "wkt": "POINT (19.9354 50.054)"}`, a file as its stored name,
 `null` for None. Text is written as the support crate writes it, so the JSON compares exactly.
 """
@@ -141,28 +142,6 @@ def _wkt(geom) -> str:
     return f"{kind.upper()} ({body})"
 
 
-def _fraction(microsecond: int) -> str:
-    """Fractional seconds as chrono writes them: none, milliseconds or microseconds."""
-    if not microsecond:
-        return ""
-    return f".{microsecond // 1000:03d}" if microsecond % 1000 == 0 else f".{microsecond:06d}"
-
-
-def _time(t: datetime.time) -> str:
-    return f"{t.hour:02d}:{t.minute:02d}:{t.second:02d}{_fraction(t.microsecond)}"
-
-
-def _date(d: datetime.date) -> str:
-    return f"{d.year:04d}-{d.month:02d}-{d.day:02d}"
-
-
-def _offset(offset: datetime.timedelta) -> str:
-    seconds = int(offset.total_seconds())
-    sign, seconds = ("-" if seconds < 0 else "+"), abs(seconds)
-    text = f"{sign}{seconds // 3600:02d}:{seconds // 60 % 60:02d}"
-    return text + (f":{seconds % 60:02d}" if seconds % 60 else "")
-
-
 def row_value(value, where: str):
     """A column's value in the JSON form of the models."""
     if value is None or isinstance(value, (bool, int, str)):
@@ -177,13 +156,10 @@ def row_value(value, where: str):
         return str(value)
     if isinstance(value, datetime.datetime):
         if timezone.is_aware(value):
-            value = timezone.localtime(value)
-            return f"{_date(value)}T{_time(value.time())}{_offset(value.utcoffset())}"
+            return timezone.localtime(value).isoformat()   # `+00:00`, never `Z`
         raise ParityError(f"{where} holds a naive datetime; the JSON form needs an offset (USE_TZ)")
-    if isinstance(value, datetime.date):
-        return _date(value)
-    if isinstance(value, datetime.time):
-        return _time(value)
+    if isinstance(value, (datetime.date, datetime.time)):
+        return value.isoformat()
     if isinstance(value, FieldFile):
         return value.name
     if isinstance(value, (bytes, memoryview)):

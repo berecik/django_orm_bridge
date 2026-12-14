@@ -227,15 +227,16 @@ def test_parity_needs_a_file_to_write():
 @pytest.mark.parametrize(("value", "written"), [
     (datetime.datetime(2026, 12, 14, 10, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=1))),
      "2026-12-14T10:00:00+01:00"),
-    (datetime.datetime(2026, 12, 14, 10, 0, 0, 120000, tzinfo=datetime.UTC), "2026-12-14T10:00:00.120+00:00"),
+    (datetime.datetime(2026, 12, 14, 10, 0, 0, 120000, tzinfo=datetime.UTC), "2026-12-14T10:00:00.120000+00:00"),
+    (datetime.datetime(2026, 12, 14, 20, 23, 7, tzinfo=datetime.UTC), "2026-12-14T20:23:07+00:00"),
     (datetime.datetime(2026, 12, 14, 10, 0, 0, 5, tzinfo=datetime.timezone(-datetime.timedelta(hours=5, minutes=30))),
      "2026-12-14T10:00:00.000005-05:30"),
     (datetime.date(33, 2, 1), "0033-02-01"),
     (datetime.time(4, 5, 6), "04:05:06"),
-    (datetime.time(4, 5, 6, 7000), "04:05:06.007"),
+    (datetime.time(4, 5, 6, 7000), "04:05:06.007000"),
     (datetime.time(4, 5, 6, 7), "04:05:06.000007"),
 ])
-def test_dates_and_times_are_written_as_chrono_writes_them(value, written):
+def test_dates_and_times_are_written_as_django_writes_them(value, written):
     from django.utils import timezone
 
     from django_orm_bridge.parity import row_value

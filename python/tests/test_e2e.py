@@ -50,7 +50,15 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     written = migrated_database.django("orm_bridge", "parity", "--out", str(parity), "--rows", str(rows_file))
     assert written.returncode == 0, written.stderr
     entries = json.loads(parity.read_text(encoding="utf-8"))
-    rows = json.loads(rows_file.read_text(encoding="utf-8"))
+    # the rows once more, in UTC: Django writes `+00:00` there, which chrono's serde would write `Z`;
+    # the serde test reads both sets from one file
+    utc_file = tmp_path / "rows-utc.json"
+    written = migrated_database.django("shell", "-c", (
+        "from django.core.management import call_command\nfrom django.utils import timezone\n"
+        f"with timezone.override('UTC'):\n    call_command('orm_bridge', 'parity', '--rows', {str(utc_file)!r})\n"))
+    assert written.returncode == 0, written.stderr
+    rows = json.loads(rows_file.read_text(encoding="utf-8")) + json.loads(utc_file.read_text(encoding="utf-8"))
+    rows_file.write_text(json.dumps(rows), encoding="utf-8")
     by_model = {}
     for entry in rows:
         by_model.setdefault(entry["model"], []).append(entry["row"])
@@ -62,6 +70,10 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert {(0.1, None), (0.1 + 0.2, 1e-7), (-123.456, 3.0)} <= readings, readings
     assert {r["price"] for r in by_model["shapes.Defaults"]} == {"0.00"}
     assert any(not r["opened"].endswith("+00:00") for r in by_model["shop.Shop"])
+    assert any(r["opened"].endswith("+00:00") for r in by_model["shop.Shop"])
+    # a datetime without microseconds, written without a fraction, and one with
+    assert {r["moment"] for r in by_model["shapes.Defaults"]} >= {"2000-01-03T04:05:06+00:00"}
+    assert any("." in r["opened"] for r in by_model["shop.Shop"])
     assert {r["type"] for r in by_model["shapes.Place"]} >= {"city", None}
     assert any(r["last_ip"] == "192.168.0.1" for r in by_model["shop.Shop"])
     # shops: lon, lat, picture; products: label, tier; shapes: 3 Base rows (two of them under a Child)

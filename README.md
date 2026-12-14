@@ -138,7 +138,7 @@ not `r#type`; a relation as its column, `shop_id`) and:
 |---|---|
 | integers, `FloatField`, `BooleanField`, text | a number, a boolean, a string |
 | `DecimalField` | a string, its scale kept (`"0.00"`) |
-| `DateTimeField` | ISO 8601 with its offset (`"2026-12-14T10:00:00.120+01:00"`) |
+| `DateTimeField` | ISO 8601 with a numeric offset, `+00:00` for UTC (`"2026-12-14T10:00:00.120000+01:00"`, `"2026-12-14T20:23:07+00:00"`) |
 | `DateField` / `TimeField` | `"2026-12-14"` / `"10:00:00.000005"` |
 | `UUIDField` | a string |
 | `JSONField` | the value itself |
@@ -148,9 +148,12 @@ not `r#type`; a relation as its column, `shop_id`) and:
 | geometry | `{"srid": 4326, "wkt": "POINT (19.9354 50.054)"}` |
 | None | `null` |
 
-Fractions of a second are written as chrono writes them (none, 3 or 6 digits); `parity --rows`
-writes the same text, so a row of Django's JSON reads into the struct and writes back unchanged
-(`tests/serde.rs`).
+Datetimes and times are written as Python's `isoformat()` writes them: microseconds as six
+digits when there are some, none when there are not, and a datetime's offset as `+hh:mm`, never
+`Z` (chrono's own serde would write `Z` and three-digit fractions, so the generated fields use
+`django_orm_bridge::serde_datetime` and `serde_time`; reading accepts `Z` and any fraction).
+`parity --rows` writes the same text, so a row of Django's JSON reads into the struct and writes
+back unchanged (`tests/serde.rs`).
 
 ### Building for WebAssembly
 

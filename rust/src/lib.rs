@@ -10,6 +10,7 @@ mod pyfmt;
 mod pyops;
 mod schema;
 pub mod serde_ip;
+mod serde_temporal;
 pub mod settings;
 pub mod types;
 #[cfg(feature = "seaorm")]
@@ -22,5 +23,6 @@ pub use pyops::{PyDivMod, py_floordiv, py_mod, py_strip};
 pub use schema::SchemaVersion;
 #[cfg(feature = "seaorm")]
 pub use schema::ensure_schema;
+pub use serde_temporal::{datetime_text, serde_datetime, serde_time};
 #[cfg(feature = "seaorm")]
 pub use write::{CollectFuture, Deletion, WriteFuture, now, time_now, today, uuid4};
