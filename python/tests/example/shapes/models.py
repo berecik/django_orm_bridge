@@ -151,3 +151,9 @@ class Area(models.Model):
 class Mod(models.Model):
     """A model whose module would be `mod`, the name of a module's own file."""
     name = models.CharField(max_length=32, default="")
+
+
+class Reading(models.Model):
+    """Floats in a column: their JSON form must carry every double exactly."""
+    value = models.FloatField()
+    maybe = models.FloatField(null=True)

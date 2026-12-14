@@ -8,7 +8,7 @@ from django.db import models
 from django_orm_bridge.export import describe
 from django_orm_bridge.targets import TargetError, get_target
 from django_orm_bridge.targets.rust.types import UnmappedField
-from tests.helpers import BRIDGE, field, render
+from tests.helpers import BRIDGE, REPO, cargo, field, render
 
 
 class MyDuration(models.DurationField):
@@ -280,6 +280,10 @@ def test_cargo_features(rendered):
     assert cargo["dependencies"]["sea-orm"]["optional"] is True
 
 
+def test_the_only_dev_dependency_is_the_test_runtime(rendered):
+    assert list(tomllib.loads(rendered["Cargo.toml"])["dev-dependencies"]) == ["tokio"]
+
+
 def test_cargo_names_the_support_crate_without_features(rendered):
     cargo = tomllib.loads(rendered["Cargo.toml"])
     assert cargo["dependencies"]["django_orm_bridge"] == tomllib.loads(f"x = {BRIDGE}")["x"]
@@ -292,10 +296,37 @@ def test_a_bridge_crate_with_features_is_kept_as_given(desc):
     assert cargo["dependencies"]["django_orm_bridge"] == {"path": "/x", "features": ["seaorm"]}
 
 
-@pytest.mark.parametrize("bridge", ['"1.0"', "{ path = ", "path = 'x'"])
-def test_a_bridge_crate_that_is_not_an_inline_table_stops(desc, bridge):
-    with pytest.raises(TargetError, match=r"^--bridge-crate must be a TOML inline table"):
+@pytest.mark.parametrize("bridge", [
+    "{ path = ", "path = 'x'", "1", "[1]", '{ path = "x" }\n[features]', '{ path = "x" }\nseaorm = []',
+    '{ path = "x" } # x\r', '{ path = "x" }\ny = 1',
+])
+def test_a_bridge_crate_that_is_not_one_toml_value_stops(desc, bridge):
+    with pytest.raises(TargetError, match=r"^--bridge-crate must be one line holding a TOML inline table or a "
+                                          r"version string"):
         get_target("rust").render(desc, crate_name="x", bridge_crate=bridge)
+
+
+def test_a_bridge_crate_that_is_a_version_string(desc):
+    rendered = get_target("rust").render(desc, crate_name="x", bridge_crate='"0.1.0"')
+    assert tomllib.loads(rendered.once["Cargo.toml"])["dependencies"]["django_orm_bridge"] == "0.1.0"
+    assert rendered.warnings == []
+
+
+def test_the_command_rejects_a_bridge_crate_of_two_lines(tmp_path):
+    with pytest.raises(CommandError, match=r"^--bridge-crate must be one line"):
+        call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path),
+                     "--bridge-crate", '{ path = "x" }\n[workspace]')
+    assert not (tmp_path / "Cargo.toml").exists()
+
+
+def test_a_bridge_crate_that_enables_seaorm_warns(tmp_path, capsys):
+    call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path),
+                 "--bridge-crate", '{ path = "x", features = ["seaorm"] }')
+    err = capsys.readouterr().err
+    assert "warning: --bridge-crate enables the support crate's feature seaorm: the crate's default build is " \
+           "then not database-free" in err
+    call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path / "b"), "--bridge-crate", BRIDGE)
+    assert "warning" not in capsys.readouterr().err
 
 
 def test_seaorm_items_are_behind_the_feature(rendered):
@@ -356,3 +387,16 @@ def test_seaorm_is_still_a_target_name(desc):
 def test_project_types_under_seaorm_are_still_read(settings, t):
     settings.ORM_BRIDGE = {"TYPES": {"seaorm": {"django.db.models.DurationField": {"rust": "i64", "attrs": [], "sample": "1"}}}}
     assert t.rust_type({"class": "django.db.models.DurationField", "null": False}) == "i64"
+
+
+@pytest.mark.rust
+def test_a_crate_without_models_compiles(tmp_path, desc):
+    from django_orm_bridge.generate import write
+
+    rendered = render({**desc, "models": []})
+    assert "// the crate has no model" in rendered.always["tests/serde.rs"]
+    write(rendered, tmp_path)
+    for build in ((), ("--features", "seaorm")):
+        result = cargo(tmp_path, "clippy", "--all-targets", *build, "--", "-D", "warnings", bridge_path=REPO / "rust")
+        assert result.returncode == 0, result.stderr
+        assert "warning" not in result.stderr, result.stderr

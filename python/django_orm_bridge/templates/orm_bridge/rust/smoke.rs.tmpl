@@ -8,9 +8,9 @@
 //! the generated `delete_cascade`, and leaves every other row alone. It runs in a transaction that
 //! it rolls back, so a failing run leaves no rows behind either.
 
-use {{ crate }} as models;
-use sea_orm::entity::prelude::*;
-use sea_orm::{ActiveValue::Set, Database, TransactionTrait};
+{% if inserts %}use {{ crate }} as models;
+{% endif %}use sea_orm::entity::prelude::*;
+use sea_orm::{{% if inserts %}ActiveValue::Set, {% endif %}Database, TransactionTrait};
 
 #[tokio::test]
 async fn every_model_inserts_reads_updates_and_deletes() -> Result<(), Box<dyn std::error::Error>> {

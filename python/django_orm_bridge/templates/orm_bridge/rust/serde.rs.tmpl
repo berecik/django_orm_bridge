@@ -5,7 +5,7 @@
 //! run this test with `BRIDGE_ROWS_FILE=FILE`. Without it the test is skipped. A file with entries
 //! must compare one.
 
-use {{ crate }} as models;
+{% if arms %}use {{ crate }} as models;
 use serde_json::Value;
 
 /// The row read as `M` and written back.
@@ -45,3 +45,21 @@ fn every_row_reads_and_writes_the_same_json() -> Result<(), Box<dyn std::error::
     assert!(entries.is_empty() || compared > 0, "serde: none of the {} entries was compared", entries.len());
     Ok(())
 }
+{% else %}use serde_json::Value;
+
+#[test]
+fn every_row_reads_and_writes_the_same_json() -> Result<(), Box<dyn std::error::Error>> {
+    let Ok(path) = std::env::var("BRIDGE_ROWS_FILE") else {
+        println!("serde: skipped (BRIDGE_ROWS_FILE is not set)");
+        return Ok(());
+    };
+    // the crate has no model, so the file names none the crate has
+    let entries: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+    if let Some(entry) = entries.first() {
+        let label = entry["model"].as_str().unwrap_or("?");
+        return Err(format!("{label}: the crate has no model of that label").into());
+    }
+    println!("serde: compared 0 rows");
+    Ok(())
+}
+{% endif %}

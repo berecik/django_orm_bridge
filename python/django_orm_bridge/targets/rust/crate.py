@@ -452,17 +452,27 @@ class _Files:
         self.always, self.once = _Paths(self), _Paths(self)
 
 
-def _bridge_crate(bridge_crate: str) -> str:
-    """The support crate's dependency as given, once it reads as a TOML inline table. It is written
-    as it is: the crate's own `seaorm` feature turns on the support crate's."""
-    try:
-        table = tomllib.loads(f"django_orm_bridge = {bridge_crate}")["django_orm_bridge"]
-    except tomllib.TOMLDecodeError as error:
-        table = error
-    if not isinstance(table, dict):
-        raise TargetError(f"--bridge-crate must be a TOML inline table, e.g. '{{ path = \"../rust\" }}'; "
-                          f"got {bridge_crate}")
-    return bridge_crate.strip()
+def _bridge_crate(bridge_crate: str) -> tuple[str, list[str]]:
+    """The support crate's dependency as given, once it reads as one TOML value: an inline table or a
+    version string. It is written as it is: the crate's own `seaorm` feature turns on the support
+    crate's. Also the warnings about it: a value that enables `seaorm` itself."""
+    value = bridge_crate.strip()
+    parsed = None
+    if "\n" not in bridge_crate and "\r" not in bridge_crate:
+        try:
+            parsed = tomllib.loads(f"django_orm_bridge = {value}")
+        except tomllib.TOMLDecodeError:
+            pass
+    if parsed is None or list(parsed) != ["django_orm_bridge"] \
+            or not isinstance(parsed["django_orm_bridge"], (dict, str)):
+        raise TargetError(f"--bridge-crate must be one line holding a TOML inline table or a version string, "
+                          f"e.g. '{{ path = \"../rust\" }}'; got {bridge_crate!r}")
+    table = parsed["django_orm_bridge"]
+    warnings = []
+    if isinstance(table, dict) and "seaorm" in (table.get("features") or []):
+        warnings.append("--bridge-crate enables the support crate's feature seaorm: the crate's default build "
+                        "is then not database-free (its own feature seaorm turns it on when needed)")
+    return value, warnings
 
 
 def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
@@ -474,12 +484,13 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
         apps[entity.app].append(entity)
     apps = {app: sorted(models, key=lambda e: e.module) for app, models in sorted(apps.items())}
 
+    bridge, warnings = _bridge_crate(bridge_crate)
     rendered = _Files()
     rendered.once["Cargo.toml"] = _render("Cargo.toml", {
         "header": "#" + HEADER_ONCE.removeprefix("//"),
         "name": json.dumps(crate_name),
         "rust_version": json.dumps(RUST_VERSION),
-        "bridge_crate": _bridge_crate(bridge_crate),
+        "bridge_crate": bridge,
         "sea_orm_version": json.dumps(SEA_ORM_VERSION),
         "sea_orm_features": json.dumps(SEA_ORM_FEATURES, separators=(", ", ": ")),
     })
@@ -511,4 +522,4 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
     rendered.always[f"{TESTS_DIR}/serde.rs"] = _render("serde.rs", {
         "header": HEADER_GENERATED, "crate": crate, "arms": serde.arms(entities),
     })
-    return Rendered(always=dict(rendered.always), once=dict(rendered.once))
+    return Rendered(always=dict(rendered.always), once=dict(rendered.once), warnings=warnings)

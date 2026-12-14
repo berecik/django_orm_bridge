@@ -27,6 +27,7 @@ class NotGenerated(Exception):
 class Rendered:
     always: dict[str, str] = field(default_factory=dict)   # relative path -> content, rewritten every run
     once: dict[str, str] = field(default_factory=dict)     # relative path -> content, written when absent
+    warnings: list[str] = field(default_factory=list)      # what the command prints on stderr
 
 
 def _put(path: Path, text: str) -> None:

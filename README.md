@@ -58,8 +58,9 @@ python manage.py orm_bridge parity --out parity.json --rows rows.json
 which name the crate, with the name it was created with; a `Cargo.toml` that names no package
 stops: `<out>/Cargo.toml names no package; pass --crate-name`) and `--bridge-crate` (the Cargo dependency on the support crate, default
 `{ git = "https://github.com/berecik/django_orm_bridge.git", tag = "v0.1.0" }`;
-pass a `path` or a `branch` to use another copy; it is written as given, and must be a TOML inline
-table).
+pass a `path` or a `branch` to use another copy; it is written as given, and must be one line
+holding a TOML inline table or a version string; one that enables the support crate's `seaorm`
+feature itself gets a warning on stderr, as the crate's default build is then not database-free).
 With `--check` it writes nothing and exits 1 listing `not generated: <file>`, `differs: <file>`,
 `missing: <file>` and `stale: <file>` (a generated file a write would delete). Run it in CI next
 to `makemigrations --check`.
@@ -107,7 +108,9 @@ pub struct Model {
 
 The generated `Cargo.toml` has `[features] default = []` and
 `seaorm = ["dep:sea-orm", "django_orm_bridge/seaorm"]`, with `sea-orm` optional: the default build
-has no SeaORM, SQLx or Tokio, and builds for `wasm32-unknown-unknown`. Everything that names
+has no SeaORM, SQLx or Tokio, and builds for `wasm32-unknown-unknown`. Its one dev-dependency,
+`tokio` (the runtime of the smoke and parity tests), is built by a plain `cargo test` as well:
+Cargo has no optional dev-dependencies. A library build never builds it. Everything that names
 SeaORM (the relations, `Related`, the write and delete functions, `<name>_expr()`) is behind
 `#[cfg(feature = "seaorm")]`; the shared members (`<Model>Shared`, `Generated`) and
 `SCHEMA_VERSION` are plain. The JSON form of a model: the Django field names (`type`, not
@@ -385,7 +388,8 @@ by app and name).
 
 - **`tests/serde.rs`** reads every row of `manage.py orm_bridge parity --rows rows.json` as its
   model and writes it back, comparing the JSON exactly: `BRIDGE_ROWS_FILE=rows.json cargo test
-  --test serde`. A datetime is written in Django's current time zone. It fails on a model the
+  --test serde`. A datetime is written in Django's current time zone; a naive one (`USE_TZ =
+  False`) stops `parity --rows`, as the JSON form needs an offset. It fails on a model the
   crate does not have, on a row that differs or does not read, and on a file with entries none of
   which it compared. Without `BRIDGE_ROWS_FILE` it is skipped.
 

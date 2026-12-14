@@ -41,6 +41,8 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     # off UTC, a keyword field, None, a geometry, an address
     assert any(r["location"]["wkt"] == "POINT (21.0122 52.2297)" for r in by_model["shop.Shop"])
     assert any(r["meta"].get("rating") == 0.1 for r in by_model["shop.Shop"])
+    readings = {(r["value"], r["maybe"]) for r in by_model["shapes.Reading"]}
+    assert {(0.1, None), (0.1 + 0.2, 1e-7), (-123.456, 3.0)} <= readings, readings
     assert {r["price"] for r in by_model["shapes.Defaults"]} == {"0.00"}
     assert any(not r["opened"].endswith("+00:00") for r in by_model["shop.Shop"])
     assert {r["type"] for r in by_model["shapes.Place"]} >= {"city", None}
@@ -118,6 +120,8 @@ def test_the_models_read_and_write_their_rows_without_a_database(crate, migrated
     assert result.returncode == 0, result.stdout + result.stderr
     assert "warning" not in result.stderr, result.stderr
     assert f"serde: compared {len(entries)} rows" in result.stdout, result.stdout
+    # the library's dependencies: no database crate. (The dev-dependency tokio, which the smoke and
+    # parity tests need, is built by this `cargo test` too: Cargo has no optional dev-dependencies.)
     tree = cargo(crate, "tree", "-e", "normal", bridge_path=REPO / "rust")
     assert tree.returncode == 0 and "django_orm_bridge" in tree.stdout, tree.stderr
     for name in ("sea-orm", "sqlx", "tokio"):

@@ -176,7 +176,7 @@ def row_value(value, where: str):
         if timezone.is_aware(value):
             value = timezone.localtime(value)
             return f"{_date(value)}T{_time(value.time())}{_offset(value.utcoffset())}"
-        return f"{_date(value)}T{_time(value.time())}"
+        raise ParityError(f"{where} holds a naive datetime; the JSON form needs an offset (USE_TZ)")
     if isinstance(value, datetime.date):
         return _date(value)
     if isinstance(value, datetime.time):

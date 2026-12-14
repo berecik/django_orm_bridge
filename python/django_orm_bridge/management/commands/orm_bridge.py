@@ -67,6 +67,8 @@ class Command(BaseCommand):
             rendered = get_target(target).render(describe(database), crate_name=crate_name, bridge_crate=bridge_crate)
         except (ExportError, TargetError) as error:
             raise CommandError(str(error)) from error
+        for warning in rendered.warnings:
+            self.stderr.write(f"warning: {warning}")
         if check:
             lines = generate.check(rendered, out)
             if lines:

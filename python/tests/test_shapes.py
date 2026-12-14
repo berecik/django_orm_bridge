@@ -155,7 +155,8 @@ def desc():
 def test_the_app_is_exported(desc):
     names = {m["name"] for m in desc["models"] if m["app"] == "shapes"}
     assert names == {"Account", "Account_groups", "Account_user_permissions", "Area", "Base", "Child", "Club",
-                     "Defaults", "Membership", "Mod", "Person", "Person_friends", "Place", "Profile", "Token"}
+                     "Defaults", "Membership", "Mod", "Person", "Person_friends", "Place", "Profile", "Reading",
+                     "Token"}
     assert relation(desc, "shapes.Token", "owner")["to"] == "shapes.Account"
     assert field(desc, "shapes.Place", "location")["db_type"] == "geography(POINT,4326)"
     assert [m["name"] for m in model(desc, "shapes.Child")["members"]] == ["shout", "whisper"]

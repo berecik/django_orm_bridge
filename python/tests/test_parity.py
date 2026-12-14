@@ -254,3 +254,19 @@ def test_a_row_float_json_has_no_number_for_stops(value):
 
     with pytest.raises(ParityError, match=r"^shop\.X\.f: .* has no JSON number$"):
         row_value(value, "shop.X.f")
+
+
+def test_a_naive_datetime_stops():
+    from django_orm_bridge.parity import row_value
+
+    with pytest.raises(ParityError, match=r"^shop\.Shop\.opened holds a naive datetime; the JSON form needs an "
+                                          r"offset \(USE_TZ\)$"):
+        row_value(datetime.datetime(2026, 12, 14, 10, 0), "shop.Shop.opened")
+
+
+def test_rows_without_use_tz_stop(tmp_path, settings):
+    make_shop()
+    settings.USE_TZ = False
+    with pytest.raises(CommandError, match=r"^shop\.Shop\.opened holds a naive datetime; the JSON form needs an "
+                                           r"offset \(USE_TZ\)$"):
+        rows(tmp_path)
