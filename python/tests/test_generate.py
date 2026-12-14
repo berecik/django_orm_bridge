@@ -290,7 +290,7 @@ def test_crate_name_and_default_bridge_crate(tmp_path):
     ours = tomllib.loads((tmp_path / "Cargo.toml").read_text())
     assert ours["package"]["name"] == "shop_db"
     assert ours["dependencies"]["django_orm_bridge"] == {
-        "git": "https://github.com/berecik/django_orm_bridge.git", "tag": "v0.1.0"}
+        "git": "https://github.com/berecik/django_orm_bridge.git", "tag": "v0.2.0"}
 
 
 def test_orphans_and_check_api(tmp_path):

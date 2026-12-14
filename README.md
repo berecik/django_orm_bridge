@@ -1,9 +1,17 @@
 # django_orm_bridge
 
 Code for other ORMs, generated from Django models. Today there is one target, `rust`: a crate
-with one serialisable struct per model, which builds without a database (and for
-`wasm32-unknown-unknown`), and is a [SeaORM](https://www.sea-ql.org/SeaORM/) entity with the crate's
-`seaorm` feature.
+with one struct per Django model, in two builds.
+
+- **Plain** (the default): the models as serialisable data (serde, in the JSON form below), their
+  `@shared` members, the SQL of their `@expression` members as constants, and the migrations they
+  were generated from. No database crate: it builds for `wasm32-unknown-unknown`, so the same
+  models serve a browser or any other Rust that only reads and writes JSON.
+- **`seaorm`** (the crate's feature): the same structs are also
+  [SeaORM](https://www.sea-ql.org/SeaORM/) entities, with relations, Django's write-time defaults,
+  `on_delete` and the schema check against the database.
+
+Under both lies the support crate `django_orm_bridge` (`rust/`), with the same two builds.
 
 **The rule it enforces: Django is the only schema authority.** Tables, columns, keys and
 migrations are defined by Django models and Django migrations, nowhere else. The Rust crate is
@@ -32,7 +40,7 @@ The public repository is [github.com/berecik/django_orm_bridge](https://github.c
 The Python package lives in `python/`, the Rust support crate in `rust/`.
 
 ```sh
-uv add "django-orm-bridge @ git+https://github.com/berecik/django_orm_bridge.git@v0.1.0#subdirectory=python"
+uv add "django-orm-bridge @ git+https://github.com/berecik/django_orm_bridge.git@v0.2.0#subdirectory=python"
 ```
 
 Add `"django_orm_bridge"` to `INSTALLED_APPS`. The management command `orm_bridge` has three
@@ -44,7 +52,7 @@ actions; each takes `--database` (default `default`), the connection used to com
 python manage.py orm_bridge export --output models.json
 python manage.py orm_bridge export --output models.json --check   # exit 1 with a diff if it differs
 
-# the crate of a target (`seaorm`, the target's former name, is still accepted)
+# the crate of a target
 python manage.py orm_bridge generate --target rust --out ../models_rs
 python manage.py orm_bridge generate --target rust --out ../models_rs --check
 
@@ -57,13 +65,17 @@ python manage.py orm_bridge parity --out parity.json --rows rows.json
 `<out>/Cargo.toml`, or `django_models` for a new crate, so `--check` compares the generated tests,
 which name the crate, with the name it was created with; a `Cargo.toml` that names no package
 stops: `<out>/Cargo.toml names no package; pass --crate-name`) and `--bridge-crate` (the Cargo dependency on the support crate, default
-`{ git = "https://github.com/berecik/django_orm_bridge.git", tag = "v0.1.0" }`;
+`{ git = "https://github.com/berecik/django_orm_bridge.git", tag = "v0.2.0" }`;
 pass a `path` or a `branch` to use another copy; it is written as given, and must be one line
 holding a TOML inline table or a version string; one that enables the support crate's `seaorm`
 feature itself gets a warning on stderr, as the crate's default build is then not database-free).
-With `--check` it writes nothing and exits 1 listing `not generated: <file>`, `differs: <file>`,
-`missing: <file>` and `stale: <file>` (a generated file a write would delete). Run it in CI next
-to `makemigrations --check`.
+With `--check` it writes nothing and exits 1 listing (on stderr) `not generated: <file>`,
+`differs: <file>`, `missing: <file>`, `stale: <file>` (a generated file a write would delete) and
+what an existing `Cargo.toml` lacks (see "Upgrading from 0.1"). Run it in CI next to
+`makemigrations --check`.
+
+`--target seaorm`, the target's name in 0.1, still works and says
+`the target "seaorm" is now "rust" (SeaORM is its feature "seaorm"); this name goes away in 0.3`.
 
 The description is the same on every supported Python: a member's union annotation is written
 `X | None` (`Optional[X]` included), so `export --check` does not depend on the Python version.
@@ -108,15 +120,48 @@ pub struct Model {
 
 The generated `Cargo.toml` has `[features] default = []` and
 `seaorm = ["dep:sea-orm", "django_orm_bridge/seaorm"]`, with `sea-orm` optional: the default build
-has no SeaORM, SQLx or Tokio, and builds for `wasm32-unknown-unknown`. Its one dev-dependency,
-`tokio` (the runtime of the smoke and parity tests), is built by a plain `cargo test` as well:
-Cargo has no optional dev-dependencies. A library build never builds it. Everything that names
-SeaORM (the relations, `Related`, the write and delete functions, `<name>_expr()`) is behind
-`#[cfg(feature = "seaorm")]`; the shared members (`<Model>Shared`, `Generated`) and
-`SCHEMA_VERSION` are plain. The JSON form of a model: the Django field names (`type`, not
-`r#type`; a relation's column as `shop_id`), dates and datetimes ISO 8601 with their offset,
-decimals and UUIDs as strings, an IP address as Django holds it (`192.168.0.1`), a geometry as
-`{"srid": 4326, "wkt": "POINT (19.9354 50.054)"}`, a file as its stored name, `null` for None.
+has no SeaORM, SQLx or Tokio. Everything that names SeaORM (the relations, `Related`, the write
+and delete functions, `<name>_expr()`) is behind `#[cfg(feature = "seaorm")]`; the shared members
+(`<Model>Shared`, `Generated`), the `<NAME>_SQL` constants and `SCHEMA_VERSION` are plain. Its one
+dev-dependency, `tokio` (the runtime of the smoke and parity tests), is built by a plain
+`cargo test` as well, as Cargo has no optional dev-dependencies; a library build, the WASM one
+included, never builds it. A crate that uses the models with a database asks for the feature:
+
+```toml
+django_models = { path = "../models_rs", features = ["seaorm"] }
+```
+
+**The JSON form of a model** (serde, in both builds) is the description's field names (`type`,
+not `r#type`; a relation as its column, `shop_id`) and:
+
+| Field kind | JSON |
+|---|---|
+| integers, `FloatField`, `BooleanField`, text | a number, a boolean, a string |
+| `DecimalField` | a string, its scale kept (`"0.00"`) |
+| `DateTimeField` | ISO 8601 with its offset (`"2026-12-14T10:00:00.120+01:00"`) |
+| `DateField` / `TimeField` | `"2026-12-14"` / `"10:00:00.000005"` |
+| `UUIDField` | a string |
+| `JSONField` | the value itself |
+| `BinaryField` | an array of bytes |
+| `GenericIPAddressField` | the address, as Django holds it (`"192.168.0.1"`) |
+| `FileField`, `ImageField` | the stored name |
+| geometry | `{"srid": 4326, "wkt": "POINT (19.9354 50.054)"}` |
+| None | `null` |
+
+Fractions of a second are written as chrono writes them (none, 3 or 6 digits); `parity --rows`
+writes the same text, so a row of Django's JSON reads into the struct and writes back unchanged
+(`tests/serde.rs`).
+
+### Building for WebAssembly
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo check --target wasm32-unknown-unknown      # the plain build: no feature
+```
+
+The support crate's plain build pulls in chrono, rust_decimal, uuid (with `js` on wasm32),
+ipnetwork, geo-types, geozero (WKT and WKB only), serde, serde_json and thiserror; nothing that needs a socket, a clock or
+threads. The `seaorm` feature does not build for wasm32.
 
 A model or app whose Rust module would be `mod` (a model named `Mod`) gets the module `mod_`
 (`src/generated/<app>/mod_.rs`, `models::<app>::mod_`): the file `mod.rs` is the enclosing module's
@@ -152,22 +197,55 @@ impl sea_orm::ActiveModelBehavior for super::ActiveModel {
   `super::Generated(self).tier()`.
 - **Write a native member** (`rust="native"`, below) in the same block: the trait requires it.
 - **Add your own write logic** to `before_save` (or other `ActiveModelBehavior` hooks), keeping the
-  `apply_write_defaults(&mut self, insert);` call.
-- **A custom file created before write defaults existed** lacks them: add `apply_write_defaults` to
-  its `use super::{...}` line and make the body of `before_save` call
-  `apply_write_defaults(&mut self, insert);` before `Ok(self)`, as above. Without it, Rust inserts
-  get none of Django's defaults or `auto_now` values.
-- **A `Cargo.toml` created before the supported versions were declared** lacks
-  `rust-version = "1.94"` under `[package]`; add it to get Cargo's choice of dependencies that build
-  on that release.
-- **A custom file or `Cargo.toml` created before the `seaorm` feature existed** names SeaORM
-  unconditionally: put `#[cfg(feature = "seaorm")]` on its `use sea_orm...` lines and its
-  `ActiveModelBehavior` impl (or start from the file above), and give `Cargo.toml` the
-  `[features]` table above, `optional = true` on `sea-orm`, `serde = { version = "1", features =
-  ["derive"] }`, and the support crate without `features = ["seaorm"]`.
-- **A `Cargo.toml` created before the parity test existed** lacks exact float parsing: change its
-  `serde_json` dependency to `serde_json = { version = "1.0.157", features = ["float_roundtrip"] }`.
-  Without it, a float read from the parity file can be one unit in the last place off.
+  `super::apply_write_defaults(&mut self, insert);` call, and anything else that names SeaORM under
+  `#[cfg(feature = "seaorm")]`, so the plain build still builds.
+
+## Upgrading from 0.1
+
+0.1 generated SeaORM-only code, and its created-once files (`Cargo.toml`, the custom files) are
+yours: the generator never edits them. In order:
+
+1. **Rename the target** in scripts and CI: `--target seaorm` becomes `--target rust` (the old name
+   works, with a notice, until 0.3), and `ORM_BRIDGE["TYPES"]["seaorm"]` becomes
+   `ORM_BRIDGE["TYPES"]["rust"]` (the old key is still read, and is deprecated). Template overrides
+   under `orm_bridge/seaorm/` are still used where `orm_bridge/rust/` has none, with a warning:
+   move them. A `TYPES` entry's `rust` type must build without SeaORM (name a plain type).
+2. **Change `Cargo.toml`** before generating: until it has the feature, `generate` stops, before
+   writing anything, with `Cargo.toml has no feature "seaorm": add the [features] block and make
+   sea-orm optional (see README, Upgrading from 0.1)`, and `--check` lists the same line. Add the
+   block, `optional = true` on `sea-orm`, and `serde`, and move the support crate to `v0.2.0`:
+
+   ```toml
+   [features]
+   default = []
+   seaorm = ["dep:sea-orm", "django_orm_bridge/seaorm"]
+
+   [dependencies]
+   django_orm_bridge = { git = "https://github.com/berecik/django_orm_bridge.git", tag = "v0.2.0" }
+   sea-orm = { version = "1.1.20", optional = true, default-features = false, features = [...as before...] }
+   serde = { version = "1", features = ["derive"] }
+   ```
+
+   Leave `features` off the support crate: the crate's own `seaorm` feature turns it on.
+3. **Generate.** The generated files are rewritten and the custom files are left byte for byte as
+   they are. The `seaorm` build works at once (`cargo test --features seaorm`): 0.1's custom
+   files only name what that build has.
+4. **Gate the custom files** for the plain build. After a write, `generate` warns, listing every
+   custom file that names SeaORM outside `#[cfg(feature = "seaorm")]`. Put that line on each item
+   that names SeaORM: the `use sea_orm...` lines, the `use super::{ActiveModel, ...,
+   apply_write_defaults}` line (split off what the plain build has, `use super::{Model,
+   <Model>Shared};`) and the `impl ActiveModelBehavior` block with its `#[async_trait]`:
+
+   ```rust
+   #[cfg(feature = "seaorm")]
+   use sea_orm::entity::prelude::*;
+   ```
+
+   or put `#![cfg(feature = "seaorm")]` on a file that is only for the database.
+5. **Ask for the feature** where the models are used with a database:
+   `django_models = { ..., features = ["seaorm"] }`. Code that named SeaORM's types for columns
+   (`DateTimeWithTimeZone`, `Decimal`, `Json`, ...) gets the same types under
+   `django_orm_bridge::types`.
 
 ## Decorators
 
@@ -253,27 +331,41 @@ conversion of <rust type> to a Python <type>` (a field mapped by `TYPES` to anot
 
 `@expression(<Django expression>)` makes the member a read-only value computed by the database
 (reading it on a saved instance runs one query; it needs a saved row). The export compiles the
-expression to SQL correlated to the model's own table, and the generated file gets
+expression to SQL correlated to the model's own table, and the generated file gets the SQL as a
+constant, in both builds, and with the `seaorm` feature an expression built from it:
 
 ```rust
-pub fn product_count_expr() -> sea_orm::sea_query::SimpleExpr  // Expr::cust(<the SQL>)
+pub const PRODUCT_COUNT_SQL: &str = "(SELECT COUNT(...) ... WHERE \"U0\".\"id\" = (\"shop_shop\".\"id\") ...)";
+pub fn product_count_expr() -> sea_orm::sea_query::SimpleExpr  // Expr::cust(PRODUCT_COUNT_SQL)
 ```
 
-for select, filter and order:
+With SeaORM, as a column, in a filter and in an order:
 
 ```rust
-use sea_orm::sea_query::ExprTrait;
+use sea_orm::sea_query::ExprTrait;   // gt, gte, eq... on the expression
 
 let rows: Vec<(i64, i64)> = shop::Entity::find()
     .select_only()
     .column(shop::Column::Id)
-    .expr(shop::product_count_expr())
+    .expr_as(shop::product_count_expr(), "product_count")
     .filter(shop::product_count_expr().gt(0))
     .order_by_desc(shop::product_count_expr())
     .into_tuple()
     .all(&db)
     .await?;
 ```
+
+With SQLx (or any SQL), the constant:
+
+```rust
+let rows: Vec<(i64, i64)> = sqlx::query_as(&format!("SELECT id, {} FROM shop_shop", shop::PRODUCT_COUNT_SQL))
+    .fetch_all(&pool)
+    .await?;
+```
+
+The limit: the SQL is a correlated subquery that names the outer table by its real name
+(`"shop_shop"."id"`), so the outer query must select from that table without an alias. A native
+expression (`rust="native"`) has no SQL constant.
 
 An expression that does not compile stops the export:
 `<app.Model>.<member>: cannot compile the expression to SQL: <error>`.
@@ -321,8 +413,9 @@ ORM_BRIDGE = {
     # app labels or app.Model labels (any case); without INCLUDE every model is exported
     "INCLUDE": ["shop", "auth.User"],
     "EXCLUDE": ["shop.Tagged"],
-    # per target, a field class (dotted path) -> its Rust type, SeaORM column attributes and a sample
-    # value, and optionally "serde_with", a module for #[serde(with = ...)]; "seaorm" is still read
+    # per target, a field class (dotted path) -> its Rust type (one that builds without SeaORM),
+    # SeaORM column attributes and a sample value, and optionally "serde_with", a module for
+    # #[serde(with = ...)]. The key "seaorm" (0.1's) is still read, and is deprecated: use "rust"
     "TYPES": {"rust": {
         "django.db.models.DurationField": {"rust": "i64", "attrs": [], "sample": "1"},
     }},
@@ -384,7 +477,17 @@ by app and name).
 ## The generated tests
 
 `tests/serde.rs` runs in the plain build; the other two need the feature and the database of
-`DATABASE_URL`: `cargo test --features seaorm`.
+`DATABASE_URL`. A CI job for a generated crate, with `rows.json` and `parity.json` written by
+`manage.py orm_bridge parity --rows rows.json --out parity.json` on the same database:
+
+```sh
+BRIDGE_ROWS_FILE=rows.json cargo test                     # plain: serde.rs
+DATABASE_URL=... BRIDGE_PARITY_FILE=parity.json BRIDGE_MEDIA_URL=... cargo test --features seaorm
+cargo check --target wasm32-unknown-unknown               # the plain build for the browser
+```
+
+`parity --rows` is what the serde test reads: the rows Django holds, in the JSON form, so the
+test proves that Rust reads Django's data and writes it as Django would, without a database.
 
 - **`tests/serde.rs`** reads every row of `manage.py orm_bridge parity --rows rows.json` as its
   model and writes it back, comparing the JSON exactly: `BRIDGE_ROWS_FILE=rows.json cargo test
@@ -469,6 +572,7 @@ The example project (`python/tests/example/`) reads its database from `BRIDGE_DB
 `BRIDGE_DB_PORT`, `BRIDGE_DB_NAME`, `BRIDGE_DB_USER` and `BRIDGE_DB_PASSWORD`; the support crate's
 tests from `BRIDGE_DATABASE_URL`. `tests/test_e2e.py` generates the example crate, fills a fresh
 database through the Django ORM, writes the parity and rows files and runs the crate's tests with
-`tests/e2e/*.rs` added, in three builds: plain (`cargo test`, only the serde test has tests), with `--features
-seaorm` against the database (smoke, parity and `tests/e2e/*.rs`), and `cargo check --target
-wasm32-unknown-unknown` (needs `rustup target add wasm32-unknown-unknown`).
+`tests/e2e/*.rs` added, in three builds: plain (`cargo test`, only the serde test has tests),
+with `--features seaorm` against the database (smoke, parity and `tests/e2e/*.rs`), and `cargo
+check --target wasm32-unknown-unknown` (needs `rustup target add wasm32-unknown-unknown`).
+`tests/data/crate_0_1/` is a crate as 0.1.0 generated it, which the tests upgrade.

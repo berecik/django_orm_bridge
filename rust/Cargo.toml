@@ -1,6 +1,6 @@
 [package]
 name = "django_orm_bridge"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.94"
 description = "Support crate for the SeaORM models django_orm_bridge generates from Django models"
