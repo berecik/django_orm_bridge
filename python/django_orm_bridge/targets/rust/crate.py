@@ -493,13 +493,13 @@ def _bridge_crate(bridge_crate: str) -> tuple[str, list[str]]:
             parsed = tomllib.loads(f"django_orm_bridge = {value}")
         except tomllib.TOMLDecodeError:
             pass
-    if parsed is None or list(parsed) != ["django_orm_bridge"] \
-            or not isinstance(parsed["django_orm_bridge"], (dict, str)):
+    table = parsed and parsed.get("django_orm_bridge")
+    if parsed is None or list(parsed) != ["django_orm_bridge"] or not isinstance(table, (dict, str)) \
+            or (isinstance(table, dict) and not isinstance(table.get("features", []), list)):
         raise TargetError(f"--bridge-crate must be one line holding a TOML inline table or a version string, "
                           f"e.g. '{{ path = \"../rust\" }}'; got {bridge_crate!r}")
-    table = parsed["django_orm_bridge"]
     warnings = []
-    if isinstance(table, dict) and "seaorm" in (table.get("features") or []):
+    if isinstance(table, dict) and "seaorm" in table.get("features", []):
         warnings.append("--bridge-crate enables the support crate's feature seaorm: the crate's default build "
                         "is then not database-free (its own feature seaorm turns it on when needed)")
     return value, warnings

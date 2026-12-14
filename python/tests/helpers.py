@@ -61,11 +61,20 @@ def add_to_impl(path, item):
 SEAORM = ("--features", "seaorm")
 
 
-def cargo(crate, *args, bridge_path, env=None):
-    """Run cargo in a generated crate; all generated crates share one target directory."""
+# What the generated tests read from the environment: a Cargo run gets only those it is given, so a
+# developer's own settings never change what a test runs.
+TEST_ENVIRONMENT = ("DATABASE_URL", "BRIDGE_PARITY_FILE", "BRIDGE_ROWS_FILE", "BRIDGE_MEDIA_URL",
+                    "BRIDGE_EXPRESSIONS_FILE")
+
+
+def cargo(crate, *args, bridge_path, env=None, merged=False):
+    """Run cargo in a generated crate; all generated crates share one target directory. With
+    `merged`, stderr goes into stdout, in the order Cargo and the tests write them."""
     assert f'path = "{bridge_path}"' in (crate / "Cargo.toml").read_text(), "the crate must use this support crate"
-    env = {**os.environ, **(env or {}), "CARGO_TARGET_DIR": str(REPO / "target" / "generated")}
-    return subprocess.run(["cargo", *args], cwd=crate, env=env, capture_output=True, text=True)
+    inherited = {k: v for k, v in os.environ.items() if k not in TEST_ENVIRONMENT}
+    env = {**inherited, **(env or {}), "CARGO_TARGET_DIR": str(REPO / "target" / "generated")}
+    return subprocess.run(["cargo", *args], cwd=crate, env=env, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merged else subprocess.PIPE)
 
 
 BRIDGE = f'{{ path = "{REPO / "rust"}" }}'

@@ -6,7 +6,8 @@ A generated crate's parity test computes the same members in Rust on the same ro
 `ACCEPTED` exceptions on that row; any other exception stops.
 
 The crate's serde test reads every row as its model and writes it back; `rows` writes what it reads,
-`{"model", "row"}` per row, the row in the JSON form of the models: the description's field names,
+`{"model", "row"}` per row (and the exact bits of its float columns, `"floats"`), the row in the
+JSON form of the models: the description's field names,
 dates and times ISO 8601 (a datetime in the current time zone, with its offset), decimals and UUIDs
 as text, a geometry as `{"srid": 4326, "wkt": "POINT (19.9354 50.054)"}`, a file as its stored name,
 `null` for None. Text is written as the support crate writes it, so the JSON compares exactly.
@@ -17,9 +18,11 @@ import decimal
 import inspect
 import json
 import math
+import struct
 import uuid
 
 from django.apps import apps
+from django.db import models
 from django.db.models.fields.files import FieldFile
 from django.utils import timezone
 
@@ -192,12 +195,27 @@ def row_value(value, where: str):
     raise ParityError(f"{where}: no JSON form for a {type(value).__name__}")
 
 
+def float_bits(value: float | None) -> str | None:
+    """The exact bits of a double as the serde test compares them: `0x3fb999999999999a` for 0.1."""
+    if value is None:
+        return None
+    return f"0x{struct.unpack('>Q', struct.pack('>d', value))[0]:016x}"
+
+
 def rows(using: str = "default") -> list[dict]:
+    """Every row of every model: `{"model", "row"}`, and `"floats"` for a model with `FloatField`
+    columns, their exact bits by field name (a JSON number compared as a number would not tell a
+    lossy parse, nor -0.0 from 0.0)."""
     found = []
     for desc in describe(using)["models"]:
         label = f"{desc['app']}.{desc['name']}"
+        model = apps.get_model(label)
         names = [f["name"] for f in desc["fields"]]
-        for row in apps.get_model(label)._base_manager.using(using).order_by("pk"):
-            found.append({"model": label, "row": {
-                name: row_value(getattr(row, name), f"{label}.{name}") for name in names}})
+        columns = {f.attname: f for f in model._meta.concrete_fields}
+        floats = [name for name in names if isinstance(columns.get(name), models.FloatField)]
+        for row in model._base_manager.using(using).order_by("pk"):
+            entry = {"model": label, "row": {name: row_value(getattr(row, name), f"{label}.{name}") for name in names}}
+            if floats:
+                entry["floats"] = {name: float_bits(getattr(row, name)) for name in floats}
+            found.append(entry)
     return found

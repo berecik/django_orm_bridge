@@ -193,6 +193,24 @@ def test_rows_of_the_types_json_has_no_value_for(tmp_path):
     assert datetime.datetime.fromisoformat(row["moment"]) == datetime.datetime(2000, 1, 3, 4, 5, 6, tzinfo=datetime.UTC)
 
 
+def test_rows_carry_the_exact_bits_of_their_floats(tmp_path):
+    from django_orm_bridge.parity import float_bits
+    from tests.example.shapes.models import Reading
+
+    small = Reading.objects.create(value=0.1, maybe=None)
+    negative = Reading.objects.create(value=-0.0, maybe=5e-324)
+    entries = {e["row"]["id"]: e for e in rows(tmp_path) if e["model"] == "shapes.Reading"}
+    assert entries[small.pk]["floats"] == {"value": "0x3fb999999999999a", "maybe": None}
+    # the bits of what the database gave back (PostgreSQL may not keep the sign of a zero)
+    stored = Reading.objects.get(pk=negative.pk).value
+    assert entries[negative.pk]["floats"] == {"value": float_bits(stored), "maybe": "0x0000000000000001"}
+    assert float_bits(-0.0) == "0x8000000000000000" and float_bits(0.0) == "0x0000000000000000"
+    assert entries[small.pk]["row"] == {"id": small.pk, "value": 0.1, "maybe": None}
+    assert float_bits(1.0) == "0x3ff0000000000000"
+    # a model without float columns has no "floats"
+    assert all("floats" not in e for e in rows(tmp_path) if e["model"] != "shapes.Reading")
+
+
 def test_parity_and_rows_in_one_run(tmp_path):
     make_product(make_shop())
     out = tmp_path / "parity.json"

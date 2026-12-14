@@ -487,7 +487,11 @@ cargo check --target wasm32-unknown-unknown               # the plain build for 
 ```
 
 `parity --rows` is what the serde test reads: the rows Django holds, in the JSON form, so the
-test proves that Rust reads Django's data and writes it as Django would, without a database.
+test proves that Rust reads Django's data and writes it as Django would, without a database. Each
+entry is `{"model": "app.Model", "row": {...}}`; a model with `FloatField` columns also gets
+`"floats"`, the exact bits of each as hex (`{"value": "0x3fb999999999999a", "maybe": null}`), which
+the test compares with `f64::to_bits()` of the field read: comparing JSON numbers as numbers
+would not catch a lossy parse, nor tell `-0.0` from `0.0`.
 
 - **`tests/serde.rs`** reads every row of `manage.py orm_bridge parity --rows rows.json` as its
   model and writes it back, comparing the JSON exactly: `BRIDGE_ROWS_FILE=rows.json cargo test

@@ -4,7 +4,6 @@ the generated smoke and parity tests and the hand-written `tests/e2e/*.rs`), and
 (`cargo check --target wasm32-unknown-unknown`)."""
 
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -23,13 +22,6 @@ def ran_tests(output: str) -> dict[str, int]:
     stdout, so each `Running tests/<name>.rs` is followed by that binary's `running N tests`)."""
     found = re.findall(r"Running tests/(\w+)\.rs .*\n\s*running (\d+) tests?", output)
     return {name: int(n) for name, n in found}
-
-
-def cargo_merged(crate, *args, env):
-    """`cargo` as `tests.helpers.cargo` runs it, with stderr merged into stdout."""
-    env = {**os.environ, **env, "CARGO_TARGET_DIR": str(REPO / "target" / "generated")}
-    return subprocess.run(["cargo", *args], cwd=crate, env=env, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, text=True, check=False)
 
 
 def parity_run(crate, database, entries, tmp_path):
@@ -83,7 +75,8 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert f'path = "{REPO / "rust"}"' in (crate / "Cargo.toml").read_text()
 
     # 1. plain: no database, no SeaORM; only the serde test has tests
-    result = cargo_merged(crate, "test", "--", "--show-output", env={"BRIDGE_ROWS_FILE": str(rows_file)})
+    result = cargo(crate, "test", "--", "--show-output", bridge_path=REPO / "rust", merged=True,
+                   env={"BRIDGE_ROWS_FILE": str(rows_file)})
     assert result.returncode == 0, result.stdout
     assert "warning" not in result.stdout, result.stdout
     ran = ran_tests(result.stdout)
@@ -97,9 +90,9 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
         assert f"{name} v" not in tree.stdout, tree.stdout
 
     # 2. with SeaORM, against the database
-    result = cargo_merged(crate, "test", *SEAORM, "--", "--show-output",
-                          env={"DATABASE_URL": migrated_database.url, "BRIDGE_PARITY_FILE": str(parity),
-                               "BRIDGE_MEDIA_URL": settings.MEDIA_URL, "BRIDGE_EXPRESSIONS_FILE": str(expressions)})
+    result = cargo(crate, "test", *SEAORM, "--", "--show-output", bridge_path=REPO / "rust", merged=True,
+                   env={"DATABASE_URL": migrated_database.url, "BRIDGE_PARITY_FILE": str(parity),
+                        "BRIDGE_MEDIA_URL": settings.MEDIA_URL, "BRIDGE_EXPRESSIONS_FILE": str(expressions)})
     assert result.returncode == 0, result.stdout
     assert "warning" not in result.stdout, result.stdout
     ran = ran_tests(result.stdout)
@@ -164,6 +157,16 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     result = serde({"BRIDGE_ROWS_FILE": str(changed)})
     assert result.returncode != 0
     assert 'shapes.Place: Django {' in result.stdout and '"wkt":"POINT (1 2)"' in result.stdout, result.stdout
+
+    # a float whose JSON text Rust reads exactly but which is not the double Python held fails: the
+    # next double after 0.1, with the bits of 0.1
+    reading = next(e for e in rows if e["model"] == "shapes.Reading" and e["row"]["value"] == 0.1)
+    changed.write_text(json.dumps([{**reading, "row": {**reading["row"], "value": 0.10000000000000002}}]),
+                       encoding="utf-8")
+    result = serde({"BRIDGE_ROWS_FILE": str(changed)})
+    assert result.returncode != 0
+    assert "shapes.Reading.value: Django bits 0x3fb999999999999a, Rust 0x3fb999999999999b" in result.stdout, \
+        result.stdout
 
     # a row that does not read fails, as does a model the crate does not have
     changed.write_text(json.dumps([{**place, "row": {**place["row"], "title": 1}}]), encoding="utf-8")
