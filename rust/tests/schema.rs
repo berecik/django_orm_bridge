@@ -4,6 +4,8 @@
 //! or another database named by `BRIDGE_DATABASE_URL`. Every case works in a schema of its own,
 //! which is the search path of its connection, so the cases never meet.
 
+#![cfg(feature = "seaorm")]
+
 use django_orm_bridge::{BridgeError, SchemaVersion, ensure_schema};
 use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
 
@@ -130,7 +132,11 @@ async fn a_missing_table_is_reported() {
 
 #[tokio::test]
 async fn missing_and_unexpected_are_both_reported() {
-    let db = connect("both", Some(&[("shop", "0001_initial"), ("shop", "0003_new")])).await;
+    let db = connect(
+        "both",
+        Some(&[("shop", "0001_initial"), ("shop", "0003_new")]),
+    )
+    .await;
     let err = ensure_schema(&db, &V).await.unwrap_err();
     assert_eq!(
         err.to_string(),

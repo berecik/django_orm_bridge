@@ -1,5 +1,3 @@
-use sea_orm::DbErr;
-
 /// Errors raised by the bridge's runtime support.
 #[derive(Debug, thiserror::Error)]
 pub enum BridgeError {
@@ -30,6 +28,7 @@ pub enum BridgeError {
     #[error("the database has no django_migrations table")]
     NoMigrationsTable,
     /// The database failed.
+    #[cfg(feature = "seaorm")]
     #[error(transparent)]
-    Db(#[from] DbErr),
+    Db(#[from] sea_orm::DbErr),
 }

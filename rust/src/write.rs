@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 
-use sea_orm::{DatabaseTransaction, DbErr};
 use sea_orm::prelude::{Date, DateTimeWithTimeZone, Time, Uuid};
+use sea_orm::{DatabaseTransaction, DbErr};
 
 use crate::BridgeError;
 

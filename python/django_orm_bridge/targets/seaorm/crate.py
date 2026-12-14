@@ -426,6 +426,12 @@ class _Files:
         self.always, self.once = _Paths(self), _Paths(self)
 
 
+def _with_seaorm_feature(bridge_crate: str) -> str:
+    """The support crate's inline table with `features = ["seaorm"]`: generated code names SeaORM."""
+    inner = bridge_crate.strip().removeprefix("{").removesuffix("}").strip()
+    return "{ " + (inner + ", " if inner else "") + 'features = ["seaorm"] }'
+
+
 def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
     entities = _entities(description)
     relations = _Relations(entities)
@@ -440,7 +446,7 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
         "header": "#" + HEADER_ONCE.removeprefix("//"),
         "name": json.dumps(crate_name),
         "rust_version": json.dumps(RUST_VERSION),
-        "bridge_crate": bridge_crate,
+        "bridge_crate": _with_seaorm_feature(bridge_crate),
         "sea_orm_version": json.dumps(SEA_ORM_VERSION),
         "sea_orm_features": json.dumps(SEA_ORM_FEATURES, separators=(", ", ": ")),
     })

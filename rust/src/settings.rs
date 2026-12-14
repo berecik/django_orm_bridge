@@ -111,10 +111,16 @@ mod tests {
     #[test]
     fn joins_like_django() {
         assert_eq!(media_url("logos/a.png"), "/media/logos/a.png");
-        assert_eq!(media_url("a/../b//c/./d ł#?%.png"), "/media/b/c/d%20%C5%82%23%3F%25.png");
+        assert_eq!(
+            media_url("a/../b//c/./d ł#?%.png"),
+            "/media/b/c/d%20%C5%82%23%3F%25.png"
+        );
         assert_eq!(media_url("../../x.png"), "x.png");
         set_media_url("https://cdn.example/media/");
-        assert_eq!(media_url("logos/a b.png"), "https://cdn.example/media/logos/a%20b.png");
+        assert_eq!(
+            media_url("logos/a b.png"),
+            "https://cdn.example/media/logos/a%20b.png"
+        );
         assert_eq!(media_url("/abs.png"), "https://cdn.example/media/abs.png");
         set_media_url("https://cdn.example");
         assert_eq!(media_url("x.png"), "https://cdn.example/x.png");

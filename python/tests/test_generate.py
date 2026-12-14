@@ -255,7 +255,7 @@ def test_cargo_toml_is_created_once_and_pins_the_support_crates_sea_orm(crate):
     ours = tomllib.loads(text)
     support = tomllib.loads((REPO / "rust/Cargo.toml").read_text())["dependencies"]["sea-orm"]
     assert ours["package"]["name"] == "django_models"
-    assert ours["dependencies"]["django_orm_bridge"] == {"path": str(REPO / "rust")}
+    assert ours["dependencies"]["django_orm_bridge"] == {"path": str(REPO / "rust"), "features": ["seaorm"]}
     support_package = tomllib.loads((REPO / "rust/Cargo.toml").read_text())["package"]
     assert ours["package"]["rust-version"] == support_package["rust-version"] == "1.94"
     assert ours["package"]["edition"] == support_package["edition"]
@@ -290,7 +290,7 @@ def test_crate_name_and_default_bridge_crate(tmp_path):
     ours = tomllib.loads((tmp_path / "Cargo.toml").read_text())
     assert ours["package"]["name"] == "shop_db"
     assert ours["dependencies"]["django_orm_bridge"] == {
-        "git": "https://github.com/berecik/django_orm_bridge.git", "tag": "v0.1.0"}
+        "git": "https://github.com/berecik/django_orm_bridge.git", "tag": "v0.1.0", "features": ["seaorm"]}
 
 
 def test_orphans_and_check_api(tmp_path):
