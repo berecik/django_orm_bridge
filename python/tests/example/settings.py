@@ -1,0 +1,24 @@
+import os
+
+SECRET_KEY = "example"
+USE_TZ = True
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+INSTALLED_APPS = [
+    "django.contrib.contenttypes",
+    "django.contrib.auth",
+    "django.contrib.gis",
+    "django_orm_bridge",
+    "tests.example.shop",
+]
+
+DATABASES = {
+    "default": {
+        "ENGINE": "django.contrib.gis.db.backends.postgis",
+        "HOST": os.environ.get("BRIDGE_DB_HOST", "127.0.0.1"),
+        "PORT": os.environ.get("BRIDGE_DB_PORT", "5444"),
+        "NAME": os.environ.get("BRIDGE_DB_NAME", "bridge"),
+        "USER": os.environ.get("BRIDGE_DB_USER", "postgres"),
+        "PASSWORD": os.environ.get("BRIDGE_DB_PASSWORD", "postgres"),
+    }
+}
