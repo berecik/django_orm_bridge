@@ -72,8 +72,16 @@ def test_relations(desc):
 
 def test_many_to_many(desc):
     assert model(desc, "shop.Shop")["many_to_many"] == [
-        {"name": "categories", "to": "shop.Category", "through": "shop.Shop_categories", "related_name": "shops"}
+        {"name": "categories", "to": "shop.Category", "through": "shop.Shop_categories",
+         "through_fields": ["shop", "category"], "related_name": "shops"}
     ]
+
+
+def test_many_to_many_names_the_through_models_two_relations(desc):
+    # an explicit through model with a second relation to one side, and a symmetrical one to itself
+    m2m = {m["name"]: m for m in model(desc, "shapes.Person")["many_to_many"]}
+    assert m2m["clubs"]["through_fields"] == ["person", "club"]
+    assert m2m["friends"]["through_fields"] == ["from_person", "to_person"]
 
 
 def test_hidden_reverse_accessor_is_none(desc):

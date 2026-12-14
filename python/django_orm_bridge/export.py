@@ -226,6 +226,8 @@ def _many_to_many(model, field, labels) -> dict:
         "name": field.name,
         "to": _target(model, field, labels),
         "through": _target(model, field, labels, to=field.remote_field.through),
+        # the through model's relations to this model and to the target
+        "through_fields": [field.m2m_field_name(), field.m2m_reverse_field_name()],
         "related_name": _accessor(field.remote_field),
     }
 
