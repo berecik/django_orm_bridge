@@ -1,6 +1,5 @@
 import copy
 import re
-import subprocess
 import tomllib
 
 import pytest
@@ -590,17 +589,3 @@ def test_the_crate_is_clippy_clean(crate):
         result = cargo(crate, "clippy", "--all-targets", *build, "--", "-D", "warnings", bridge_path=REPO / "rust")
         assert result.returncode == 0, result.stderr
 
-
-WASM = "wasm32-unknown-unknown"
-
-
-@pytest.mark.rust
-def test_the_plain_crate_builds_for_wasm(crate):
-    installed = subprocess.run(["rustup", "target", "list", "--installed"], capture_output=True, text=True,
-                               check=False)
-    if WASM not in installed.stdout.split():
-        pytest.skip(f"the Rust target {WASM} is not installed (rustup target add {WASM})")
-    write_native_members(crate)
-    result = cargo(crate, "check", "--target", WASM, bridge_path=REPO / "rust")
-    assert result.returncode == 0, result.stderr
-    assert "warning" not in result.stderr, result.stderr

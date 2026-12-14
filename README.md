@@ -461,11 +461,14 @@ project overrides one by putting a template of the same name in its own template
 ```sh
 docker compose up -d db                     # PostGIS on 127.0.0.1:5444
 cd python && uv run pytest -W error         # -m "not rust" skips the tests that run Cargo
-cd rust && cargo test
+cd rust && cargo test --no-default-features && cargo test --features seaorm
+cd rust && cargo check --target wasm32-unknown-unknown --no-default-features
 ```
 
 The example project (`python/tests/example/`) reads its database from `BRIDGE_DB_HOST`,
 `BRIDGE_DB_PORT`, `BRIDGE_DB_NAME`, `BRIDGE_DB_USER` and `BRIDGE_DB_PASSWORD`; the support crate's
 tests from `BRIDGE_DATABASE_URL`. `tests/test_e2e.py` generates the example crate, fills a fresh
 database through the Django ORM, writes the parity and rows files and runs the crate's tests with
-`tests/e2e/*.rs` added, with `--features seaorm`, then the serde test in the plain build.
+`tests/e2e/*.rs` added, in three builds: plain (`cargo test`, only the serde test has tests), with `--features
+seaorm` against the database (smoke, parity and `tests/e2e/*.rs`), and `cargo check --target
+wasm32-unknown-unknown` (needs `rustup target add wasm32-unknown-unknown`).

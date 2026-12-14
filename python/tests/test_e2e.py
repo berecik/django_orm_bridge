@@ -1,10 +1,13 @@
-"""The generated crate against a database Django migrated and filled: its generated smoke, parity
-and serde tests, and the hand-written `tests/e2e/*.rs`, all in one `cargo test --features seaorm`;
-then the serde test alone in the plain build, which has no database."""
+"""The generated crate against a database Django migrated and filled, in its three builds: plain
+(`cargo test`: the serde test, without a database), with SeaORM (`cargo test --features seaorm`:
+the generated smoke and parity tests and the hand-written `tests/e2e/*.rs`), and for WebAssembly
+(`cargo check --target wasm32-unknown-unknown`)."""
 
 import json
+import os
 import re
 import shutil
+import subprocess
 
 import pytest
 from django.conf import settings
@@ -12,6 +15,21 @@ from django.conf import settings
 from tests.helpers import PYTHON, REPO, SEAORM, add_to_impl, cargo, write_native_members
 
 E2E = ("writes", "deletes", "members")
+WASM = "wasm32-unknown-unknown"
+
+
+def ran_tests(output: str) -> dict[str, int]:
+    """How many tests each test target of a `cargo test` ran, from its output (stderr merged into
+    stdout, so each `Running tests/<name>.rs` is followed by that binary's `running N tests`)."""
+    found = re.findall(r"Running tests/(\w+)\.rs .*\n\s*running (\d+) tests?", output)
+    return {name: int(n) for name, n in found}
+
+
+def cargo_merged(crate, *args, env):
+    """`cargo` as `tests.helpers.cargo` runs it, with stderr merged into stdout."""
+    env = {**os.environ, **env, "CARGO_TARGET_DIR": str(REPO / "target" / "generated")}
+    return subprocess.run(["cargo", *args], cwd=crate, env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, check=False)
 
 
 def parity_run(crate, database, entries, tmp_path):
@@ -55,19 +73,44 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     add_to_impl(crate / "src/custom/shop/product.rs", 'fn tier(&self) -> String { "mine".into() }')
     for name in E2E:
         shutil.copy(PYTHON / f"tests/e2e/{name}.rs", crate / f"tests/{name}.rs")
-    result = cargo(crate, "test", *SEAORM, "--", "--show-output", bridge_path=REPO / "rust",
-                   env={"DATABASE_URL": migrated_database.url, "BRIDGE_PARITY_FILE": str(parity),
-                        "BRIDGE_ROWS_FILE": str(rows_file), "BRIDGE_MEDIA_URL": settings.MEDIA_URL})
-    output = result.stdout + result.stderr
-    assert result.returncode == 0, output
-    assert "warning" not in result.stderr, result.stderr
-    for name in ("smoke", "parity", "serde", *E2E):
-        assert f"Running tests/{name}.rs" in result.stderr, result.stderr
+    assert f'path = "{REPO / "rust"}"' in (crate / "Cargo.toml").read_text()
+
+    # 1. plain: no database, no SeaORM; only the serde test has tests
+    result = cargo_merged(crate, "test", "--", "--show-output", env={"BRIDGE_ROWS_FILE": str(rows_file)})
+    assert result.returncode == 0, result.stdout
+    assert "warning" not in result.stdout, result.stdout
+    ran = ran_tests(result.stdout)
+    assert ran == {"serde": 1, "smoke": 0, "parity": 0, **{name: 0 for name in E2E}}, ran
     assert f"serde: compared {len(rows)} rows" in result.stdout, result.stdout
-    # writes.rs, and deletes.rs (as tests/test_delete_rules.py)
+    # the library's dependencies: no database crate. (The dev-dependency tokio, which the smoke and
+    # parity tests need, is built by a plain `cargo test` too: Cargo has no optional dev-dependencies.)
+    tree = cargo(crate, "tree", "-e", "normal", bridge_path=REPO / "rust")
+    assert tree.returncode == 0 and "django_orm_bridge" in tree.stdout, tree.stderr
+    for name in ("sea-orm", "sqlx", "tokio"):
+        assert f"{name} v" not in tree.stdout, tree.stdout
+
+    # 2. with SeaORM, against the database
+    result = cargo_merged(crate, "test", *SEAORM, "--", "--show-output",
+                          env={"DATABASE_URL": migrated_database.url, "BRIDGE_PARITY_FILE": str(parity),
+                               "BRIDGE_MEDIA_URL": settings.MEDIA_URL})
+    assert result.returncode == 0, result.stdout
+    assert "warning" not in result.stdout, result.stdout
+    ran = ran_tests(result.stdout)
+    for name in ("smoke", "parity", *E2E):
+        assert ran.get(name, 0) > 0, (name, ran)
+    # writes.rs, and deletes.rs (as tests/test_delete_rules.py); members.rs
+    assert (ran["writes"], ran["deletes"], ran["members"]) == (9, 9, 3), ran
     assert result.stdout.count("test result: ok. 9 passed") == 2, result.stdout
-    assert "test result: ok. 3 passed" in result.stdout, result.stdout   # members.rs
     assert f"parity: compared {len(entries)} values, skipped 0 where Python raised" in result.stdout, result.stdout
+    assert "serde: skipped (BRIDGE_ROWS_FILE is not set)" in result.stdout, result.stdout
+
+    # 3. WebAssembly: the library builds for the browser
+    installed = subprocess.run(["rustup", "target", "list", "--installed"], capture_output=True, text=True,
+                               check=False)
+    assert WASM in installed.stdout.split(), f"install the Rust target: rustup target add {WASM}"
+    result = cargo(crate, "check", "--target", WASM, bridge_path=REPO / "rust")
+    assert result.returncode == 0, result.stderr
+    assert "warning" not in result.stderr, result.stderr
 
     # a row on which the Python member raised is not compared
     raised = [*entries[:-1], {**{k: v for k, v in entries[-1].items() if k != "value"}, "error": "ZeroDivisionError"}]
@@ -101,34 +144,12 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     assert "parity: skipped (BRIDGE_PARITY_FILE is not set)" in result.stdout, result.stdout
 
-
-@pytest.mark.rust
-def test_the_models_read_and_write_their_rows_without_a_database(crate, migrated_database, tmp_path):
-    rows = migrated_database.django("shell", "-c", "from tests.e2e.rows import load; load()")
-    assert rows.returncode == 0, rows.stderr
-    path = tmp_path / "rows.json"
-    written = migrated_database.django("orm_bridge", "parity", "--rows", str(path))
-    assert written.returncode == 0, written.stderr
-    entries = json.loads(path.read_text(encoding="utf-8"))
-    write_native_members(crate)
-
+    # the serde test, plain
     def serde(env):
-        # the plain build: no DATABASE_URL, no SeaORM; smoke.rs and parity.rs compile to nothing
-        return cargo(crate, "test", "--", "--show-output", bridge_path=REPO / "rust", env=env)
-
-    result = serde({"BRIDGE_ROWS_FILE": str(path)})
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "warning" not in result.stderr, result.stderr
-    assert f"serde: compared {len(entries)} rows" in result.stdout, result.stdout
-    # the library's dependencies: no database crate. (The dev-dependency tokio, which the smoke and
-    # parity tests need, is built by this `cargo test` too: Cargo has no optional dev-dependencies.)
-    tree = cargo(crate, "tree", "-e", "normal", bridge_path=REPO / "rust")
-    assert tree.returncode == 0 and "django_orm_bridge" in tree.stdout, tree.stderr
-    for name in ("sea-orm", "sqlx", "tokio"):
-        assert f"{name} v" not in tree.stdout, tree.stdout
+        return cargo(crate, "test", "--test", "serde", "--", "--show-output", bridge_path=REPO / "rust", env=env)
 
     # a value Rust writes otherwise fails, naming the model
-    place = next(e for e in entries if e["model"] == "shapes.Place")
+    place = next(e for e in rows if e["model"] == "shapes.Place")
     changed = tmp_path / "changed.json"
     changed.write_text(json.dumps([{**place, "row": {**place["row"], "location": {
         "srid": 4326, "wkt": "POINT (1.0 2)"}}}]), encoding="utf-8")
@@ -144,7 +165,7 @@ def test_the_models_read_and_write_their_rows_without_a_database(crate, migrated
     result = serde({"BRIDGE_ROWS_FILE": str(changed)})
     assert result.returncode != 0 and "shapes.Gone: the crate has no model of that label" in result.stdout
 
-    # without a rows file the test is skipped
+    # without a rows file it is skipped
     result = serde({})
     assert result.returncode == 0, result.stdout + result.stderr
     assert "serde: skipped (BRIDGE_ROWS_FILE is not set)" in result.stdout, result.stdout
