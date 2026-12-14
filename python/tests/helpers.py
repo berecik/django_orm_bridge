@@ -5,7 +5,10 @@ import re
 import subprocess
 from pathlib import Path
 
+from django.core.management import call_command
+
 from django_orm_bridge import members_of, shared
+from django_orm_bridge.targets import get_target
 from django_orm_bridge.translate import translate
 from tests.example.shop.models import Product
 
@@ -53,8 +56,24 @@ def add_to_impl(path, item):
     path.write_text(found)
 
 
-def cargo(crate, *args, bridge_path):
+def cargo(crate, *args, bridge_path, env=None):
     """Run cargo in a generated crate; all generated crates share one target directory."""
     assert f'path = "{bridge_path}"' in (crate / "Cargo.toml").read_text(), "the crate must use this support crate"
-    env = {**os.environ, "CARGO_TARGET_DIR": str(REPO / "target" / "generated")}
+    env = {**os.environ, **(env or {}), "CARGO_TARGET_DIR": str(REPO / "target" / "generated")}
     return subprocess.run(["cargo", *args], cwd=crate, env=env, capture_output=True, text=True)
+
+
+BRIDGE = f'{{ path = "{REPO / "rust"}" }}'
+
+
+def generate(out, *args):
+    """Generate the example project's crate into `out`, on this support crate."""
+    call_command("orm_bridge", "generate", "--target", "seaorm", "--out", str(out), "--bridge-crate", BRIDGE, *args)
+
+
+def render(desc):
+    return get_target("seaorm").render(desc, crate_name="django_models", bridge_crate=BRIDGE)
+
+
+def write_native_members(crate):
+    add_to_impl(crate / "src/custom/shop/shop.rs", "fn score(&self) -> f64 { 1.0 }")

@@ -19,7 +19,7 @@ from django.template.backends.django import DjangoTemplates
 
 from ...generate import CUSTOM_DIR, GENERATED_DIR, GENERATED_HEADER, Rendered
 from .. import TargetError
-from . import types
+from . import types, writes
 from .names import snake, upper_camel
 from .printer import print_expr
 
@@ -180,12 +180,7 @@ def _variant(name: str) -> str:
 
 def _target_column(target: _Entity, to_field: str) -> str:
     """The Column variant of the field a relation points to (a relation's own column when it is one)."""
-    for r in target.desc["relations"]:
-        if r["name"] == to_field:
-            to_field = next(f["name"] for f in target.desc["fields"] if f["column"] == r["column"])
-    if to_field not in target.columns:
-        raise TargetError(f"{target.label}: no field {to_field} to point a relation at")
-    return target.columns[to_field]
+    return target.columns[writes.target_field(target, to_field)["name"]]
 
 
 def _belongs_to(entity: _Entity, r: dict, target: _Entity) -> str:
@@ -338,7 +333,7 @@ def _shared(entity: _Entity) -> list[str]:
 # --- the crate ------------------------------------------------------------------------------------
 
 
-def _generated_model(entity: _Entity, relations: _Relations, custom: str) -> str:
+def _generated_model(entity: _Entity, relations: _Relations, pointing: list, custom: str) -> str:
     relation_enum, comments, impls = _relations(entity, relations)
     return _render("generated_model.rs", {
         "header": HEADER_GENERATED,
@@ -347,7 +342,7 @@ def _generated_model(entity: _Entity, relations: _Relations, custom: str) -> str
         "columns": "\n".join(_column(entity, f) for f in entity.desc["fields"]),
         "comments": comments,
         "relation_enum": relation_enum,
-        "items": impls + _shared(entity),
+        "items": impls + _shared(entity) + writes.items(entity, pointing),
         "custom": custom,
         # the Rust fields keep the Django names, which the shared members' code uses; the lint
         # fires on the derive's copies of the field too, so only the module can silence it
@@ -370,6 +365,7 @@ def _lib(apps: dict[str, list[_Entity]]) -> str:
 def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
     entities = _entities(description)
     relations = _Relations(entities)
+    pointing = writes.referrers(entities)
     apps: dict[str, list[_Entity]] = defaultdict(list)
     for entity in entities.values():
         apps[entity.app].append(entity)
@@ -394,7 +390,7 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
             file = f"{directory}/{_file_name(entity.module)}.rs"
             # the generated file pulls in its custom file: a path from src/generated/<app>/
             custom = f"../../{CUSTOM_DIR.removeprefix('src/')}/{file}"
-            rendered.always[f"{GENERATED_DIR}/{file}"] = _generated_model(entity, relations, custom)
+            rendered.always[f"{GENERATED_DIR}/{file}"] = _generated_model(entity, relations, pointing[entity.label], custom)
             rendered.once[f"{CUSTOM_DIR}/{file}"] = _render("custom_model.rs", {
                 "header": HEADER_ONCE, "model": entity.label, "trait": entity.trait,
             })
