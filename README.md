@@ -38,10 +38,15 @@ python manage.py orm_bridge parity --out parity.json
 
 `generate` also takes `--crate-name` (the package name of a new crate, default `django_models`)
 and `--bridge-crate` (the Cargo dependency on the support crate, default
-`{ git = "ssh://git@gitlab.com/marysia-app/cityexplorer/django_orm_bridge.git", tag = "v0.1.0" }`).
-With `--check` it writes nothing and exits 1 listing `differs: <file>`, `missing: <file>` and
-`stale: <file>` (a generated file a write would delete). Run it in CI next to
-`makemigrations --check`.
+`{ git = "ssh://git@gitlab.com/marysia-app/cityexplorer/django_orm_bridge.git", tag = "v0.1.0" }`;
+the tag exists once the first release is tagged, until then pass a `path` or a `branch`).
+With `--check` it writes nothing and exits 1 listing `not generated: <file>`, `differs: <file>`,
+`missing: <file>` and `stale: <file>` (a generated file a write would delete). Run it in CI next
+to `makemigrations --check`.
+
+A file the generator would rewrite that exists without the generated header is never overwritten:
+`generate` stops before writing anything with `<file> exists and is not a generated file; move it
+away or delete it` (for example your own `tests/smoke.rs`).
 
 A write reports what it keeps: `kept: src/custom/<app>/<model>.rs (its model is gone)` and
 `kept: src/generated/<file> (not a generated file)`.
@@ -96,6 +101,9 @@ impl ActiveModelBehavior for ActiveModel {
   its `use super::{...}` line and make the body of `before_save` call
   `apply_write_defaults(&mut self, insert);` before `Ok(self)`, as above. Without it, Rust inserts
   get none of Django's defaults or `auto_now` values.
+- **A `Cargo.toml` created before the parity test existed** lacks exact float parsing: change its
+  `serde_json` dependency to `serde_json = { version = "1.0.157", features = ["float_roundtrip"] }`.
+  Without it, a float read from the parity file can be one unit in the last place off.
 
 ## Decorators
 
@@ -288,15 +296,23 @@ Both run with `cargo test` against the database of `DATABASE_URL`.
   parents first, from the type map's samples, reads it back and compares every column it set,
   updates one column and compares it, and deletes its rows children first through
   `delete_cascade`. It runs in a transaction with constraints checked immediately and rolls it
-  back, so it leaves the database as it was even when it fails. Unmanaged models are not inserted.
+  back, so it leaves no rows behind even when it fails (sequences of auto-increment keys still
+  advance). Unmanaged models are not inserted.
   A model that needs a row of itself, or a cycle of non-nullable relations, stops generation:
   `smoke test: cycle of required relations through <models>`.
 - **`tests/parity.rs`** checks that the generated bodies compute what Python computes. Write the
   Python values with `manage.py orm_bridge parity --out parity.json` on a database with rows, then
   run `BRIDGE_PARITY_FILE=parity.json BRIDGE_MEDIA_URL=<MEDIA_URL> DATABASE_URL=<same database>
-  cargo test --test parity`. Floats compare exactly; a row on which the Python member raised is
-  skipped and counted; a member the crate does not have fails. Without `BRIDGE_PARITY_FILE` it is
-  skipped.
+  cargo test --test parity`. Two integers compare as integers; any other two numbers compare as
+  `f64` with `==`, so a float compares exactly (the file holds the shortest text of each double,
+  read back exactly), `-0.0` equals `0.0`, and an int equals a float of the same value (an int
+  beyond 2^53 is rounded to `f64` first). Infinities and NaN are written `{"float": "inf"}`,
+  `{"float": "-inf"}`, `{"float": "nan"}` and compare by that text, so NaN equals NaN. A row on
+  which the Python member raised `ZeroDivisionError` or `OverflowError`, the accepted differences
+  below, is skipped and counted; any other exception stops `orm_bridge parity`, naming model, pk and
+  member, and so does a primary key with no JSON form (only ints, strings and UUIDs have one). The
+  test fails on a member the crate does not have, and on a file with entries none of which it
+  compared. Without `BRIDGE_PARITY_FILE` it is skipped.
 
 ## Differences from Django
 
@@ -312,10 +328,15 @@ Both run with `cargo test` against the database of `DATABASE_URL`.
   and `%` by zero panic where Python raises.
 - Integers are `i64`: arithmetic that leaves its range overflows where Python's integers grow.
   True division converts both integers to `f64` first, so above 2^53 it can differ from Python,
-  which divides the exact integers.
+  which divides the exact integers, and Python raises `OverflowError` for an integer too large for
+  a float where Rust's `i64` never is.
 - `delete_cascade` reports only the first refusal, uses one error variant
   (`BridgeError::Protected`) for both `PROTECT` and `RESTRICT`, and does not mirror signals,
   multi-table inheritance parents or generic relations.
+- The key of an automatic many-to-many table (`User.groups.through`) is described as the
+  migration state builds it under the current `DEFAULT_AUTO_FIELD`, which is what a migration
+  creates today. A table created before that setting changed keeps its older key type; the export
+  cannot see that, and the smoke test (reading the key back) fails on it.
 - Setters and members that follow a relation (`self.shop.name`) are not translated; write them
   natively.
 
