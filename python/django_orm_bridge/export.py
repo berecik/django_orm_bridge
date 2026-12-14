@@ -77,12 +77,16 @@ def _schema(loader, app_labels) -> dict:
         if names:
             migrations[app] = names
         # the loader keeps a squash and drops what it replaces (nothing counts as applied);
-        # Django records both, so the generated crate must know which names a squash stands for
-        for (squash_app, squash), migration in sorted(loader.replacements.items()):
-            if squash_app == app and squash in names:
-                replaced.setdefault(app, {})[squash] = [
-                    name if a == app else f"{a}.{name}" for a, name in migration.replaces
-                ]
+        # Django records both, so the generated crate must know which names a squash stands for,
+        # and, for a squash that replaces a squash, what the inner one stands for too
+        squashes = [(app, name) for name in names if (app, name) in loader.replacements]
+        while squashes:
+            squash_app, squash = squashes.pop(0)
+            migration = loader.replacements[(squash_app, squash)]
+            replaced.setdefault(squash_app, {})[squash] = [
+                name if a == squash_app else f"{a}.{name}" for a, name in migration.replaces
+            ]
+            squashes += [key for key in migration.replaces if key in loader.replacements]
     lines = "".join(f"{app}.{name}\n" for app, names in migrations.items() for name in names)
     return {"hash": hashlib.sha256(lines.encode()).hexdigest(), "migrations": migrations, "replaced": replaced}
 
@@ -207,12 +211,14 @@ def _returns(annotation) -> str:
 
 
 def _migrated_pk(model, migrated):
-    """The primary key of an automatic many-to-many table as its migration created it.
+    """The primary key of an automatic many-to-many table as the migration state builds it.
 
     Django gives the model the key of its app's `default_auto_field`, but a migration builds the
     table from a historical model, which takes `DEFAULT_AUTO_FIELD`: `auth_user_groups.id` is a
     bigint when the project's default is `BigAutoField`, though `User.groups.through` says
-    `AutoField`. The database is what the generated code reads, so its key wins."""
+    `AutoField`. This is the key a migration creates under the current `DEFAULT_AUTO_FIELD`; a
+    table created before that setting changed keeps its older type, which only the database
+    shows (the generated smoke test fails on it), not the export."""
     if not model._meta.auto_created:
         return None
     try:

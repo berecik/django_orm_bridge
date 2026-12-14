@@ -228,3 +228,53 @@ async fn another_database_error_is_the_database_variant() {
         Err(BridgeError::Db(_))
     ));
 }
+
+/// B replaces the squash A and 0003; A replaces 0001 and 0002.
+const NESTED: SchemaVersion = SchemaVersion {
+    hash: "nested",
+    migrations: &[("nested", &["B"])],
+    replaced: &[
+        ("nested", "A", &["0001", "0002"]),
+        ("nested", "B", &["A", "0003"]),
+    ],
+};
+
+#[tokio::test]
+async fn a_nested_squash_applied_after_the_inner_one_is_accepted() {
+    let rows = [
+        ("nested", "0001"),
+        ("nested", "0002"),
+        ("nested", "A"),
+        ("nested", "B"),
+    ];
+    let db = connect("nested_all", Some(&rows)).await;
+    assert!(ensure_schema(&db, &NESTED).await.is_ok());
+}
+
+#[tokio::test]
+async fn only_the_outer_squash_is_accepted() {
+    let db = connect("nested_outer", Some(&[("nested", "B")])).await;
+    assert!(ensure_schema(&db, &NESTED).await.is_ok());
+}
+
+#[tokio::test]
+async fn the_migrations_under_both_squashes_are_accepted() {
+    let rows = [("nested", "0001"), ("nested", "0002"), ("nested", "0003")];
+    let db = connect("nested_inner", Some(&rows)).await;
+    assert!(ensure_schema(&db, &NESTED).await.is_ok());
+}
+
+#[tokio::test]
+async fn the_first_of_the_nested_migrations_alone_is_missing_the_outer_squash() {
+    let db = connect("nested_first", Some(&[("nested", "0001")])).await;
+    match ensure_schema(&db, &NESTED).await {
+        Err(BridgeError::Schema {
+            missing,
+            unexpected,
+        }) => {
+            assert_eq!(missing, ["nested.B"]);
+            assert!(unexpected.is_empty());
+        }
+        other => panic!("expected Schema, got {other:?}"),
+    }
+}

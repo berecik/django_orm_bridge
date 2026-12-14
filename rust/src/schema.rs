@@ -17,8 +17,8 @@ pub struct SchemaVersion {
     /// For every app, its migration names in the order Django applies them. A squashed
     /// migration stands for the migrations it replaces, which are not listed.
     pub migrations: &'static [(&'static str, &'static [&'static str])],
-    /// For every squashed migration of `migrations`: its app, its name and the names it
-    /// replaces (`other_app.name` for one of another app). Django records a squash and
+    /// For every squashed migration of `migrations`, and every squash those replace: its app,
+    /// its name and the names it replaces (`other_app.name` for one of another app). Django records a squash and
     /// the migrations it replaces alike, whichever way the database got there.
     pub replaced: &'static [(&'static str, &'static str, &'static [&'static str])],
 }
@@ -40,14 +40,34 @@ impl SchemaVersion {
             })
             .collect()
     }
+
+    /// Whether `label` counts as applied: it is, or it is a squash and everything it replaces
+    /// counts as applied by the same rule (a squash may replace a squash).
+    fn satisfied(&self, label: &str, applied: &BTreeSet<String>) -> bool {
+        if applied.contains(label) {
+            return true;
+        }
+        let covers = self.replaced_by(label);
+        !covers.is_empty() && covers.iter().all(|r| self.satisfied(r, applied))
+    }
+
+    /// Everything `label` replaces, directly or through the squashes it replaces.
+    fn covered(&self, label: &str, into: &mut BTreeSet<String>) {
+        for replaced in self.replaced_by(label) {
+            if into.insert(replaced.clone()) {
+                self.covered(&replaced, into);
+            }
+        }
+    }
 }
 
 /// Checks that `django_migrations` holds the migrations of `expected` for its apps, and no other
 /// migration of those apps.
 ///
-/// A squashed migration is satisfied when it is applied or when everything it replaces is; what
-/// it replaces is never unexpected. Rows of other apps are ignored. `hash` identifies the
-/// generated list and is not compared with the database.
+/// A squashed migration is satisfied when it is applied or when everything it replaces is, by the
+/// same rule for a squash it replaces; what it replaces, directly or not, is never unexpected.
+/// Rows of other apps are ignored. `hash` identifies the generated list and is not compared with
+/// the database.
 ///
 /// The table is looked up through the connection's search path. Call this on a connection, not
 /// inside an open transaction: a missing table aborts the transaction.
@@ -94,13 +114,10 @@ pub async fn ensure_schema<C: ConnectionTrait>(
     let mut replaced = BTreeSet::new();
     let mut missing = Vec::new();
     for label in &wanted {
-        let covers = expected.replaced_by(label);
-        if !applied.contains(label)
-            && (covers.is_empty() || !covers.iter().all(|r| applied.contains(r)))
-        {
+        if !expected.satisfied(label, &applied) {
             missing.push(label.clone());
         }
-        replaced.extend(covers);
+        expected.covered(label, &mut replaced);
     }
     let unexpected: Vec<String> = applied
         .iter()

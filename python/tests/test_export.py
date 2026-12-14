@@ -193,3 +193,14 @@ def test_an_automatic_many_to_many_table_has_the_key_its_migration_made():
         pk = field(desc, label, "id")
         assert (pk["class"], pk["db_type"]) == ("django.db.models.BigAutoField", "bigint"), label
     assert field(desc, "auth.User", "id")["class"] == "django.db.models.AutoField"
+
+
+def test_a_squash_of_a_squash_reports_both(settings):
+    # B replaces the squash A and 0003; a database that applied A before B holds 0001, 0002 and A
+    settings.INSTALLED_APPS = [*settings.INSTALLED_APPS, "tests.example.nested"]
+    schema = describe()["schema"]
+    assert schema["migrations"]["nested"] == ["0001_squashed_0003_third"]
+    assert schema["replaced"]["nested"] == {
+        "0001_squashed_0003_third": ["0001_squashed_0002_more", "0003_third"],
+        "0001_squashed_0002_more": ["0001_initial", "0002_more"],
+    }
