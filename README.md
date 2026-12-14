@@ -24,10 +24,13 @@ floors today, each checked in CI (`python_floor`, `rust_floor`) as well as the n
 
 ## Install and use
 
+The public repository is [github.com/berecik/django_orm_bridge](https://github.com/berecik/django_orm_bridge), under the
+[MIT license](LICENSE). It mirrors the GitLab repository where the work and the pipeline run.
+
 The Python package lives in `python/`, the Rust support crate in `rust/`.
 
 ```sh
-uv add "django-orm-bridge @ git+ssh://git@gitlab.com/marysia-app/cityexplorer/django_orm_bridge.git#subdirectory=python"
+uv add "django-orm-bridge @ git+https://github.com/berecik/django_orm_bridge.git@v0.1.0#subdirectory=python"
 ```
 
 Add `"django_orm_bridge"` to `INSTALLED_APPS`. The management command `orm_bridge` has three
@@ -51,8 +54,8 @@ python manage.py orm_bridge parity --out parity.json
 `<out>/Cargo.toml`, or `django_models` for a new crate, so `--check` compares the generated tests,
 which name the crate, with the name it was created with; a `Cargo.toml` that names no package
 stops: `<out>/Cargo.toml names no package; pass --crate-name`) and `--bridge-crate` (the Cargo dependency on the support crate, default
-`{ git = "ssh://git@gitlab.com/marysia-app/cityexplorer/django_orm_bridge.git", tag = "v0.1.0" }`;
-the tag exists once the first release is tagged, until then pass a `path` or a `branch`).
+`{ git = "https://github.com/berecik/django_orm_bridge.git", tag = "v0.1.0" }`;
+pass a `path` or a `branch` to use another copy).
 With `--check` it writes nothing and exits 1 listing `not generated: <file>`, `differs: <file>`,
 `missing: <file>` and `stale: <file>` (a generated file a write would delete). Run it in CI next
 to `makemigrations --check`.
