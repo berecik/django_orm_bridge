@@ -82,7 +82,8 @@ def test_members(desc):
     assert member_desc(desc, "shop.Shop", "lon") == {
         "name": "lon", "kind": "shared", "rust": "generated", "returns": "float",
         "tree": {"op": "attr", "fn": "point_x", "type": "float",
-                 "x": {"op": "field", "name": "location", "type": "point"}},
+                 "x": {"op": "field", "name": "location", "type": "point",
+                       "class": "django.contrib.gis.db.models.PointField"}},
     }
     assert member_desc(desc, "shop.Shop", "product_count")["returns"] == "int"
     assert member_desc(desc, "shop.Product", "label")["returns"] == "str"

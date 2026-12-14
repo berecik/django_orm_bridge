@@ -10,6 +10,8 @@ class BadProduct(models.Model):
     shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name="+")
     title = models.CharField(max_length=64)
     note = models.TextField(null=True)
+    manual = models.FileField(upload_to="manuals/")
+    released = models.DateTimeField(null=True)
 
     class Meta:
         app_label = "bad"

@@ -11,6 +11,7 @@ from django.db.migrations.loader import MigrationLoader
 from django.db.models.fields import NOT_PROVIDED
 
 from .decorators import members_of
+from .fields import class_path
 from .translate import TranslationError, translate
 
 FORMAT = 1
@@ -75,19 +76,6 @@ def _schema(app_labels) -> dict:
             migrations[app] = names
     lines = "".join(f"{app}.{name}\n" for app, names in migrations.items() for name in names)
     return {"hash": hashlib.sha256(lines.encode()).hexdigest(), "migrations": migrations}
-
-
-def class_path(cls) -> str:
-    """The dotted name of a field class: its public `models` name when it has one."""
-    modules = [models]
-    if apps.is_installed("django.contrib.gis"):
-        from django.contrib.gis.db import models as gis_models
-
-        modules.append(gis_models)
-    for module in modules:
-        if getattr(module, cls.__name__, None) is cls:
-            return f"{module.__name__}.{cls.__name__}"
-    return f"{cls.__module__}.{cls.__qualname__}"
 
 
 def _column_class(field) -> str | None:

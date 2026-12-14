@@ -2,8 +2,9 @@
 
 Every node is `{"op": ..., "type": T}`. A result type T is `int`, `float`, `bool`, `str` or
 `{"optional": T}`; a `field` node may also carry an opaque type (`point`, `file`, `datetime`, ...)
-that only an `attr` node or a None test can consume. Anything outside the supported subset stops
-with a `TranslationError` naming file and line: nothing is ever approximated.
+that only an `attr` node, a None test or (for `file`) truthiness can consume. A `field` node
+also names its Django field class, as the export writes it. Anything outside the supported
+subset stops with a `TranslationError` naming file and line: nothing is ever approximated.
 """
 
 import ast
@@ -13,6 +14,8 @@ import types
 import typing
 
 from django.core.exceptions import FieldDoesNotExist
+
+from .fields import class_path
 
 
 class TranslationError(Exception):
@@ -35,6 +38,8 @@ NONE = _NoneType()
 _ANNOTATIONS = {int: "int", float: "float", bool: "bool", str: "str"}
 _NUMBERS = ("int", "float")
 _FORMATTABLE = ("int", "float", "bool", "str")
+# field types whose truthiness Python defines simply: 0, 0.0, False, "" and an empty file are falsy
+_TRUTHY = ("int", "float", "bool", "str", "file")
 
 _FIELD_TYPES = {
     **dict.fromkeys(
@@ -110,12 +115,23 @@ def _settle(node, t):
 
 class _Translator:
     def __init__(self, member, model):
-        self.func = member.func
         self.returns = member.returns
         self.model = model
-        self.path = inspect.getsourcefile(self.func)
-        lines, self.first_line = inspect.getsourcelines(self.func)
-        self.source = ast.parse(textwrap.dedent("".join(lines)))
+        self.path, self.first_line, self.source = self.read(member.func)
+
+    @staticmethod
+    def read(func):
+        """The path, first line and parsed source of `func`; a TranslationError if there is none."""
+        code = getattr(func, "__code__", None)
+        path = code.co_filename if code else "<unknown>"
+        line = code.co_firstlineno if code else 0
+        try:
+            path = inspect.getsourcefile(func) or path
+            lines, line = inspect.getsourcelines(func)
+            return path, line, ast.parse(textwrap.dedent("".join(lines)))
+        except (OSError, TypeError, SyntaxError) as error:
+            qualname = getattr(func, "__qualname__", repr(func))
+            raise TranslationError(path, line, f"source of {qualname} is not available: {error}") from error
 
     # --- errors -------------------------------------------------------------------------------
 
@@ -242,16 +258,18 @@ class _Translator:
         return method(e, narrowed)
 
     def condition(self, e, narrowed, at) -> dict:
-        """`e` used as a condition: a bool, or a str or nullable field tested for truthiness."""
+        """`e` used as a condition: a bool, or a field tested for truthiness the Python way."""
         if isinstance(e, ast.BoolOp):
             return self._BoolOp(e, narrowed, as_condition=True)
         node = self.expr(e, narrowed)
         t = node["type"]
         if t == "bool":
             return node
-        if t == "str" or (_is_optional(t) and node["op"] == "field"):
-            return {"op": "truthy", "type": "bool", "x": node}
-        self.unsupported(at)
+        if node["op"] != "field":
+            self.unsupported(at)
+        if _base(t) not in _TRUTHY:
+            self.fail(e, f"unsupported construct: truthiness of {_base(t)} field self.{node['name']}")
+        return {"op": "truthy", "type": "bool", "x": node}
 
     def _Constant(self, e, narrowed):
         value = e.value
@@ -279,6 +297,11 @@ class _Translator:
             self.unsupported(e)
         self.need_value(x, e.value, e)
         fn, t = found
+        if fn == "file_url" and not (x["op"] == "field" and x["name"] in narrowed):
+            # an empty file raises on `.url` in Python: only a truthiness test makes it safe
+            if x["op"] != "field":
+                self.unsupported(e)
+            self.fail(e.value, f"self.{x['name']} can be empty here; check it first")
         return {"op": "attr", "fn": fn, "type": t, "x": x}
 
     def field(self, e, narrowed):
@@ -296,7 +319,7 @@ class _Translator:
         t = _FIELD_TYPES.get(internal) or internal.removesuffix("Field").lower()
         if field.null and name not in narrowed:
             t = _optional(t)
-        return {"op": "field", "name": name, "type": t}
+        return {"op": "field", "name": name, "type": t, "class": class_path(type(field))}
 
     def _BinOp(self, e, narrowed):
         fn = _BIN.get(type(e.op))

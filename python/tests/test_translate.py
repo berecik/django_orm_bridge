@@ -5,7 +5,8 @@ import pytest
 from django.core.management import CommandError, call_command
 
 from django_orm_bridge.export import describe
-from django_orm_bridge.translate import TranslationError
+from django_orm_bridge.decorators import Member
+from django_orm_bridge.translate import TranslationError, translate
 from tests.example.bad.bad_models import BadProduct
 from tests.example.shop.models import Product, Shop
 from tests.helpers import member_desc, tree, tree_of
@@ -18,6 +19,10 @@ def refusal(func, src_model=Product):
     return str(e.value).split(": ", 1)[1]
 
 
+TITLE = "django.db.models.CharField"
+NOTE = "django.db.models.TextField"
+
+
 @pytest.fixture
 def desc():
     return describe()
@@ -28,14 +33,15 @@ def desc():
 
 def test_point_attribute():
     assert tree_of(Shop, "lon") == {"op": "attr", "fn": "point_x", "type": "float",
-                                    "x": {"op": "field", "name": "location", "type": "point"}}
+                                    "x": {"op": "field", "name": "location", "type": "point",
+                                          "class": "django.contrib.gis.db.models.PointField"}}
 
 
 def test_arithmetic_and_fstring():
     # Product.label: return f"{self.title} ({self.price_cents / 100})"
     t = tree_of(Product, "label")
     assert t["op"] == "fmt" and t["type"] == "str"
-    assert t["parts"][0] == {"op": "field", "name": "title", "type": "str"} and t["parts"][1] == " ("
+    assert t["parts"][0] == {"op": "field", "name": "title", "type": "str", "class": TITLE} and t["parts"][1] == " ("
 
 
 def test_narrowing_by_truthiness_gives_optional_result():
@@ -126,7 +132,7 @@ def test_none_literal_takes_the_optional_type():
     assert t["else"] == {"op": "lit", "value": None, "type": {"optional": "str"}}
 
 
-PRICE = {"op": "field", "name": "price_cents", "type": "int"}
+PRICE = {"op": "field", "name": "price_cents", "type": "int", "class": "django.db.models.IntegerField"}
 
 
 def test_arithmetic_keeps_python_types():
@@ -159,7 +165,7 @@ def test_plus_on_strings_is_concatenation():
         return self.title + "!"
 
     assert tree(f) == {"op": "bin", "fn": "+", "type": "str",
-                       "l": {"op": "field", "name": "title", "type": "str"},
+                       "l": {"op": "field", "name": "title", "type": "str", "class": TITLE},
                        "r": {"op": "lit", "value": "!", "type": "str"}}
 
 
@@ -211,9 +217,9 @@ def test_is_none_narrows_the_field():
 
     t = tree(f)
     assert t["test"] == {"op": "is_none", "negate": True, "type": "bool",
-                         "x": {"op": "field", "name": "note", "type": {"optional": "str"}}}
+                         "x": {"op": "field", "name": "note", "type": {"optional": "str"}, "class": NOTE}}
     assert t["then"] == {"op": "call", "fn": "upper", "type": "str", "args": [],
-                         "x": {"op": "field", "name": "note", "type": "str"}}
+                         "x": {"op": "field", "name": "note", "type": "str", "class": NOTE}}
     assert tree(g)["test"]["negate"] is False and tree(g)["else"]["type"] == "str"
 
 
@@ -230,7 +236,7 @@ def test_narrowing_through_and_not_and_fall_through():
     t = tree(g)
     assert t["test"] == {"op": "not", "type": "bool",
                          "x": {"op": "truthy", "type": "bool",
-                               "x": {"op": "field", "name": "note", "type": {"optional": "str"}}}}
+                               "x": {"op": "field", "name": "note", "type": {"optional": "str"}, "class": NOTE}}}
     assert t["else"]["fn"] == "strip" and t["else"]["x"]["type"] == "str"
 
 
@@ -240,7 +246,7 @@ def test_str_is_truthy_in_conditions():
 
     t = tree(f)
     assert t["test"]["args"][0] == {"op": "truthy", "type": "bool",
-                                    "x": {"op": "field", "name": "title", "type": "str"}}
+                                    "x": {"op": "field", "name": "title", "type": "str", "class": TITLE}}
 
 
 def test_elif():
@@ -279,7 +285,8 @@ def test_foreign_key_column_is_a_field():
     def f(self) -> int:
         return self.shop_id + 1
 
-    assert tree(f)["l"] == {"op": "field", "name": "shop_id", "type": "int"}
+    assert tree(f)["l"] == {"op": "field", "name": "shop_id", "type": "int",
+                            "class": "django.db.models.ForeignKey"}
 
 
 # --- refusals -----------------------------------------------------------------------------------
@@ -323,7 +330,7 @@ def test_refusals():
         return self.title and "x"
 
     def int_condition(self) -> str:
-        return "a" if self.price_cents else "b"
+        return "a" if self.price_cents + 1 else "b"
 
     def parameter(self, other) -> int:
         return 1
@@ -366,3 +373,122 @@ def test_refusals():
     assert refusal(mixed_branches) == "unsupported construct: IfExp"
     assert refusal(assignment) == "unsupported construct: Assign"
     assert refusal(none_in_fstring) == "self.note can be None here; handle None first"
+
+
+# --- fix round 1 --------------------------------------------------------------------------------
+
+
+MANUAL = {"op": "field", "name": "manual", "type": "file", "class": "django.db.models.FileField"}
+
+
+def test_file_url_needs_a_truthiness_check_even_on_a_non_null_field():
+    # an empty FieldFile raises ValueError on `.url` in Python, null or not
+    def guarded(self) -> str:
+        return self.manual.url if self.manual else ""
+
+    def guarded_by_not(self) -> str:
+        if not self.manual:
+            return ""
+        return self.manual.url
+
+    def unguarded(self) -> str:
+        return self.manual.url
+
+    t = tree(guarded, BadProduct)
+    assert t["test"] == {"op": "truthy", "type": "bool", "x": MANUAL}
+    assert t["then"] == {"op": "attr", "fn": "file_url", "type": "str", "x": MANUAL}
+    assert tree(guarded_by_not, BadProduct)["else"]["fn"] == "file_url"
+    assert refusal(unguarded, BadProduct) == "self.manual can be empty here; check it first"
+
+
+def test_truthiness_of_numbers_and_bools_follows_python():
+    def number(self) -> str:
+        return "a" if self.price_cents else "b"
+
+    t = tree(number)
+    assert t["test"] == {"op": "truthy", "type": "bool", "x": PRICE}
+
+
+def test_truthiness_is_only_for_fields_of_plain_or_file_type():
+    def json_field(self) -> str:
+        return "a" if self.meta else "b"
+
+    def point_field(self) -> bool:
+        return not self.location
+
+    def datetime_field(self) -> str:
+        if self.released:
+            return "a"
+        return "b"
+
+    def datetime_is_none(self) -> bool:
+        return self.released is not None
+
+    def str_expression(self) -> str:
+        return "a" if self.title.strip() else "b"
+
+    assert refusal(json_field, Shop) == "unsupported construct: truthiness of json field self.meta"
+    assert refusal(point_field, Shop) == "unsupported construct: truthiness of point field self.location"
+    assert refusal(datetime_field, BadProduct) == (
+        "unsupported construct: truthiness of datetime field self.released")
+    assert tree(datetime_is_none, BadProduct)["op"] == "is_none"
+    assert refusal(str_expression) == "unsupported construct: IfExp"
+
+
+def test_source_problems_keep_the_location_format():
+    namespace = {}
+    exec(compile("def generated(self) -> int:\n    return 1\n", "<generated>", "exec"), namespace)
+    with pytest.raises(TranslationError) as e:
+        tree(namespace["generated"])
+    assert str(e.value) == "<generated>:1: source of generated is not available: could not get source code"
+
+    class Holder:
+        def unparsable(self) -> str:
+            return """a
+b"""
+
+    with pytest.raises(TranslationError) as e:
+        tree(Holder.unparsable)
+    assert re.match(r".*test_translate\.py:\d+: source of .*Holder\.unparsable is not available: ", str(e.value))
+
+    with pytest.raises(TranslationError) as e:
+        translate(Member(name="ghost", kind="shared", rust="generated", returns=int), Product)
+    assert str(e.value).startswith("<unknown>:0: source of None is not available: ")
+
+
+def test_narrowing_does_not_reach_where_it_must_not():
+    def else_of_is_not_none(self) -> str:
+        if self.note is not None:
+            return "x"
+        return self.note.upper()
+
+    def else_of_and(self) -> str:
+        if self.note is not None and self.price_cents > 0:
+            return self.note
+        return self.note.upper()
+
+    def or_narrows_the_second_operand(self) -> bool:
+        return self.note is None or self.note.startswith("x")
+
+    assert refusal(else_of_is_not_none) == "self.note can be None here; handle None first"
+    assert refusal(else_of_and) == "self.note can be None here; handle None first"
+    assert tree(or_narrows_the_second_operand)["args"][1]["x"]["type"] == "str"
+
+
+def test_more_refusals():
+    def keyword_argument(self) -> bool:
+        return self.title.startswith(prefix="x")
+
+    def str_times_int(self) -> str:
+        return self.title * 2
+
+    def str_modulo(self) -> str:
+        return "%s" % self.title
+
+    def primary_key_alias(self) -> int:
+        return self.pk
+
+    assert refusal(keyword_argument) == "unsupported construct: Call"
+    assert refusal(str_times_int) == "unsupported construct: BinOp"
+    assert refusal(str_modulo) == "unsupported construct: BinOp"
+    assert refusal(primary_key_alias) == "self.pk is not a field of Product"
