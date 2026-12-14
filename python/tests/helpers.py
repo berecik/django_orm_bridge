@@ -76,6 +76,8 @@ def render(desc):
     return get_target("seaorm").render(desc, crate_name="django_models", bridge_crate=BRIDGE)
 
 
-def write_native_members(crate):
-    add_to_impl(crate / "src/custom/shop/shop.rs", "fn score(&self) -> f64 { 1.0 }")
+def write_native_members(crate, shop="fn score(&self) -> f64 { 1.0 }"):
+    """Write the native members of the example models into their custom files; `shop` is what
+    goes into the impl of `shop.Shop`."""
+    add_to_impl(crate / "src/custom/shop/shop.rs", shop)
     add_to_impl(crate / "src/custom/shapes/child.rs", 'fn shout(&self) -> String { "CHILD".into() }')

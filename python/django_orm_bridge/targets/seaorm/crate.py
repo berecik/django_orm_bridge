@@ -85,12 +85,18 @@ def _file_name(module: str) -> str:
     return module.removeprefix("r#")
 
 
+def _module(name: str, label: str) -> str:
+    """The Rust module of an app or a model. `mod` (as `r#mod`) would be in the file `mod.rs`, which
+    is the file of the enclosing module, so it becomes `mod_` (which no snake-cased name is)."""
+    module = types.rust_name(snake(name), label)
+    return "mod_" if module == "r#mod" else module
+
+
 def _entities(description: dict) -> dict[str, _Entity]:
     found, modules = {}, {}
     for desc in description["models"]:
         label = f"{desc['app']}.{desc['name']}"
-        entity = _Entity(desc, label, types.rust_name(snake(desc["app"]), label),
-                         types.rust_name(snake(desc["name"]), label))
+        entity = _Entity(desc, label, _module(desc["app"], label), _module(desc["name"], label))
         if entity.app in _CRATE_MODULES:
             raise TargetError(f"the app {entity.app} would become the crate's own module {entity.app}; "
                               "give the app another label or leave it out of ORM_BRIDGE")
@@ -398,6 +404,25 @@ def _schema_version(schema: dict) -> str:
     })
 
 
+class _Paths(dict):
+    """Files by path, rewritten or created once, of one crate: a path given twice (in either) stops,
+    as one file would silently replace the other."""
+
+    def __init__(self, files: "_Files"):
+        super().__init__()
+        self.files = files
+
+    def __setitem__(self, path, text):
+        if path in self.files.always or path in self.files.once:
+            raise TargetError(f"two files of the crate would be written to {path}")
+        super().__setitem__(path, text)
+
+
+class _Files:
+    def __init__(self):
+        self.always, self.once = _Paths(self), _Paths(self)
+
+
 def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
     entities = _entities(description)
     relations = _Relations(entities)
@@ -407,7 +432,7 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
         apps[entity.app].append(entity)
     apps = {app: sorted(models, key=lambda e: e.module) for app, models in sorted(apps.items())}
 
-    rendered = Rendered()
+    rendered = _Files()
     rendered.once["Cargo.toml"] = _render("Cargo.toml", {
         "header": "#" + HEADER_ONCE.removeprefix("//"),
         "name": json.dumps(crate_name),
@@ -440,4 +465,4 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
     rendered.always[f"{TESTS_DIR}/parity.rs"] = _render("parity.rs", {
         "header": HEADER_GENERATED, "crate": crate, "table": table, "arms": arms, "comments": comments,
     })
-    return rendered
+    return Rendered(always=dict(rendered.always), once=dict(rendered.once))

@@ -64,7 +64,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert "parity: none of the 2 entries was compared" in result.stdout, result.stdout
 
     # a value Rust does not compute fails, naming it
-    label = next(e for e in entries if e["member"] == "label")
+    label = next(e for e in entries if (e["model"], e["member"]) == ("shop.Product", "label"))
     wrong = [{**e, "value": e["value"] + "!"} if e is label else e for e in entries]
     result = parity_run(crate, migrated_database, wrong, tmp_path)
     assert result.returncode != 0

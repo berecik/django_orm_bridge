@@ -3,8 +3,6 @@
 import importlib
 import pkgutil
 
-from django.core.management import CommandError
-
 
 class TargetError(Exception):
     """Something in the description that a target cannot express exactly: generation stops."""
@@ -41,5 +39,5 @@ def _available() -> list[str]:
 def get_target(name: str) -> Target:
     names = _available()
     if name not in names:
-        raise CommandError(f"unknown target '{name}'; available: {', '.join(names)}")
+        raise TargetError(f"unknown target '{name}'; available: {', '.join(names)}")
     return importlib.import_module(f"{__name__}.{name}").target

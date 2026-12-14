@@ -88,6 +88,24 @@ def test_a_model_whose_only_columns_are_keys_is_not_updated(smoke):
     assert block(smoke, "shop.Shop_categories").endswith("\n    // no column but keys to update")
 
 
+def test_the_update_leaves_unique_columns_alone(smoke):
+    token = block(smoke, "shapes.Token")
+    assert "    changed.order = Set(" in token and "changed.code" not in token   # code is unique
+
+
+def test_the_update_leaves_columns_a_relation_points_to_alone():
+    # a later row's relation may point to the value: updating it would break the row or its relation
+    desc = describe()
+    model(desc, "shop.Product")["fields"].append({**field(desc, "shop.Product", "shop_id"), "name": "shop_name_id",
+                                                  "column": "shop_name_id", "null": True,
+                                                  "target_class": "django.db.models.CharField"})
+    model(desc, "shop.Product")["relations"].append({**relation(desc, "shop.Product", "shop"), "name": "shop_name",
+                                                     "column": "shop_name_id", "to_field": "name", "null": True,
+                                                     "related_name": None})
+    shop = block(render(desc).always["tests/smoke.rs"], "shop.Shop")
+    assert "changed.name" not in shop and "    changed.r#type = Set(" in shop
+
+
 def required_self_relation():
     desc = describe()
     relation(desc, "rules.Node", "parent")["null"] = False

@@ -1,7 +1,7 @@
 import re
 
 import pytest
-from django.core.management import CommandError
+from django.core.management import CommandError, call_command
 from django.db import models
 
 from django_orm_bridge.export import describe
@@ -43,9 +43,12 @@ def test_project_type_entries_win(settings):
     assert get_target("seaorm").rust_type({"class": "django.db.models.DurationField", "null": False}) == "i64"
 
 
-def test_unknown_target():
-    with pytest.raises(CommandError, match=r"^unknown target 'x'; available: seaorm$"):
+def test_unknown_target(tmp_path):
+    # library code raises TargetError; the command turns it into a CommandError with the same text
+    with pytest.raises(TargetError, match=r"^unknown target 'x'; available: seaorm$"):
         get_target("x")
+    with pytest.raises(CommandError, match=r"^unknown target 'x'; available: seaorm$"):
+        call_command("orm_bridge", "generate", "--target", "x", "--out", str(tmp_path))
 
 
 def test_unmapped_message_names_the_field(t):

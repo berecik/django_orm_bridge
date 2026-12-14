@@ -87,7 +87,8 @@ def _names(entities: dict, order: list[str]) -> dict[str, str]:
     names = {}
     for label in order:
         entity = entities[label]
-        base = f"{entity.app.removeprefix('r#')}_{entity.module.removeprefix('r#')}"
+        # `mod_` loses its underscore: `shapes_mod__values` would not be snake case
+        base = f"{entity.app.removeprefix('r#').rstrip('_')}_{entity.module.removeprefix('r#').rstrip('_')}"
         name, n = base, 1
         while name in names.values():
             n += 1
@@ -96,8 +97,15 @@ def _names(entities: dict, order: list[str]) -> dict[str, str]:
     return names
 
 
-def _block(entity, entities: dict, row: dict[str, str], inserted: set[str]) -> list[str]:
-    """Insert one row of `entity`, read it back and compare, update a column and compare."""
+def _pointed(entity, pointing: list) -> set[str]:
+    """The fields of `entity` that a relation (`to_field`) points to."""
+    return {writes.target_field(entity, r["to_field"])["name"] for _, r in pointing}
+
+
+def _block(entity, entities: dict, row: dict[str, str], inserted: set[str], pointed: set[str]) -> list[str]:
+    """Insert one row of `entity`, read it back and compare, update a column and compare. The column
+    updated is none a later row could point to or another row could share: no key, no unique column,
+    no column a relation points to."""
     label, module = entity.label, f"models::{entity.short}"
     var, values = row[label], f"{row[label]}_values"
     relations = {r["column"]: r for r in entity.desc["relations"]}
@@ -136,7 +144,8 @@ def _block(entity, entities: dict, row: dict[str, str], inserted: set[str]) -> l
         name = types.rust_name(f["name"], label)
         lines.append(f'    assert_eq!(&found.{name}, {values}.{name}.as_ref(), "{label}.{f["name"]}");')
     plain = [(n, f) for n, f in enumerate(entity.desc["fields"], start=1)
-             if f is not pk and f["column"] not in relations and not f["auto_now"] and not f["auto_now_add"]]
+             if f is not pk and f["column"] not in relations and not f["auto_now"] and not f["auto_now_add"]
+             and not f["unique"] and f["name"] not in pointed]
     plain.sort(key=lambda p: _sample(entity, p[1], p[0]) == _sample(entity, p[1], p[0] + 1))
     if not plain:
         lines.append("    // no column but keys to update")
@@ -165,9 +174,11 @@ def blocks(entities: dict) -> tuple[list[str], list[str], list[str]]:
     skipped, comments = _skipped(entities)
     order = _order(entities, skipped)
     row = _names(entities, order)
+    pointing = writes.referrers(entities)
     inserted, inserts = set(), []
     for label in order:
-        inserts.append("\n".join(_block(entities[label], entities, row, inserted)))
+        pointed = _pointed(entities[label], pointing[label])
+        inserts.append("\n".join(_block(entities[label], entities, row, inserted, pointed)))
         inserted.add(label)
     deletes = ["\n".join(_delete(entities[label], row)) for label in reversed(order)]
     return [f"    {c}" for c in comments], inserts, deletes
