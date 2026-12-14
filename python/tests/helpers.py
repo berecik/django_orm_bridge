@@ -1,4 +1,9 @@
-"""Lookups into a description and into the models, shared by the tests."""
+"""Lookups into a description and into the models, and Cargo for generated crates, shared by the tests."""
+
+import os
+import re
+import subprocess
+from pathlib import Path
 
 from django_orm_bridge import members_of, shared
 from django_orm_bridge.translate import translate
@@ -35,3 +40,21 @@ def tree_of(src_model, name):
 def tree(func, src_model=Product):
     """The tree of a function written in a test, read as a shared member of `src_model`."""
     return translate(shared(func).__orm_bridge__, src_model)
+
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+def add_to_impl(path, item):
+    """Write `item` into the empty `impl <Model>Shared for Model {}` of a custom file."""
+    text = path.read_text()
+    found, n = re.subn(r"(impl \w+Shared for Model) \{\}", lambda m: f"{m[1]} {{\n    {item}\n}}", text, count=1)
+    assert n == 1, f"no empty Shared impl in {path}"
+    path.write_text(found)
+
+
+def cargo(crate, *args, bridge_path):
+    """Run cargo in a generated crate; all generated crates share one target directory."""
+    assert f'path = "{bridge_path}"' in (crate / "Cargo.toml").read_text(), "the crate must use this support crate"
+    env = {**os.environ, "CARGO_TARGET_DIR": str(REPO / "target" / "generated")}
+    return subprocess.run(["cargo", *args], cwd=crate, env=env, capture_output=True, text=True)

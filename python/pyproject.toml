@@ -19,3 +19,4 @@ packages = ["django_orm_bridge"]
 DJANGO_SETTINGS_MODULE = "tests.example.settings"
 pythonpath = ["."]
 testpaths = ["tests"]
+markers = ["rust: runs Cargo on a generated crate (deselect with -m \"not rust\")"]

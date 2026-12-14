@@ -1,7 +1,7 @@
 """The SeaORM (Rust) target."""
 
 from .. import Target
-from . import printer, types
+from . import crate, printer, types
 
 
 class SeaOrm(Target):
@@ -21,6 +21,9 @@ class SeaOrm(Target):
 
     def print_expr(self, tree: dict) -> str:
         return printer.print_expr(tree)
+
+    def render(self, description: dict, crate_name: str, bridge_crate: str):
+        return crate.render(description, crate_name, bridge_crate)
 
 
 target = SeaOrm()

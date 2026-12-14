@@ -212,8 +212,8 @@ def test_samples_that_stop(t):
                   "null": False, "model": "x.Y", "name": "amount"}, 1)
 
 
-def test_render_is_not_part_of_this_target_yet(t):
+def test_the_base_target_does_not_render(t):
     from django_orm_bridge.targets import Target
 
     with pytest.raises(NotImplementedError):
-        Target().render({})
+        Target().render({}, crate_name="x", bridge_crate="{}")

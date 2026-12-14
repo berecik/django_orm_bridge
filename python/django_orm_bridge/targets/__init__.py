@@ -29,8 +29,8 @@ class Target:
         """The expression of a `@shared` member's tree, in the target's language."""
         raise NotImplementedError
 
-    def render(self, description: dict):
-        """The generated files of a description."""
+    def render(self, description: dict, crate_name: str, bridge_crate: str):
+        """The files of a crate for a description: a `generate.Rendered`."""
         raise NotImplementedError
 
 

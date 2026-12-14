@@ -1,0 +1,18 @@
+{{ header }}
+
+//! {{ label }}, the table {{ table }}.
+
+use sea_orm::entity::prelude::*;
+
+#[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+#[sea_orm(table_name = {{ table }})]
+pub struct Model {
+{{ columns }}
+}
+{% for comment in comments %}
+{{ comment }}{% endfor %}
+#[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+{{ relation_enum }}
+{% for item in items %}
+{{ item }}
+{% endfor %}

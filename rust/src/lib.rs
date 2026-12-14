@@ -4,6 +4,7 @@ mod error;
 mod geometry;
 mod pyfmt;
 mod pyops;
+pub mod settings;
 
 pub use error::BridgeError;
 pub use geometry::Geometry;

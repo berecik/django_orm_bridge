@@ -5,6 +5,10 @@ from pathlib import Path
 from django.core.management.base import BaseCommand, CommandError
 
 from django_orm_bridge.export import ExportError, describe, dumps
+from django_orm_bridge import generate
+from django_orm_bridge.targets import TargetError, get_target
+
+BRIDGE_CRATE = '{ git = "ssh://git@gitlab.com/marysia-app/cityexplorer/django_orm_bridge.git", tag = "v0.1.0" }'
 
 
 class Command(BaseCommand):
@@ -16,9 +20,35 @@ class Command(BaseCommand):
         export.add_argument("--output", required=True, help="The description file to write.")
         export.add_argument("--check", action="store_true", help="Write nothing; exit 1 with a diff if the file differs.")
         export.add_argument("--database", default="default")
+        gen = sub.add_parser("generate", help="Write the crate of a target from the models.")
+        gen.add_argument("--target", required=True, help="The target ORM, e.g. seaorm.")
+        gen.add_argument("--out", required=True, help="The crate directory.")
+        gen.add_argument("--crate-name", default="django_models", help="The package name of a new crate.")
+        gen.add_argument("--bridge-crate", default=BRIDGE_CRATE,
+                              help="The Cargo dependency of the support crate django_orm_bridge.")
+        gen.add_argument("--check", action="store_true",
+                              help="Write nothing; exit 1 listing the files that differ or are missing.")
+        gen.add_argument("--database", default="default")
 
     def handle(self, *args, action, **options):
         getattr(self, f"_{action}")(**options)
+
+    def _generate(self, target, out, crate_name, bridge_crate, check, database, **_):
+        try:
+            rendered = get_target(target).render(describe(database), crate_name=crate_name, bridge_crate=bridge_crate)
+        except (ExportError, TargetError) as error:
+            raise CommandError(str(error)) from error
+        out = Path(out)
+        if check:
+            lines = generate.check(rendered, out)
+            if lines:
+                self.stdout.write("\n".join(lines))
+                sys.exit(1)
+            return
+        kept = [rel for rel in generate.orphans(rendered, out) if rel.startswith(generate.CUSTOM_DIR + "/")]
+        generate.write(rendered, out)
+        for rel in kept:
+            self.stdout.write(f"kept: {rel} (its model is gone)")
 
     def _export(self, output, check, database, **_):
         try:
