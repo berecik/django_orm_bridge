@@ -36,6 +36,19 @@ class Shop(models.Model):
     def lat(self) -> float:
         return self.location.y
 
+    @property
+    @shared
+    def picture(self) -> str | None:
+        return self.logo.url if self.logo else self.logo_url
+
+    @shared(rust="native")
+    def score(self) -> float:
+        prices = [product.price_cents for product in self.products.all()]
+        total = 0
+        for price in prices:
+            total += price
+        return total / len(prices) if prices else 0.0
+
     @expression(Count("products"))
     def product_count(self) -> int: ...
 
@@ -50,6 +63,14 @@ class Product(models.Model):
     @shared
     def label(self) -> str:
         return f"{self.title} ({self.price_cents / 100})"
+
+    @property
+    @shared
+    def tier(self) -> str:
+        if self.price_cents >= 10000:
+            return "premium"
+        else:
+            return "standard"
 
 
 class Tagged(models.Model):

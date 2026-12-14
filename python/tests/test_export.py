@@ -68,7 +68,11 @@ def test_hidden_reverse_accessor_is_none(desc):
 
 
 def test_members(desc):
-    assert member_desc(desc, "shop.Shop", "lon") == {"name": "lon", "kind": "shared", "rust": "generated", "returns": "float"}
+    assert member_desc(desc, "shop.Shop", "lon") == {
+        "name": "lon", "kind": "shared", "rust": "generated", "returns": "float",
+        "tree": {"op": "attr", "fn": "point_x", "type": "float",
+                 "x": {"op": "field", "name": "location", "type": "point"}},
+    }
     assert member_desc(desc, "shop.Shop", "product_count")["returns"] == "int"
     assert member_desc(desc, "shop.Product", "label")["returns"] == "str"
     assert model(desc, "auth.User")["members"] == []

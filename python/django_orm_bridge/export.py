@@ -10,6 +10,7 @@ from django.db.migrations.loader import MigrationLoader
 from django.db.models.fields import NOT_PROVIDED
 
 from .decorators import members_of
+from .translate import TranslationError, translate
 
 FORMAT = 1
 
@@ -181,8 +182,15 @@ def _model(model, connection, labels) -> dict:
         "relations": [_relation(model, f, labels) for f in own if f.is_relation and f.remote_field],
         "many_to_many": [_many_to_many(model, f, labels) for f in meta.local_many_to_many],
         "reverse": _reverse(model, labels),
-        "members": [
-            {"name": m.name, "kind": m.kind, "rust": m.rust, "returns": _returns(m.returns)}
-            for m in members_of(model)
-        ],
+        "members": [_member(model, m) for m in members_of(model)],
     }
+
+
+def _member(model, member) -> dict:
+    found = {"name": member.name, "kind": member.kind, "rust": member.rust, "returns": _returns(member.returns)}
+    if member.kind == "shared" and member.rust == "generated":
+        try:
+            found["tree"] = translate(member, model)
+        except TranslationError as error:
+            raise ExportError(str(error)) from error
+    return found
