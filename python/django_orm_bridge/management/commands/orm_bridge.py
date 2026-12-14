@@ -10,7 +10,7 @@ from django_orm_bridge import generate, parity
 from django_orm_bridge.targets import TargetError, get_target
 
 DEFAULT_CRATE_NAME = "django_models"
-BRIDGE_CRATE = '{ git = "ssh://git@gitlab.com/marysia-app/cityexplorer/django_orm_bridge.git", tag = "v0.1.0" }'
+BRIDGE_CRATE = '{ git = "https://github.com/berecik/django_orm_bridge.git", tag = "v0.1.0" }'
 
 
 def _crate_name(out: Path) -> str:

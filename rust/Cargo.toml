@@ -3,6 +3,9 @@ name = "django_orm_bridge"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
+description = "Support crate for the SeaORM models django_orm_bridge generates from Django models"
+license = "MIT"
+repository = "https://github.com/berecik/django_orm_bridge"
 
 [dependencies]
 # the clock and random UUIDs, which SeaORM's own chrono and uuid leave out
