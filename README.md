@@ -336,7 +336,7 @@ table aborts the transaction).
 
 Once a squash is transitioned (the migrations it replaced deleted from the app, and its `replaces`
 removed), Django ignores the rows those migrations left in `django_migrations`; `ensure_schema`
-reports them as unexpected. Clear them with `python manage.py migrate --prune` (or delete the rows
+reports them as unexpected. Clear them with `python manage.py migrate <app> --prune` (or delete the rows
 by app and name).
 
 ## The generated tests
