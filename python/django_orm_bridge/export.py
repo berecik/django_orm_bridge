@@ -66,16 +66,24 @@ def _exported_models() -> list:
 
 
 def _schema(app_labels) -> dict:
-    graph = MigrationLoader(None).graph
-    migrations = {}
+    loader = MigrationLoader(None)
+    graph = loader.graph
+    migrations, replaced = {}, {}
     for app in sorted(set(app_labels)):
         names = []
         for leaf in graph.leaf_nodes(app):
             names += [n for a, n in graph.forwards_plan(leaf) if a == app and n not in names]
         if names:
             migrations[app] = names
+        # the loader keeps a squash and drops what it replaces (nothing counts as applied);
+        # Django records both, so the generated crate must know which names a squash stands for
+        for (squash_app, squash), migration in sorted(loader.replacements.items()):
+            if squash_app == app and squash in names:
+                replaced.setdefault(app, {})[squash] = [
+                    name if a == app else f"{a}.{name}" for a, name in migration.replaces
+                ]
     lines = "".join(f"{app}.{name}\n" for app, names in migrations.items() for name in names)
-    return {"hash": hashlib.sha256(lines.encode()).hexdigest(), "migrations": migrations}
+    return {"hash": hashlib.sha256(lines.encode()).hexdigest(), "migrations": migrations, "replaced": replaced}
 
 
 def _column_class(field) -> str | None:

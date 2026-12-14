@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use sea_orm::{ConnectionTrait, DbErr, RuntimeErr, Statement, sqlx};
+use sea_orm::{ConnectionTrait, DbErr, RuntimeErr, Statement, Value, sqlx};
 
 use crate::BridgeError;
 
@@ -14,27 +14,64 @@ const UNDEFINED_TABLE: &str = "42P01";
 pub struct SchemaVersion {
     /// A digest of the migration list, for telling two generated crates apart.
     pub hash: &'static str,
-    /// For every app, its migration names in the order Django applies them.
+    /// For every app, its migration names in the order Django applies them. A squashed
+    /// migration stands for the migrations it replaces, which are not listed.
     pub migrations: &'static [(&'static str, &'static [&'static str])],
+    /// For every squashed migration of `migrations`: its app, its name and the names it
+    /// replaces (`other_app.name` for one of another app). Django records a squash and
+    /// the migrations it replaces alike, whichever way the database got there.
+    pub replaced: &'static [(&'static str, &'static str, &'static [&'static str])],
 }
 
-/// Checks that `django_migrations` holds exactly the migrations of `expected` for its apps.
+impl SchemaVersion {
+    /// The labels (`app.name`) of what `app.squash` replaces.
+    fn replaced_by(&self, label: &str) -> Vec<String> {
+        self.replaced
+            .iter()
+            .filter(|(app, squash, _)| format!("{app}.{squash}") == label)
+            .flat_map(|(app, _, names)| {
+                names.iter().map(move |name| {
+                    if name.contains('.') {
+                        (*name).to_owned()
+                    } else {
+                        format!("{app}.{name}")
+                    }
+                })
+            })
+            .collect()
+    }
+}
+
+/// Checks that `django_migrations` holds the migrations of `expected` for its apps, and no other
+/// migration of those apps.
 ///
-/// Rows of other apps are ignored. The table is looked up through the connection's search path.
+/// A squashed migration is satisfied when it is applied or when everything it replaces is; what
+/// it replaces is never unexpected. Rows of other apps are ignored. `hash` identifies the
+/// generated list and is not compared with the database.
+///
+/// The table is looked up through the connection's search path. Call this on a connection, not
+/// inside an open transaction: a missing table aborts the transaction.
 pub async fn ensure_schema<C: ConnectionTrait>(
     db: &C,
     expected: &SchemaVersion,
 ) -> Result<(), BridgeError> {
-    let apps: Vec<String> = expected
+    let apps: Vec<Value> = expected
         .migrations
         .iter()
-        .map(|(app, _)| format!("'{}'", app.replace('\'', "''")))
+        .map(|(app, _)| Value::from(*app))
         .collect();
-    // `in ()` is not SQL; with no app to look at, the list holds one that no migration has
-    let apps = if apps.is_empty() { "''".to_owned() } else { apps.join(", ") };
-    let sql = format!("select app, name from django_migrations where app in ({apps})");
+    let placeholders: Vec<String> = (1..=apps.len()).map(|i| format!("${i}")).collect();
+    let filter = if apps.is_empty() {
+        "false".to_owned()
+    } else {
+        format!("app in ({})", placeholders.join(", "))
+    };
     let rows = db
-        .query_all(Statement::from_string(db.get_database_backend(), sql))
+        .query_all(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            format!("select app, name from django_migrations where {filter}"),
+            apps,
+        ))
         .await
         .map_err(|err| {
             if is_undefined_table(&err) {
@@ -54,8 +91,22 @@ pub async fn ensure_schema<C: ConnectionTrait>(
         .iter()
         .flat_map(|(app, names)| names.iter().map(move |name| format!("{app}.{name}")))
         .collect();
-    let missing: Vec<String> = wanted.difference(&applied).cloned().collect();
-    let unexpected: Vec<String> = applied.difference(&wanted).cloned().collect();
+    let mut replaced = BTreeSet::new();
+    let mut missing = Vec::new();
+    for label in &wanted {
+        let covers = expected.replaced_by(label);
+        if !applied.contains(label)
+            && (covers.is_empty() || !covers.iter().all(|r| applied.contains(r)))
+        {
+            missing.push(label.clone());
+        }
+        replaced.extend(covers);
+    }
+    let unexpected: Vec<String> = applied
+        .iter()
+        .filter(|label| !wanted.contains(*label) && !replaced.contains(*label))
+        .cloned()
+        .collect();
     if missing.is_empty() && unexpected.is_empty() {
         Ok(())
     } else {

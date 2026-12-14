@@ -367,8 +367,15 @@ def _schema_version(schema: dict) -> str:
         f"        ({types.rust_string(app)}, &[{', '.join(types.rust_string(n) for n in names)}]),\n"
         for app, names in sorted(schema["migrations"].items())
     )
+    replaced = "".join(
+        f"        ({types.rust_string(app)}, {types.rust_string(squash)}, "
+        f"&[{', '.join(types.rust_string(n) for n in names)}]),\n"
+        for app, squashes in sorted(schema["replaced"].items())
+        for squash, names in sorted(squashes.items())
+    )
     return _render("schema_version.rs", {
-        "header": HEADER_GENERATED, "hash": types.rust_string(schema["hash"]), "migrations": migrations,
+        "header": HEADER_GENERATED, "hash": types.rust_string(schema["hash"]),
+        "migrations": migrations, "replaced": replaced,
     })
 
 

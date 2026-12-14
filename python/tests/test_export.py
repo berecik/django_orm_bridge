@@ -93,6 +93,15 @@ def test_members(desc):
 def test_schema_block(desc):
     assert desc["schema"]["migrations"]["shop"] == ["0001_initial"]
     assert len(desc["schema"]["hash"]) == 64
+    assert desc["schema"]["replaced"] == {}
+
+
+def test_a_squashed_migration_is_reported_with_what_it_replaces(settings):
+    settings.INSTALLED_APPS = [*settings.INSTALLED_APPS, "tests.example.squashed"]
+    schema = describe()["schema"]
+    assert schema["migrations"]["squashed"] == ["0001_squashed_0002_more"]
+    assert schema["replaced"] == {"squashed": {"0001_squashed_0002_more": ["0001_initial", "0002_more"]}}
+    assert dumps(describe()) == dumps(describe())
 
 
 def test_exclude_narrows_and_dangling_relation_stops(settings):

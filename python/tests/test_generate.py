@@ -28,7 +28,16 @@ def test_schema_version_lists_the_migrations_and_the_hash(crate):
     assert text.startswith(GENERATED)
     assert '("shop", &["0001_initial"])' in text
     assert f'hash: "{describe()["schema"]["hash"]}"' in text
+    assert "    replaced: &[\n    ],\n" in text
     assert "pub use schema_version::SCHEMA_VERSION;" in (crate / "src/lib.rs").read_text()
+
+
+def test_schema_version_lists_what_a_squash_replaces(tmp_path, settings):
+    settings.INSTALLED_APPS = [*settings.INSTALLED_APPS, "tests.example.squashed"]
+    generate(tmp_path)
+    text = (tmp_path / "src/schema_version.rs").read_text()
+    assert '("squashed", &["0001_squashed_0002_more"])' in text
+    assert '("squashed", "0001_squashed_0002_more", &["0001_initial", "0002_more"])' in text
 
 
 def test_keyword_and_column_name(crate):

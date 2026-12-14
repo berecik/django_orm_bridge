@@ -10,6 +10,23 @@ use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
 const V: SchemaVersion = SchemaVersion {
     hash: "h",
     migrations: &[("shop", &["0001_initial", "0002_more"])],
+    replaced: &[],
+};
+
+const SQUASHED: SchemaVersion = SchemaVersion {
+    hash: "s",
+    migrations: &[("app", &["0001_squashed_0003"])],
+    replaced: &[(
+        "app",
+        "0001_squashed_0003",
+        &["0001_initial", "0002_a", "0003_b"],
+    )],
+};
+
+const NOTHING: SchemaVersion = SchemaVersion {
+    hash: "n",
+    migrations: &[],
+    replaced: &[],
 };
 
 fn database_url() -> String {
@@ -108,5 +125,106 @@ async fn a_missing_table_is_reported() {
     assert!(matches!(
         ensure_schema(&db, &V).await,
         Err(BridgeError::NoMigrationsTable)
+    ));
+}
+
+#[tokio::test]
+async fn missing_and_unexpected_are_both_reported() {
+    let db = connect("both", Some(&[("shop", "0001_initial"), ("shop", "0003_new")])).await;
+    let err = ensure_schema(&db, &V).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "database schema differs from the generated models: \
+         missing [shop.0002_more], unexpected [shop.0003_new]"
+    );
+}
+
+#[tokio::test]
+async fn only_the_squash_applied_is_accepted() {
+    let db = connect("squash_only", Some(&[("app", "0001_squashed_0003")])).await;
+    assert!(ensure_schema(&db, &SQUASHED).await.is_ok());
+}
+
+#[tokio::test]
+async fn the_squash_and_what_it_replaces_are_accepted() {
+    let rows = [
+        ("app", "0001_squashed_0003"),
+        ("app", "0001_initial"),
+        ("app", "0002_a"),
+        ("app", "0003_b"),
+    ];
+    let db = connect("squash_all", Some(&rows)).await;
+    assert!(ensure_schema(&db, &SQUASHED).await.is_ok());
+}
+
+#[tokio::test]
+async fn the_replaced_migrations_alone_are_accepted() {
+    let rows = [
+        ("app", "0001_initial"),
+        ("app", "0002_a"),
+        ("app", "0003_b"),
+    ];
+    let db = connect("squash_replaced", Some(&rows)).await;
+    assert!(ensure_schema(&db, &SQUASHED).await.is_ok());
+}
+
+#[tokio::test]
+async fn part_of_what_a_squash_replaces_is_missing_the_squash() {
+    let db = connect(
+        "squash_partial",
+        Some(&[("app", "0001_initial"), ("app", "0002_a")]),
+    )
+    .await;
+    match ensure_schema(&db, &SQUASHED).await {
+        Err(BridgeError::Schema {
+            missing,
+            unexpected,
+        }) => {
+            assert_eq!(missing, ["app.0001_squashed_0003"]);
+            assert!(unexpected.is_empty());
+        }
+        other => panic!("expected Schema, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_migration_next_to_a_squash_is_unexpected() {
+    let db = connect(
+        "squash_unknown",
+        Some(&[("app", "0001_squashed_0003"), ("app", "0009_x")]),
+    )
+    .await;
+    match ensure_schema(&db, &SQUASHED).await {
+        Err(BridgeError::Schema {
+            missing,
+            unexpected,
+        }) => {
+            assert!(missing.is_empty());
+            assert_eq!(unexpected, ["app.0009_x"]);
+        }
+        other => panic!("expected Schema, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn no_expected_apps_is_a_valid_query() {
+    let db = connect("no_apps", Some(&EXACT)).await;
+    assert!(ensure_schema(&db, &NOTHING).await.is_ok());
+    let db = connect("no_apps_no_table", None).await;
+    assert!(matches!(
+        ensure_schema(&db, &NOTHING).await,
+        Err(BridgeError::NoMigrationsTable)
+    ));
+}
+
+#[tokio::test]
+async fn another_database_error_is_the_database_variant() {
+    let db = connect("no_column", None).await;
+    db.execute_unprepared("create table django_migrations (app varchar(255) not null)")
+        .await
+        .unwrap();
+    assert!(matches!(
+        ensure_schema(&db, &V).await,
+        Err(BridgeError::Db(_))
     ));
 }
