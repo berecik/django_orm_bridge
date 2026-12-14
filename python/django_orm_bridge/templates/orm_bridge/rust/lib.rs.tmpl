@@ -1,7 +1,8 @@
 {{ header }}
 
-//! The Django models as SeaORM entities: `<app>::<model>` re-exports the generated module, and
-//! `custom` holds the files that are yours.
+//! The Django models as Rust structs, serialisable with serde, and SeaORM entities with the
+//! `seaorm` feature: `<app>::<model>` re-exports the generated module, and `custom` holds the files
+//! that are yours.
 
 // The modules mirror Django's apps and models, so an app may hold a model of its own name.
 #![allow(clippy::module_inception)]

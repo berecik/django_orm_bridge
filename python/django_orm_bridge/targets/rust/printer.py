@@ -12,7 +12,7 @@ translator and unwraps it there, where it is `Some`. Anything it does not know s
 import math
 
 from .. import TargetError
-from .types import class_rust, rust_name, rust_string
+from .types import IP, class_rust, rust_name, rust_string
 
 SUPPORT = "django_orm_bridge"
 
@@ -27,9 +27,9 @@ _STRINGS = ("str", "file")
 # Python truthiness of a value that is not None, as a predicate on `v: &T`.
 _TRUTHY = {"str": "!v.is_empty()", "file": "!v.is_empty()", "int": "*v != 0", "float": "*v != 0.0", "bool": "*v"}
 # The Rust types the type map may give a field the tree uses as each type.
-_HELD_AS = {"int": ("i16", "i32", "i64"), "float": ("f64",), "bool": ("bool",), "str": ("String", "IpNetwork"),
+_HELD_AS = {"int": ("i16", "i32", "i64"), "float": ("f64",), "bool": ("bool",), "str": ("String", IP),
             "file": ("String",), "point": ("django_orm_bridge::Geometry",)}
-_IP = "IpNetwork"
+_IP = IP
 _I64 = range(-(2**63), 2**63)
 
 

@@ -339,6 +339,7 @@ dependencies = [
  "chrono",
  "geo-types",
  "geozero",
+ "ipnetwork",
  "rust_decimal",
  "sea-orm",
  "serde",

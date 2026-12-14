@@ -11,7 +11,7 @@ from .. import TargetError
 from . import types, writes
 
 # The Rust types whose values are `Copy`; others are cloned when used twice.
-_COPY = {"i16", "i32", "i64", "f64", "bool", "Uuid", "Date", "Time", "DateTimeWithTimeZone", "Decimal", "IpNetwork"}
+_COPY = {"i16", "i32", "i64", "f64", "bool", types.UUID, types.DATE, types.TIME, types.DATETIME, types.DECIMAL, types.IP}
 
 
 def _rust(entity, f: dict) -> str:

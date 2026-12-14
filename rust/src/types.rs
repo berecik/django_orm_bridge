@@ -12,3 +12,5 @@ pub type Decimal = rust_decimal::Decimal;
 pub type Uuid = uuid::Uuid;
 /// `JSONField`.
 pub type Json = serde_json::Value;
+/// `GenericIPAddressField`; its JSON form is the address alone, through [`crate::serde_ip`].
+pub type IpNetwork = ipnetwork::IpNetwork;

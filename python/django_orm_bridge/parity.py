@@ -1,17 +1,27 @@
-"""The Python values of the generated `@shared` members on every row of a database.
+"""The Python values of the generated `@shared` members on every row of a database, and the rows.
 
 A generated crate's parity test computes the same members in Rust on the same rows and compares;
-this writes what it compares with. Each entry is `{"model", "pk", "member", "value"}`, or
+`entries` writes what it compares with. Each entry is `{"model", "pk", "member", "value"}`, or
 `{"model", "pk", "member", "error"}` (the exception's class) when the member raised one of the
 `ACCEPTED` exceptions on that row; any other exception stops.
+
+The crate's serde test reads every row as its model and writes it back; `rows` writes what it reads,
+`{"model", "row"}` per row, the row in the JSON form of the models: the description's field names,
+dates and times ISO 8601 (a datetime in the current time zone, with its offset), decimals and UUIDs
+as text, a geometry as `{"srid": 4326, "wkt": "POINT (19.9354 50.054)"}`, a file as its stored name,
+`null` for None. Text is written as the support crate writes it, so the JSON compares exactly.
 """
 
+import datetime
+import decimal
 import inspect
 import json
 import math
 import uuid
 
 from django.apps import apps
+from django.db.models.fields.files import FieldFile
+from django.utils import timezone
 
 from .export import describe
 
@@ -77,3 +87,117 @@ def entries(using: str = "default") -> list[dict]:
 def dumps(found: list[dict]) -> str:
     # json writes a float as its repr, the shortest text that reads back as the same double
     return json.dumps(found, ensure_ascii=False, indent=1, allow_nan=False) + "\n"
+
+
+# --- rows -----------------------------------------------------------------------------------------
+
+
+def _number(x: float) -> str:
+    """A coordinate as Rust's `Display` writes an f64: the shortest text that reads back, no exponent."""
+    if x == 0:
+        return "-0" if math.copysign(1, x) < 0 else "0"
+    return format(decimal.Decimal(repr(x)).normalize(), "f")
+
+
+def _coords(points) -> str:
+    return ", ".join(" ".join(_number(c) for c in point[:2]) for point in points)
+
+
+def _member(text: str) -> str:
+    """A member of a multi-geometry, `EMPTY` when it has no coordinates."""
+    return f"({text})" if text else "EMPTY"
+
+
+def _polygon(polygon) -> str:
+    return ", ".join(_member(_coords(ring.coords)) for ring in polygon)
+
+
+def _wkt(geom) -> str:
+    """The WKT of a 2D GEOS geometry as `django_orm_bridge::Geometry::to_wkt` writes it."""
+    kind = geom.geom_type
+    if geom.empty:
+        return f"{'LINESTRING' if kind == 'LinearRing' else kind.upper()} EMPTY"
+    match kind:
+        case "Point":
+            body = _coords([geom.coords])
+        case "LineString" | "LinearRing":
+            kind, body = "LineString", _coords(geom.coords)
+        case "Polygon":
+            body = _polygon(geom)
+        case "MultiPoint":
+            body = ", ".join(f"({_coords([p.coords])})" for p in geom)
+        case "MultiLineString":
+            body = ", ".join(_member(_coords(line.coords)) for line in geom)
+        case "MultiPolygon":
+            body = ", ".join(_member(_polygon(p)) if not p.empty else "EMPTY" for p in geom)
+        case "GeometryCollection":
+            body = ", ".join(_wkt(g) for g in geom)
+            return f"GEOMETRYCOLLECTION ({body})"
+        case _:
+            raise ParityError(f"no WKT for a {kind}")
+    return f"{kind.upper()} ({body})"
+
+
+def _fraction(microsecond: int) -> str:
+    """Fractional seconds as chrono writes them: none, milliseconds or microseconds."""
+    if not microsecond:
+        return ""
+    return f".{microsecond // 1000:03d}" if microsecond % 1000 == 0 else f".{microsecond:06d}"
+
+
+def _time(t: datetime.time) -> str:
+    return f"{t.hour:02d}:{t.minute:02d}:{t.second:02d}{_fraction(t.microsecond)}"
+
+
+def _date(d: datetime.date) -> str:
+    return f"{d.year:04d}-{d.month:02d}-{d.day:02d}"
+
+
+def _offset(offset: datetime.timedelta) -> str:
+    seconds = int(offset.total_seconds())
+    sign, seconds = ("-" if seconds < 0 else "+"), abs(seconds)
+    text = f"{sign}{seconds // 3600:02d}:{seconds // 60 % 60:02d}"
+    return text + (f":{seconds % 60:02d}" if seconds % 60 else "")
+
+
+def row_value(value, where: str):
+    """A column's value in the JSON form of the models."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ParityError(f"{where}: {value!r} has no JSON number")
+        return value
+    if isinstance(value, decimal.Decimal):
+        return format(value, "f")
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if isinstance(value, datetime.datetime):
+        if timezone.is_aware(value):
+            value = timezone.localtime(value)
+            return f"{_date(value)}T{_time(value.time())}{_offset(value.utcoffset())}"
+        return f"{_date(value)}T{_time(value.time())}"
+    if isinstance(value, datetime.date):
+        return _date(value)
+    if isinstance(value, datetime.time):
+        return _time(value)
+    if isinstance(value, FieldFile):
+        return value.name
+    if isinstance(value, (bytes, memoryview)):
+        return list(bytes(value))
+    if isinstance(value, (dict, list)):   # a JSONField's value
+        return value
+    if hasattr(value, "geom_type") and hasattr(value, "srid"):   # a GEOS geometry
+        return {"srid": value.srid, "wkt": _wkt(value)}
+    raise ParityError(f"{where}: no JSON form for a {type(value).__name__}")
+
+
+def rows(using: str = "default") -> list[dict]:
+    found = []
+    for desc in describe(using)["models"]:
+        label = f"{desc['app']}.{desc['name']}"
+        names = [f["name"] for f in desc["fields"]]
+        for row in apps.get_model(label)._base_manager.using(using).order_by("pk"):
+            found.append({"model": label, "row": {
+                name: row_value(getattr(row, name), f"{label}.{name}") for name in names}})
+    return found

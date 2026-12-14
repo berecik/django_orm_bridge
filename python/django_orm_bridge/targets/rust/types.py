@@ -1,4 +1,8 @@
-"""Django field classes -> SeaORM column types, column attributes and sample values."""
+"""Django field classes -> Rust field types, SeaORM column attributes, serde attributes and sample values.
+
+A field's type is a plain crate's type, named through the support crate (`django_orm_bridge::types`), so
+the model builds without SeaORM; the full path also keeps SeaORM's derive from guessing a column type
+from the name (it would take `DateTime` for a timestamp without a time zone)."""
 
 import datetime
 import ipaddress
@@ -16,7 +20,7 @@ from .. import TargetError
 
 class UnmappedField(TargetError):
     def __init__(self, model, field, cls):
-        super().__init__(f"{model}.{field}: no seaorm type for {cls}; add it to ORM_BRIDGE['TYPES']['seaorm']")
+        super().__init__(f"{model}.{field}: no rust type for {cls}; add it to ORM_BRIDGE['TYPES']['rust']")
 
 
 # Strict and reserved keywords: a field with one of these names is printed as a raw identifier.
@@ -36,7 +40,7 @@ def where(field: dict) -> str:
 def rust_name(name: str, model: str | None = None) -> str:
     """The Rust identifier of a field name: raw (`r#type`) for a keyword."""
     if name in NOT_RAW:
-        raise TargetError(f"{f'{model}.' if model else ''}{name}: no seaorm name for '{name}'; rename the field "
+        raise TargetError(f"{f'{model}.' if model else ''}{name}: no rust name for '{name}'; rename the field "
                           "(self, Self, super and crate cannot be Rust identifiers)")
     return f"r#{name}" if name in KEYWORDS else name
 
@@ -104,7 +108,7 @@ def _date(field, n):
 
 def _datetime(field, n):
     moment = datetime.datetime(2000, 1, 1, tzinfo=datetime.UTC) + datetime.timedelta(days=n)
-    return f'DateTimeWithTimeZone::parse_from_rfc3339("{moment.isoformat()}").unwrap()'
+    return f'{DATETIME}::parse_from_rfc3339("{moment.isoformat()}").unwrap()'
 
 
 def _ip(field, n):
@@ -154,12 +158,18 @@ class Entry:
     rust: str
     attrs: tuple[str, ...]
     sample: Callable[[dict, int], str]
+    # a module of serialize/deserialize functions for the JSON form, when the type's own serde
+    # impl does not write it; its `option` submodule does an `Option`
+    serde_with: str | None = None
 
 
 def _fixed(text):
     return lambda field, n: text
 
 
+_TYPES = "django_orm_bridge::types::"
+DATETIME, DATE, TIME, DECIMAL, UUID, JSON, IP = (
+    _TYPES + name for name in ("DateTime", "Date", "Time", "Decimal", "Uuid", "Json", "IpNetwork"))
 GEOMETRY_RUST = "django_orm_bridge::Geometry"
 # PostGIS casts both `geometry` and `geography` to and from EWKB `bytea`.
 GEOMETRY_ATTRS = ('column_type = "custom(\\"geometry\\")"', 'select_as = "bytea"', 'save_as = "geometry"')
@@ -177,14 +187,15 @@ _BUILT_IN = {
     **{_M + n: Entry("String", (), _string) for n in ("CharField", "TextField", "FileField")},
     _M + "BooleanField": Entry("bool", (), lambda f, n: "true" if n % 2 else "false"),
     _M + "FloatField": Entry("f64", (), lambda f, n: f"{n}.5"),
-    _M + "DecimalField": Entry("Decimal", (), _decimal),
-    _M + "DateTimeField": Entry("DateTimeWithTimeZone", (), _datetime),
-    _M + "DateField": Entry("Date", (), _date),
-    _M + "TimeField": Entry("Time", (), _time),
-    _M + "UUIDField": Entry("Uuid", (), lambda f, n: f"Uuid::from_u128({n})"),
-    _M + "JSONField": Entry("Json", (), _fixed("serde_json::json!({})")),
+    _M + "DecimalField": Entry(DECIMAL, (), _decimal),
+    _M + "DateTimeField": Entry(DATETIME, (), _datetime),
+    _M + "DateField": Entry(DATE, (), _date),
+    _M + "TimeField": Entry(TIME, (), _time),
+    _M + "UUIDField": Entry(UUID, (), lambda f, n: f"Uuid::from_u128({n})"),
+    _M + "JSONField": Entry(JSON, (), _fixed("serde_json::json!({})")),
     _M + "BinaryField": Entry("Vec<u8>", (), lambda f, n: f"{n}u64.to_be_bytes().to_vec()"),
-    _M + "GenericIPAddressField": Entry("IpNetwork", (), _ip),
+    # Django holds the address alone (`192.168.0.1`), which IpNetwork would write as `192.168.0.1/32`
+    _M + "GenericIPAddressField": Entry(IP, (), _ip, "django_orm_bridge::serde_ip"),
     _GEOMETRY: Entry(GEOMETRY_RUST, GEOMETRY_ATTRS, _geometry),
     _M + "ForeignKey": _RELATION,
 }
@@ -199,18 +210,26 @@ def _mro(path: str) -> tuple[list[str], type | None]:
     return [class_path(c) for c in cls.__mro__], cls
 
 
-def _project_entry(name: str, entry) -> Entry:
+def _project_entry(key: str, name: str, entry) -> Entry:
     if not isinstance(entry, dict) or not {"rust", "attrs", "sample"} <= entry.keys():
-        raise TargetError(f"ORM_BRIDGE['TYPES']['seaorm']['{name}'] needs the keys 'rust', 'attrs' and 'sample'")
-    return Entry(entry["rust"], tuple(entry["attrs"]), _fixed(entry["sample"]))
+        raise TargetError(f"ORM_BRIDGE['TYPES']['{key}']['{name}'] needs the keys 'rust', 'attrs' and 'sample'")
+    return Entry(entry["rust"], tuple(entry["attrs"]), _fixed(entry["sample"]), entry.get("serde_with"))
+
+
+def _project_types() -> dict[str, tuple[str, object]]:
+    """The project's entries by class, with the key they are under: `rust`, or `seaorm`, the
+    target's former name, where `rust` has none."""
+    types = getattr(settings, "ORM_BRIDGE", {}).get("TYPES", {})
+    return {name: (key, entry) for key in ("seaorm", "rust") for name, entry in types.get(key, {}).items()}
 
 
 def _find(field: dict) -> tuple[str, Entry | str]:
     """The matching map key and entry: project entries first, the most specific class first."""
-    project = getattr(settings, "ORM_BRIDGE", {}).get("TYPES", {}).get("seaorm", {})
+    project = _project_types()
     for name in _mro(field["class"])[0]:
         if name in project:
-            return name, _project_entry(name, project[name])
+            key, found = project[name]
+            return name, _project_entry(key, name, found)
         if name in _BUILT_IN:
             return name, _BUILT_IN[name]
     raise UnmappedField(field.get("model"), field.get("name"), field["class"])
@@ -224,7 +243,7 @@ def entry(field: dict) -> Entry:
             raise TargetError(f"{where(field)}: the description does not say what the relation points to")
         return entry({**field, "class": field["target_class"], "target_class": None})
     if name == _GEOMETRY and geometry_type(field)[0] == "geography":
-        return Entry(found.rust, GEOGRAPHY_ATTRS, found.sample)
+        return Entry(found.rust, GEOGRAPHY_ATTRS, found.sample, found.serde_with)
     return found
 
 
@@ -251,6 +270,16 @@ def column_attrs(field: dict) -> list[str]:
         if not issubclass(cls, AutoFieldMixin):
             attrs.append("auto_increment = false")
     return attrs + list(entry(field).attrs)
+
+
+def serde_attrs(field: dict, rust_name_: str) -> list[str]:
+    """The items of the field's `#[serde(...)]` attribute: the Django name of a keyword field, and
+    the module that writes the JSON form when the type's own impl does not."""
+    attrs = [f"rename = {rust_string(field['name'])}"] if rust_name_ != field["name"] else []
+    with_ = entry(field).serde_with
+    if with_:
+        attrs.append(f"with = {rust_string(with_ + '::option' if field['null'] else with_)}")
+    return attrs
 
 
 def sample(field: dict, n: int) -> str:

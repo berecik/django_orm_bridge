@@ -16,7 +16,7 @@ class Target:
         raise NotImplementedError
 
     def column_attrs(self, field: dict) -> list[str]:
-        """The items of the column's `#[sea_orm(...)]` attribute."""
+        """The items of the column's `sea_orm(...)` attribute."""
         raise NotImplementedError
 
     def sample(self, field: dict, n: int) -> str:
@@ -32,12 +32,17 @@ class Target:
         raise NotImplementedError
 
 
+# Former names of targets, still accepted.
+_ALIASES = {"seaorm": "rust"}
+
+
 def _available() -> list[str]:
     return sorted(m.name for m in pkgutil.iter_modules(__path__) if m.ispkg)
 
 
 def get_target(name: str) -> Target:
     names = _available()
+    name = _ALIASES.get(name, name)
     if name not in names:
         raise TargetError(f"unknown target '{name}'; available: {', '.join(names)}")
     return importlib.import_module(f"{__name__}.{name}").target

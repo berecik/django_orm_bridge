@@ -38,7 +38,7 @@ class Command(BaseCommand):
         export.add_argument("--check", action="store_true", help="Write nothing; exit 1 with a diff if the file differs.")
         export.add_argument("--database", default="default")
         gen = sub.add_parser("generate", help="Write the crate of a target from the models.")
-        gen.add_argument("--target", required=True, help="The target ORM, e.g. seaorm.")
+        gen.add_argument("--target", required=True, help="The target, e.g. rust.")
         gen.add_argument("--out", required=True, help="The crate directory.")
         gen.add_argument("--crate-name", help="The package name of the crate: by default the name in "
                                                "<out>/Cargo.toml, or django_models for a new crate.")
@@ -48,8 +48,11 @@ class Command(BaseCommand):
                               help="Write nothing; exit 1 listing the files that differ, are missing or are stale.")
         gen.add_argument("--database", default="default")
         par = sub.add_parser("parity", help="Write the Python values of the generated shared members on every row, "
-                                            "for the generated crate's parity test.")
-        par.add_argument("--out", required=True, help="The JSON file to write.")
+                                            "for the generated crate's parity test, and the rows themselves, for "
+                                            "its serde test.")
+        par.add_argument("--out", help="The JSON file of the members' values to write.")
+        par.add_argument("--rows", help="The JSON file to write every row of every model to, in the JSON form of "
+                                        "the models, for the generated crate's serde test.")
         par.add_argument("--database", default="default", help="The database whose rows are read.")
 
     def handle(self, *args, action, **options):
@@ -81,14 +84,18 @@ class Command(BaseCommand):
         for rel in foreign:
             self.stdout.write(f"kept: {rel} (not a generated file)")
 
-    def _parity(self, out, database, **_):
+    def _parity(self, out, rows, database, **_):
+        if not out and not rows:
+            raise CommandError("pass --out, --rows or both")
         try:
-            text = parity.dumps(parity.entries(database))
+            texts = [(out, parity.dumps(parity.entries(database)))] if out else []
+            texts += [(rows, parity.dumps(parity.rows(database)))] if rows else []
         except (ExportError, parity.ParityError) as error:
             raise CommandError(str(error)) from error
-        path = Path(out)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        for name, text in texts:
+            path = Path(name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
 
     def _export(self, output, check, database, **_):
         try:

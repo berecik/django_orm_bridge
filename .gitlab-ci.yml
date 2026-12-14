@@ -105,8 +105,9 @@ end_to_end:
         - target/generated
   script:
     # a C linker for Cargo, and Rust with Clippy (the tests run cargo clippy on generated crates)
+    # and the WebAssembly target (a generated crate's plain build is checked for it)
     - apt-get install -y -qq --no-install-recommends curl ca-certificates gcc libc6-dev
-    - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --component clippy --default-toolchain "$RUST_VERSION"
+    - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --component clippy --target wasm32-unknown-unknown --default-toolchain "$RUST_VERSION"
     - export PATH="$CARGO_HOME/bin:$PATH"
     - uv run pytest -W error -m rust
 
@@ -128,5 +129,6 @@ rust_floor:
     - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "$RUST_FLOOR"
     - export PATH="$CARGO_HOME/bin:$PATH"
     - (cd ../rust && cargo test)
-    # generates the example crate, writes its native members, and runs cargo check --all-targets
+    # generates the example crate, writes its native members, and runs cargo check --all-targets,
+    # plain and with the seaorm feature
     - uv run pytest -W error -m rust -k test_the_crate_compiles_once_native_members_are_written

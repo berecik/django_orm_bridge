@@ -105,3 +105,48 @@ fn empty_members_print_as_empty() {
     let back = Geometry::from_wkt(&g.to_wkt(), 4326).unwrap();
     assert_eq!(back.to_wkt(), g.to_wkt());
 }
+
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Addresses {
+    #[serde(with = "django_orm_bridge::serde_ip")]
+    one: django_orm_bridge::types::IpNetwork,
+    #[serde(with = "django_orm_bridge::serde_ip::option")]
+    maybe: Option<django_orm_bridge::types::IpNetwork>,
+}
+
+#[test]
+fn an_address_is_written_as_django_holds_it() {
+    for (one, maybe) in [
+        (
+            serde_json::json!("192.168.0.1"),
+            serde_json::json!("::ffff:192.168.0.1"),
+        ),
+        (serde_json::json!("10.0.0.0/8"), serde_json::Value::Null),
+        (
+            serde_json::json!("2001:db8::1"),
+            serde_json::json!("2001:db8::/32"),
+        ),
+    ] {
+        let json = serde_json::json!({"one": one, "maybe": maybe});
+        let read: Addresses = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), json);
+    }
+    let read: Addresses =
+        serde_json::from_value(serde_json::json!({"one": "192.168.0.1/32", "maybe": null}))
+            .unwrap();
+    assert_eq!(serde_json::to_value(&read).unwrap()["one"], "192.168.0.1");
+    assert!(
+        serde_json::from_value::<Addresses>(serde_json::json!({"one": "x", "maybe": null}))
+            .is_err()
+    );
+}
+
+#[test]
+fn the_schema_version_is_plain_data() {
+    const VERSION: django_orm_bridge::SchemaVersion = django_orm_bridge::SchemaVersion {
+        hash: "abc",
+        migrations: &[("shop", &["0001_initial"])],
+        replaced: &[],
+    };
+    assert_eq!(VERSION.migrations[0].1, ["0001_initial"]);
+}

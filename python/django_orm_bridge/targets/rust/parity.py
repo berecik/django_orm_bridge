@@ -6,7 +6,7 @@ from . import types
 # How a row's primary key is read from its JSON value, by the Rust type of the key.
 _KEYS = {
     **{t: f"serde_json::from_value::<{t}>(pk.clone())?" for t in ("i16", "i32", "i64", "String")},
-    "Uuid": 'Uuid::parse_str(pk.as_str().ok_or("a UUID key is a JSON string")?)?',
+    types.UUID: 'Uuid::parse_str(pk.as_str().ok_or("a UUID key is a JSON string")?)?',
 }
 
 

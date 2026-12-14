@@ -5,7 +5,8 @@ an empty file name, URLs and NULLs; prices that divide to exact and inexact floa
 zero, on both sides of the premium tier; titles with unicode, quotes and braces. The unusual
 shapes of `tests/example/shapes`: a parent row on its own and under children, a user-like row with
 and without an email, rows keyed by UUIDs, places on a geography column (one at the real model's
-default point), and a row of every constant default left as Django writes it.
+default point), and a row of every constant default left as Django writes it. Their JSON form (the
+serde test) carries floats in a JSON column, a decimal with trailing zeros and datetimes off UTC.
 """
 
 from django.contrib.gis.geos import Point, Polygon
@@ -14,7 +15,8 @@ from tests.example.shapes.models import Account, Area, Base, Child, Defaults, Pl
 from tests.example.shop.models import Product, Shop
 
 SHOPS = [
-    {"location": Point(21.0122, 52.2297, srid=4326), "logo": "logos/a b.png", "last_ip": "192.168.0.1"},
+    {"location": Point(21.0122, 52.2297, srid=4326), "logo": "logos/a b.png", "last_ip": "192.168.0.1",
+     "meta": {"rating": 0.1, "big": 1e300, "mixed": [1, 2.5, None, "x"]}},
     {"location": Point(-0.1276, 51.5072, srid=4326), "logo_url": "https://example.com/l.png", "type": "café"},
     {"location": Point(0.1, 0.2, srid=4326), "logo": "", "logo_url": "https://example.com/empty.png"},
     {"location": Point(0, 0, srid=4326), "logo": "logos/ł ó/x.png", "logo_url": "https://example.com/unused.png"},

@@ -1,5 +1,7 @@
 {{ header }}
 
+#![cfg(feature = "seaorm")]
+
 //! Every model takes a row, gives it back, changes it and deletes it, against the database of
 //! `DATABASE_URL`, which Django migrated from the same models (`ensure_schema` checks that first).
 //! One row per model, parents first; the test then deletes its own rows, children first, through

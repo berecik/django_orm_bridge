@@ -1,5 +1,7 @@
 {{ header }}
 
+#![cfg(feature = "seaorm")]
+
 //! The generated bodies of the `@shared` members compute what the Python members compute, row by
 //! row. `manage.py orm_bridge parity --out FILE` writes the Python values for every row of a
 //! database; run this test on the same database (`DATABASE_URL`) with `BRIDGE_PARITY_FILE=FILE`,

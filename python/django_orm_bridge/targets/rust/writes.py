@@ -18,13 +18,13 @@ SET = "sea_orm::ActiveValue::Set"
 
 # Callable defaults with a Rust counterpart: path -> (the Rust type it fits, the value).
 _CALLABLES = {
-    "builtins.dict": ("Json", "serde_json::json!({})"),
-    "builtins.list": ("Json", "serde_json::json!([])"),
-    "django.utils.timezone.now": ("DateTimeWithTimeZone", "now"),
-    "uuid.uuid4": ("Uuid", "django_orm_bridge::uuid4()"),
+    "builtins.dict": (types.JSON, "serde_json::json!({})"),
+    "builtins.list": (types.JSON, "serde_json::json!([])"),
+    "django.utils.timezone.now": (types.DATETIME, "now"),
+    "uuid.uuid4": (types.UUID, "django_orm_bridge::uuid4()"),
 }
 # What `auto_now` and `auto_now_add` store, by the Rust type of the column; `now` is a local.
-_NOW = {"DateTimeWithTimeZone": "now", "Date": "django_orm_bridge::today()", "Time": "django_orm_bridge::time_now()"}
+_NOW = {types.DATETIME: "now", types.DATE: "django_orm_bridge::today()", types.TIME: "django_orm_bridge::time_now()"}
 _INTEGERS = ("i16", "i32", "i64")
 
 
@@ -70,16 +70,16 @@ def _plain(rust: str, value) -> str | None:
         return "true" if value else "false"
     if rust == "String" and isinstance(value, str):
         return f"{types.rust_string(value)}.to_owned()"
-    if rust == "Json":
+    if rust == types.JSON:
         tokens = _json(value)
         return None if tokens is None else f"serde_json::json!({tokens})"
-    if rust == "Decimal" and isinstance(value, (int, float, str)) and not isinstance(value, bool):
+    if rust == types.DECIMAL and isinstance(value, (int, float, str)) and not isinstance(value, bool):
         try:
             number = decimal.Decimal(str(value))
         except decimal.InvalidOperation:
             return None
         return f"{types.rust_string(format(number, 'f'))}.parse::<Decimal>().unwrap()" if number.is_finite() else None
-    if rust == "Uuid" and isinstance(value, str):
+    if rust == types.UUID and isinstance(value, str):
         try:
             return f"Uuid::from_u128({uuid.UUID(value).int:#x})"
         except ValueError:
@@ -104,21 +104,21 @@ def _tagged(rust: str, f: dict, tag: str, value) -> str | None:
     """A constant exported as text with a type tag, as a Rust value of the column type; None when
     it has none (a naive datetime, whose instant depends on Django's TIME_ZONE, has none)."""
     if tag in ("decimal", "uuid") and isinstance(value, str):
-        return _plain(rust, value) if rust == {"decimal": "Decimal", "uuid": "Uuid"}[tag] else None
-    if tag == "date" and rust == "Date":
+        return _plain(rust, value) if rust == {"decimal": types.DECIMAL, "uuid": types.UUID}[tag] else None
+    if tag == "date" and rust == types.DATE:
         d = datetime.date.fromisoformat(value)
         return f"Date::from_ymd_opt({d.year}, {d.month}, {d.day}).unwrap()"
-    if tag == "time" and rust == "Time":
+    if tag == "time" and rust == types.TIME:
         t = datetime.time.fromisoformat(value)
         if t.tzinfo is not None:
             return None
         return f"Time::from_hms_micro_opt({t.hour}, {t.minute}, {t.second}, {t.microsecond}).unwrap()"
-    if tag == "datetime" and rust == "DateTimeWithTimeZone":
+    if tag == "datetime" and rust == types.DATETIME:
         moment = datetime.datetime.fromisoformat(value)
         offset = moment.utcoffset()
         if offset is None or offset.seconds % 60 or offset.microseconds:   # RFC 3339 offsets are whole minutes
             return None
-        return f"DateTimeWithTimeZone::parse_from_rfc3339({types.rust_string(moment.isoformat())}).unwrap()"
+        return f"{types.DATETIME}::parse_from_rfc3339({types.rust_string(moment.isoformat())}).unwrap()"
     if tag == "point" and rust == types.GEOMETRY_RUST and isinstance(value, dict):
         return _point(f, value)
     return None

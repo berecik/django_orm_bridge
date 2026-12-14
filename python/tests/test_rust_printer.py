@@ -15,7 +15,7 @@ def fld(name, t, cls):
 
 @pytest.fixture
 def p():
-    return get_target("seaorm").print_expr
+    return get_target("rust").print_expr
 
 
 def test_printer(p):
@@ -112,7 +112,7 @@ def test_ip_addresses_are_python_text(p):
 
 
 def test_a_field_held_as_another_rust_type_stops(p, settings):
-    settings.ORM_BRIDGE = {"TYPES": {"seaorm": {M + "CharField": {"rust": "MyText", "attrs": [], "sample": "x"}}}}
+    settings.ORM_BRIDGE = {"TYPES": {"rust": {M + "CharField": {"rust": "MyText", "attrs": [], "sample": "x"}}}}
     with pytest.raises(TargetError, match=r"^self\.title: no faithful conversion of MyText to a Python str"):
         p(fld("title", "str", "CharField"))
 
@@ -123,7 +123,7 @@ def test_a_field_node_without_class_stops(p):
 
 
 def test_a_field_named_self_stops(p):
-    with pytest.raises(TargetError, match=r"no seaorm name for 'self'"):
+    with pytest.raises(TargetError, match=r"no rust name for 'self'"):
         p(fld("self", "int", "BigIntegerField"))
 
 
@@ -281,7 +281,7 @@ _CLASSES = {"str": "CharField", "file": "FileField", "int": "IntegerField", "flo
 
 def truthy(t, optional=True):
     x = fld("x", {"optional": t} if optional else t, _CLASSES[t])
-    return get_target("seaorm").print_expr({"op": "truthy", "type": "bool", "x": x})
+    return get_target("rust").print_expr({"op": "truthy", "type": "bool", "x": x})
 
 
 def test_truthiness_follows_python():

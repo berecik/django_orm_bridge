@@ -5,6 +5,10 @@
 //! migrated by Django for the example project as `DATABASE_URL`, and writes into the custom file
 //! of `shop.Product` the override `fn tier(&self) -> String { "mine".into() }`. Each test makes and
 //! reads back its own rows only.
+//!
+//! It needs the crate's `seaorm` feature.
+
+#![cfg(feature = "seaorm")]
 
 use django_models::shop::product::ProductShared;
 use django_models::shop::{product, shop};

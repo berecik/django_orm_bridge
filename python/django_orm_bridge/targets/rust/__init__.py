@@ -1,11 +1,11 @@
-"""The SeaORM (Rust) target."""
+"""The Rust target: plain serialisable models, SeaORM entities behind the crate's `seaorm` feature."""
 
 from .. import Target
 from . import crate, printer, types
 
 
-class SeaOrm(Target):
-    name = "seaorm"
+class Rust(Target):
+    name = "rust"
 
     def rust_type(self, field: dict) -> str:
         return types.rust_type(field)
@@ -26,4 +26,4 @@ class SeaOrm(Target):
         return crate.render(description, crate_name, bridge_crate)
 
 
-target = SeaOrm()
+target = Rust()

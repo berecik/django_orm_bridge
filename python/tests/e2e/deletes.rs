@@ -4,6 +4,10 @@
 //!
 //! Copied into a generated crate's `tests/` by `tests/test_generate_writes.py`, which passes a
 //! database migrated by Django as `DATABASE_URL`. Each test makes and checks its own rows only.
+//!
+//! It needs the crate's `seaorm` feature.
+
+#![cfg(feature = "seaorm")]
 
 use django_models::rules::{album, artist, city, country, holder, keeper, node, passport, person, pet, region, song, x};
 use django_orm_bridge::BridgeError;

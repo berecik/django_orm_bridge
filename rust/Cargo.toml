@@ -9,12 +9,14 @@ repository = "https://github.com/berecik/django_orm_bridge"
 
 [features]
 default = []
-# Everything that names SeaORM: the `Geometry` value conversions, `write`, `schema`, `BridgeError::Db`.
+# Everything that names SeaORM: the `Geometry` value conversions, `write`, `ensure_schema`, `BridgeError::Db`.
 seaorm = ["dep:sea-orm", "chrono/clock", "uuid/v4"]
 
 [dependencies]
 chrono = { version = "0.4.46", default-features = false, features = ["serde"] }
 geo-types = "0.7.21"
+# the version SeaORM's `with-ipnetwork` uses, so its IpNetwork is this one
+ipnetwork = "0.20.0"
 geozero = { version = "0.15.1", default-features = false, features = ["with-wkb", "with-wkt", "with-geo"] }
 rust_decimal = { version = "1", default-features = false, features = ["std", "serde"] }
 sea-orm = { version = "1.1.20", optional = true, default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-chrono", "with-json", "with-uuid", "with-ipnetwork"] }

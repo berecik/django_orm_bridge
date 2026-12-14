@@ -57,6 +57,10 @@ def add_to_impl(path, item):
     path.write_text(found)
 
 
+# Cargo's arguments for the build of a generated crate with SeaORM.
+SEAORM = ("--features", "seaorm")
+
+
 def cargo(crate, *args, bridge_path, env=None):
     """Run cargo in a generated crate; all generated crates share one target directory."""
     assert f'path = "{bridge_path}"' in (crate / "Cargo.toml").read_text(), "the crate must use this support crate"
@@ -69,11 +73,11 @@ BRIDGE = f'{{ path = "{REPO / "rust"}" }}'
 
 def generate(out, *args):
     """Generate the example project's crate into `out`, on this support crate."""
-    call_command("orm_bridge", "generate", "--target", "seaorm", "--out", str(out), "--bridge-crate", BRIDGE, *args)
+    call_command("orm_bridge", "generate", "--target", "rust", "--out", str(out), "--bridge-crate", BRIDGE, *args)
 
 
 def render(desc):
-    return get_target("seaorm").render(desc, crate_name="django_models", bridge_crate=BRIDGE)
+    return get_target("rust").render(desc, crate_name="django_models", bridge_crate=BRIDGE)
 
 
 def write_native_members(crate, shop="fn score(&self) -> f64 { 1.0 }"):

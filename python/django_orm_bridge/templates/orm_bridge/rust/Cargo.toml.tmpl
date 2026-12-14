@@ -6,10 +6,16 @@ version = "0.1.0"
 edition = "2024"
 rust-version = {{ rust_version }}
 
+[features]
+default = []
+# The models as SeaORM entities, with their relations and the write and delete functions.
+seaorm = ["dep:sea-orm", "django_orm_bridge/seaorm"]
+
 [dependencies]
 django_orm_bridge = {{ bridge_crate }}
-sea-orm = { version = {{ sea_orm_version }}, default-features = false, features = {{ sea_orm_features }} }
-# float_roundtrip: the parity test compares floats read from JSON exactly
+sea-orm = { version = {{ sea_orm_version }}, optional = true, default-features = false, features = {{ sea_orm_features }} }
+serde = { version = "1", features = ["derive"] }
+# float_roundtrip: the parity and serde tests compare floats read from JSON exactly
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 
 [dev-dependencies]

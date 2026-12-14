@@ -1,16 +1,20 @@
-"""Render a whole SeaORM crate from a description.
+"""Render a whole Rust crate from a description.
 
 Every model gets a generated file (rewritten on every run) and a custom file (created once). The
-generated file holds the entity, its relations, `<Model>Shared`, a trait whose default methods
-are the generated bodies of the `@shared` members, and a `<name>_expr()` function per `@expression`
-member; the custom file implements that trait and `ActiveModelBehavior`, so overriding a member
-there survives every regeneration. The crate's `tests/` gets a smoke test and a parity test.
+generated file holds `Model`, one struct that always derives serde and is a SeaORM entity with the
+crate's `seaorm` feature, and `<Model>Shared`, a trait whose default methods are the generated
+bodies of the `@shared` members; with the feature, also the relations, the write and delete
+functions and a `<name>_expr()` function per `@expression` member. The custom file implements the
+trait and, with the feature, `ActiveModelBehavior`, so overriding a member there survives every
+regeneration. The crate's `tests/` gets a serde test, which needs no database, and a smoke test and
+a parity test, which need the feature.
 
 All the decisions are made here; the templates only place ready strings.
 """
 
 import json
 import re
+import tomllib
 from collections import defaultdict
 from dataclasses import dataclass, field
 from functools import cache
@@ -20,7 +24,7 @@ from django.template.backends.django import DjangoTemplates
 
 from ...generate import CUSTOM_DIR, GENERATED_DIR, GENERATED_HEADER, TESTS_DIR, Rendered
 from .. import TargetError
-from . import parity, smoke, types, writes
+from . import parity, serde, smoke, types, writes
 from .names import snake, upper_camel
 from .printer import print_expr
 
@@ -50,9 +54,9 @@ def _fallback_engine() -> Engine:
 
 
 def _template(name: str):
-    """`orm_bridge/seaorm/<name>.tmpl` from the project's Django template engine, so a project overrides one by name."""
+    """`orm_bridge/rust/<name>.tmpl` from the project's Django template engine, so a project overrides one by name."""
     engine = next((e.engine for e in engines.all() if isinstance(e, DjangoTemplates)), None) or _fallback_engine()
-    return engine.get_template(f"orm_bridge/seaorm/{name}.tmpl")
+    return engine.get_template(f"orm_bridge/rust/{name}.tmpl")
 
 
 def _render(name: str, context: dict) -> str:
@@ -125,15 +129,36 @@ def _not_snake(name: str) -> bool:
     return any(c.isupper() for c in name) or "__" in name.strip("_")
 
 
+# The longest line of a field attribute before it is broken over lines, as rustfmt breaks it.
+_ATTRIBUTE_WIDTH = 100
+SEAORM = 'feature = "seaorm"'
+CFG_SEAORM = f"#[cfg({SEAORM})]"
+
+
 def _column(entity: _Entity, f: dict) -> str:
     field_desc = {**f, "model": entity.label}
     attrs = types.column_attrs(field_desc)
     name = f["name"]
+    rust = types.rust_name(name, entity.label)
     if f["column"] == name and snake(upper_camel(name)) != name:
         # SeaORM would derive the column name from the snake-cased field name: name it as it is
         attrs.insert(0, f"column_name = {types.rust_string(f['column'])}")
-    attribute = f"    #[sea_orm({', '.join(attrs)})]\n" if attrs else ""
-    return f"{attribute}    pub {types.rust_name(name, entity.label)}: {types.rust_type(field_desc)},"
+    lines = []
+    if attrs:
+        inner = f"sea_orm({', '.join(attrs)})"
+        line = f"    #[cfg_attr({SEAORM}, {inner})]"
+        lines.append(line if len(line) <= _ATTRIBUTE_WIDTH else f"    #[cfg_attr(\n        {SEAORM},\n        {inner}\n    )]")
+    serde_attrs = types.serde_attrs(field_desc, rust)
+    if serde_attrs:
+        lines.append(f"    #[serde({', '.join(serde_attrs)})]")
+    return "\n".join([*lines, f"    pub {rust}: {types.rust_type(field_desc)},"])
+
+
+def seaorm_only(item: str) -> str:
+    """The item compiled only with the `seaorm` feature: the attribute goes after its doc comment."""
+    lines = item.split("\n")
+    at = next(i for i, line in enumerate(lines) if not line.startswith("///"))
+    return "\n".join([*lines[:at], CFG_SEAORM, *lines[at:]])
 
 
 # --- relations ------------------------------------------------------------------------------------
@@ -313,14 +338,14 @@ def _expression(entity: _Entity, member: dict) -> tuple[str | None, str]:
     if member["rust"] == "native":
         function = (f"/// {where}: written natively in the custom file.\n"
                     f"pub fn {name}() -> {returns} {{\n    <Model as {entity.trait}>::{name}()\n}}")
-        return f"    fn {name}() -> {returns};", function
+        return f"    {CFG_SEAORM}\n    fn {name}() -> {returns};", function
     return None, (f"/// {where}: the SQL of the Django expression, on this entity's table.\n"
                   f"pub fn {name}() -> {returns} {{\n    Expr::cust({types.rust_string(member['sql'])})\n}}")
 
 
-def _shared(entity: _Entity) -> list[str]:
-    """The trait of the shared members, the struct holding their generated bodies when there are
-    some, and the functions of the `@expression` members."""
+def _shared(entity: _Entity) -> tuple[list[str], list[str]]:
+    """The trait of the shared members and the struct holding their generated bodies when there are
+    some; and the functions of the `@expression` members, which name SeaORM."""
     methods, bodies, expressions = [], [], []
     for member in entity.desc["members"]:
         if member["kind"] == "expression":
@@ -346,7 +371,7 @@ def _shared(entity: _Entity) -> list[str]:
     head = f"pub trait {entity.trait}: std::borrow::Borrow<Model>"
     trait = doc + (f"{head} {{}}" if not methods else f"{head} {{\n" + "\n\n".join(methods) + "\n}")
     if not bodies:
-        return [trait, *expressions]
+        return [trait], expressions
     return [
         "/// The generated bodies of the shared members, which the trait's methods use by default.\n"
         "pub struct Generated<'a>(pub &'a Model);",
@@ -354,8 +379,7 @@ def _shared(entity: _Entity) -> list[str]:
         "    fn deref(&self) -> &Model {\n        self.0\n    }\n}",
         "impl Generated<'_> {\n" + "\n\n".join(bodies) + "\n}",
         trait,
-        *expressions,
-    ]
+    ], expressions
 
 
 # --- the crate ------------------------------------------------------------------------------------
@@ -363,14 +387,16 @@ def _shared(entity: _Entity) -> list[str]:
 
 def _generated_model(entity: _Entity, relations: _Relations, pointing: list, custom: str) -> str:
     relation_enum, comments, impls = _relations(entity, relations)
+    shared, expressions = _shared(entity)
     return _render("generated_model.rs", {
         "header": HEADER_GENERATED,
         "label": entity.label,
         "table": types.rust_string(entity.desc["table"]),
         "columns": "\n".join(_column(entity, f) for f in entity.desc["fields"]),
+        "shared": shared,
         "comments": comments,
         "relation_enum": relation_enum,
-        "items": impls + _shared(entity) + writes.items(entity, pointing),
+        "seaorm": [seaorm_only(item) for item in impls + expressions + writes.items(entity, pointing)],
         "custom": custom,
         # the Rust fields keep the Django names, which the shared members' code uses; the lint
         # fires on the derive's copies of the field too, so only the module can silence it
@@ -426,10 +452,17 @@ class _Files:
         self.always, self.once = _Paths(self), _Paths(self)
 
 
-def _with_seaorm_feature(bridge_crate: str) -> str:
-    """The support crate's inline table with `features = ["seaorm"]`: generated code names SeaORM."""
-    inner = bridge_crate.strip().removeprefix("{").removesuffix("}").strip()
-    return "{ " + (inner + ", " if inner else "") + 'features = ["seaorm"] }'
+def _bridge_crate(bridge_crate: str) -> str:
+    """The support crate's dependency as given, once it reads as a TOML inline table. It is written
+    as it is: the crate's own `seaorm` feature turns on the support crate's."""
+    try:
+        table = tomllib.loads(f"django_orm_bridge = {bridge_crate}")["django_orm_bridge"]
+    except tomllib.TOMLDecodeError as error:
+        table = error
+    if not isinstance(table, dict):
+        raise TargetError(f"--bridge-crate must be a TOML inline table, e.g. '{{ path = \"../rust\" }}'; "
+                          f"got {bridge_crate}")
+    return bridge_crate.strip()
 
 
 def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
@@ -446,7 +479,7 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
         "header": "#" + HEADER_ONCE.removeprefix("//"),
         "name": json.dumps(crate_name),
         "rust_version": json.dumps(RUST_VERSION),
-        "bridge_crate": _with_seaorm_feature(bridge_crate),
+        "bridge_crate": _bridge_crate(bridge_crate),
         "sea_orm_version": json.dumps(SEA_ORM_VERSION),
         "sea_orm_features": json.dumps(SEA_ORM_FEATURES, separators=(", ", ": ")),
     })
@@ -474,5 +507,8 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
     table, arms, comments = parity.blocks(entities)
     rendered.always[f"{TESTS_DIR}/parity.rs"] = _render("parity.rs", {
         "header": HEADER_GENERATED, "crate": crate, "table": table, "arms": arms, "comments": comments,
+    })
+    rendered.always[f"{TESTS_DIR}/serde.rs"] = _render("serde.rs", {
+        "header": HEADER_GENERATED, "crate": crate, "arms": serde.arms(entities),
     })
     return Rendered(always=dict(rendered.always), once=dict(rendered.once))

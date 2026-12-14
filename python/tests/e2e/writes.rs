@@ -4,6 +4,10 @@
 //! Copied into a generated crate's `tests/` by `tests/test_generate_writes.py`, which passes a
 //! database migrated by Django for the example project as `DATABASE_URL`. Cargo runs the tests in
 //! parallel: each one makes the rows it needs and reads back only those.
+//!
+//! It needs the crate's `seaorm` feature.
+
+#![cfg(feature = "seaorm")]
 
 use django_models::auth::user;
 use django_models::shapes::{defaults, place};
