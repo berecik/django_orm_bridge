@@ -4,6 +4,8 @@ import datetime
 import decimal
 import hashlib
 import json
+import types
+import typing
 import uuid
 
 from django.apps import apps
@@ -15,7 +17,7 @@ from django.db.models.fields import NOT_PROVIDED
 
 from .decorators import members_of
 from .fields import class_path
-from .translate import TranslationError, translate
+from .translate import TranslationError, returns_of, translate
 
 FORMAT = 1
 
@@ -197,7 +199,8 @@ def _on_delete(field, where: str) -> tuple[str, bool]:
 
 
 def _target(model, field, labels, to=None) -> str:
-    target = (to or field.remote_field.model)._meta.label
+    """The label of the model a relation points to; a proxy's rows are those of its concrete model."""
+    target = (to or field.remote_field.model)._meta.concrete_model._meta.label
     if target not in labels:
         raise ExportError(f"{model._meta.label}.{field.name} points to {target}, which is excluded")
     return target
@@ -242,6 +245,12 @@ def _reverse(model, labels) -> list:
 
 
 def _returns(annotation) -> str:
+    """An annotation as text, the same on every Python version: a union is written `X | Y`
+    (`Optional[str]` is `str | None`), which Python's own text of it is only from 3.14 on."""
+    if annotation is None or annotation is type(None):
+        return "None"
+    if typing.get_origin(annotation) in (types.UnionType, typing.Union):
+        return " | ".join(_returns(a) for a in typing.get_args(annotation))
     if isinstance(annotation, type):
         return annotation.__qualname__
     return str(annotation)
@@ -292,7 +301,11 @@ def _expression_sql(model, member, connection) -> str:
 
 
 def _member(model, member, connection) -> dict:
-    found = {"name": member.name, "kind": member.kind, "rust": member.rust, "returns": _returns(member.returns)}
+    try:
+        returns = returns_of(member)
+    except TranslationError as error:
+        raise ExportError(str(error)) from error
+    found = {"name": member.name, "kind": member.kind, "rust": member.rust, "returns": _returns(returns)}
     if member.kind == "shared" and member.rust == "generated":
         try:
             found["tree"] = translate(member, model)

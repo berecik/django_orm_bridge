@@ -1,5 +1,6 @@
 import json
 import re
+import typing
 from types import SimpleNamespace
 
 import pytest
@@ -105,7 +106,7 @@ def test_a_squashed_migration_is_reported_with_what_it_replaces(settings):
 
 
 def test_exclude_narrows_and_dangling_relation_stops(settings):
-    settings.ORM_BRIDGE = {"EXCLUDE": ["auth"]}
+    settings.ORM_BRIDGE = {"EXCLUDE": ["auth", "shapes"]}   # shapes.Account points to auth too
     with pytest.raises(ExportError, match="shop.Shop.owner points to auth.User, which is excluded"):
         describe()
 
@@ -204,3 +205,22 @@ def test_a_squash_of_a_squash_reports_both(settings):
         "0001_squashed_0003_third": ["0001_squashed_0002_more", "0003_third"],
         "0001_squashed_0002_more": ["0001_initial", "0002_more"],
     }
+
+
+def test_returns_are_written_the_same_on_every_python():
+    from django_orm_bridge.export import _returns
+
+    # before Python 3.14 str(Optional[str]) is "typing.Optional[str]"; from 3.14 on, "str | None"
+    assert _returns(typing.Optional[str]) == "str | None"
+    assert _returns(str | None) == "str | None"
+    assert _returns(typing.Union[None, int]) == "None | int"
+    assert _returns(int | float | None) == "int | float | None"
+    assert _returns(float) == "float"
+    assert _returns(list[int]) == "list[int]"
+
+
+def test_postponed_annotations_are_exported_resolved(desc):
+    assert member_desc(desc, "shapes.Account", "handle")["returns"] == "str | None"
+    assert member_desc(desc, "shapes.Club", "member_count")["returns"] == "int"
+    assert member_desc(desc, "shapes.Child", "shout") == {"name": "shout", "kind": "shared", "rust": "native",
+                                                          "returns": "str"}
