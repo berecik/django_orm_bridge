@@ -311,10 +311,17 @@ let q = Query::<shop::Model>::all()
 | `REL.via(cond)` | a relation handle, `cond` on the related model's own fields | `rel__f__...` |
 | `a & b`, `a \| b`, `!a` | conditions | `Q(a) & Q(b)`, `\|`, `~` |
 
-A builder takes the field's own value type (or one that converts into it losslessly, `From`), and
+The `@expression` members have typed handles too, in the module `expressions` next to `fields`
+(`shop::expressions::PRODUCT_COUNT: Expression<shop::Model, i64>`), with the lookups of their kind
+and `asc()`/`desc()`; a member whose annotation is not `int`, `float`, `bool` or `str` (or one of
+them `| None`) has none.
+
+A builder takes exactly the field's own value type (`&str` too for text; nothing else converts, so
+`STOCK.exact(true)` does not compile and an integer literal takes the field's width), and
 writes it in the JSON form of the field, as the model writes it (a decimal at the field's scale, a
 datetime with its offset); a nullable field's lookups take the inner type, and None is asked with
-`isnull(true)` (Django turns `f=None` into that; `exact(None)` does not compile). A condition fits
+`isnull(true)` (Django turns `f=None` into that; here `exact(None)` does not compile, and a JSON
+field's `exact(Value::Null)` gives `isnull(true)`). A condition fits
 only a query of its own model, a text lookup only a text field, and a condition across a relation
 cannot cross another one: all three are compile errors. `REL.via(a & b)` asks for one related row
 meeting both; `REL.via(a) & REL.via(b)` lets two different rows meet them, as Django's
@@ -329,19 +336,44 @@ slices compose (`[5:][:3]` is offset 5, limit 3; an empty slice makes the query 
 `filter`, `exclude`, `order_by`, `reverse` and `distinct` on a sliced query are errors with
 Django's message.
 
-**The JSON form** (`serde`) is a wire format and a cache key: its keys come in a fixed order, and
-an unknown key or lookup is an error. Fields, relations and members are named as text, so a
+**Geography.** `dwithin`, `distance_lte` and `distance_to` take a point in SRID 4326 and metres,
+the geodesic distance on WGS84, and apply only to a geography field or a geometry field in SRID
+4326 (on a projected field they are an error). A SQL store computes on the spheroid, the
+in-memory store on a sphere: near a threshold the two can differ by up to about 0.5 %.
+
+**What a store implements** (the full contract is the documentation of `django_orm_bridge::query`):
+a lookup on NULL is false and its negation true (Django's two-valued `exclude`); `in []` matches
+nothing; case-insensitive lookups lower-case by Unicode; `contains`/`startswith`/`endswith` take
+`%` and `_` literally; datetimes compare as instants, decimals as numbers; NULLs come last
+ascending and first descending; a `via` is existential (a row comes once, `distinct()` changes
+nothing). Text ordering and `gt`/`lt` on text follow the store's collation (the database's, or
+code point order in memory), **which can differ**. A store calls `query.check()` before it runs a
+typed query: a value no builder should give (a non-finite float, a point in another SRID) is
+refused there.
+
+**`Meta.ordering`** is carried as `BridgeModel::ORDERING` when it names the model's own plain fields
+(`["maybe", "-value"]`); otherwise (a relation path, a relation, an expression, `"?"`) it is
+`DefaultOrdering::NotCarried(<why>)` and a query that relies on it, unordered and not
+`order_by([])`, is refused with that reason rather than ordered otherwise.
+
+**The JSON form** (`serde`) is a wire format and a cache key: its keys come in a fixed order, every
+part is optional and left out at its default (`Model.objects.all()` is `{}`, so a part a later
+version adds does not change existing JSON), and an unknown key or lookup is an error. Fields, relations and members are named as text, so a
 server reads it as a `RawQuery` with no model type and checks it against a model with
 `raw.validate::<M>()`, which names the unknown field, relation or member, the lookup that does
 not apply to a field's kind, or the value that is not of the field's kind
-(`shop.Product.stock: the lookup icontains does not apply to a Int value`); deserialising a
-`Query<M>` validates it. A condition or an ordering may name an `@expression` member
+(`shop.Product.stock: the lookup icontains does not apply to a Int { bits: 32 } value`), or a
+value out of an integer's width; deserialising a `Query<M>` validates it. `validate` and
+`canonical()` give the canonical form a cache key is made from: an empty query is just
+`{"empty": true}`, groups of one and double negations are folded, nested groups flattened, values
+written one way per kind (a datetime at UTC, a decimal at the field's scale, a float as a float).
+The order of an `and`'s operands, and equivalent conditions written differently, are not
+normalised. A condition or an ordering may name an `@expression` member
 (`{"member": {"name": "product_count", "op": "gt", "value": 0}}`), described by the model's
 `BridgeModel::EXPRESSIONS`.
 
 ```json
-{"filter":{"lookup":{"field":"stock","op":"gt","value":1}},"order":[],"default_ordering":true,
- "reversed":false,"offset":0,"limit":10,"distinct":false,"empty":false}
+{"filter":{"lookup":{"field":"stock","op":"gt","value":1}},"limit":10}
 ```
 
 ## Upgrading from 0.1

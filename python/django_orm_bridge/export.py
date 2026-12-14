@@ -292,7 +292,31 @@ def _model(model, connection, labels, migrated) -> dict:
         "many_to_many": [_many_to_many(model, f, labels) for f in meta.local_many_to_many],
         "reverse": _reverse(model, labels),
         "members": [_member(model, m, connection) for m in members_of(model)],
+        "ordering": _ordering(model, own),
     }
+
+
+def _ordering(model, own) -> dict:
+    """`Meta.ordering`: `{"keys": [[attname, descending], ...]}` when every entry names one of the
+    model's own plain fields (or `pk`), else `{"not_carried": <why>}`: a relation path, a relation
+    (Django orders by the related model's ordering), an expression, `"?"`, a parent's field."""
+    keys = []
+    for entry in model._meta.ordering:
+        if not isinstance(entry, str):
+            return {"not_carried": f"{entry!r}: an expression"}
+        desc = entry.startswith("-")
+        name = entry.removeprefix("-")
+        if name == "?":
+            return {"not_carried": "'?': a random order"}
+        if "__" in name:
+            return {"not_carried": f"{entry}: a relation path"}
+        field = model._meta.pk if name == "pk" else next((f for f in own if f.name == name), None)
+        if field is None or field not in own:
+            return {"not_carried": f"{entry}: not a field of the model's own table"}
+        if field.is_relation and not field.primary_key:
+            return {"not_carried": f"{entry}: a relation, which Django orders by its model's ordering"}
+        keys.append([field.attname, desc])
+    return {"keys": keys}
 
 
 def _expression_sql(model, member, connection) -> str:

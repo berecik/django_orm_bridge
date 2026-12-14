@@ -254,7 +254,10 @@ fn values_are_written_as_the_model_writes_its_fields() {
     );
     // an address as Django holds it, without a prefix length
     let ip: std::net::IpAddr = "192.168.0.1".parse().unwrap();
-    assert_eq!(lookup_value(product::IP.exact(ip)), json!("192.168.0.1"));
+    assert_eq!(
+        lookup_value(product::IP.exact(django_orm_bridge::types::IpNetwork::from(ip))),
+        json!("192.168.0.1")
+    );
     assert_eq!(lookup_value(product::STOCK.is_in([1, 2])), json!([1, 2]));
     assert_eq!(lookup_value(product::STOCK.range(1, 5)), json!([1, 5]));
     assert_eq!(lookup_value(product::PRICE.isnull(true)), json!(true));
@@ -365,8 +368,6 @@ fn json_round_trip_with_every_op() {
     let raw = json!({
         "filter": {"member": {"name": "product_count", "op": "gte", "value": 2}},
         "order": [{"member": {"name": "product_count", "desc": true}}],
-        "default_ordering": true, "reversed": false, "offset": 0, "limit": null,
-        "distinct": false, "empty": false,
     });
     let members: Query<Shop> = serde_json::from_value(raw.clone()).unwrap();
     assert_eq!(serde_json::to_value(&members).unwrap(), raw);
@@ -380,8 +381,16 @@ fn the_json_form_is_fixed() {
         .slice(0, Some(10));
     assert_eq!(
         serde_json::to_string(&q).unwrap(),
-        r#"{"filter":{"lookup":{"field":"stock","op":"gt","value":1}},"order":[],"default_ordering":true,"reversed":false,"offset":0,"limit":10,"distinct":false,"empty":false}"#
+        r#"{"filter":{"lookup":{"field":"stock","op":"gt","value":1}},"limit":10}"#
     );
+    // every part is optional and left out at its default: all() is {}
+    assert_eq!(
+        serde_json::to_string(&Query::<Product>::all()).unwrap(),
+        "{}"
+    );
+    let full = r#"{"filter":{"lookup":{"field":"stock","op":"gt","value":1}},"order":[{"field":{"name":"id","desc":true}}],"default_ordering":false,"reversed":true,"offset":2,"limit":10,"distinct":true}"#;
+    let raw: RawQuery = serde_json::from_str(full).unwrap();
+    assert_eq!(serde_json::to_string(&raw).unwrap(), full);
 }
 
 #[test]
@@ -408,9 +417,11 @@ fn unknown_keys_and_ops_are_refused() {
         .is_err()
     );
     assert!(serde_json::from_value::<Cond>(json!({"annotate": {}})).is_err());
-    let mut missing = base;
-    missing.as_object_mut().unwrap().remove("offset");
-    assert!(serde_json::from_value::<RawQuery>(missing).is_err());
+    // what is left out is at its default
+    assert_eq!(
+        serde_json::from_value::<RawQuery>(base).unwrap(),
+        RawQuery::default()
+    );
 }
 
 // --- validate ------------------------------------------------------------------------------------
@@ -432,7 +443,7 @@ fn validate_names_what_does_not_fit() {
     );
     assert_eq!(
         validate::<Product>(lookup("stock", "icontains", json!("a"))).unwrap_err(),
-        "shop.Product.stock: the lookup icontains does not apply to a Int value"
+        "shop.Product.stock: the lookup icontains does not apply to a Int { bits: 32 } value"
     );
     assert_eq!(
         validate::<Product>(lookup("title", "dwithin", json!({}))).unwrap_err(),
@@ -440,7 +451,7 @@ fn validate_names_what_does_not_fit() {
     );
     assert_eq!(
         validate::<Product>(lookup("stock", "exact", json!("3"))).unwrap_err(),
-        "shop.Product.stock__exact: \"3\" is not a Int value"
+        "shop.Product.stock__exact: \"3\" is not a Int { bits: 32 } value"
     );
     assert_eq!(
         validate::<Product>(lookup("price", "gt", json!("x"))).unwrap_err(),
@@ -472,7 +483,7 @@ fn validate_names_what_does_not_fit() {
             json!({"point": {"srid": 4326, "wkt": "LINESTRING (0 0, 1 1)"}, "metres": 1})
         ))
         .unwrap_err()
-        .contains("<a point>")
+        .contains("<a point in SRID 4326>")
     );
     assert!(
         validate::<Shop>(lookup(
@@ -585,4 +596,295 @@ fn compile_fail() {
         return;
     }
     trybuild::TestCases::new().compile_fail("tests/compile_fail/*.rs");
+}
+
+// --- review round: canonical form, ranges, geography, typed members, Meta.ordering -------------
+
+#[test]
+fn the_canonical_form() {
+    let a = product::TITLE.exact("a").into_cond();
+    let b = product::STOCK.gt(1).into_cond();
+    // a group of one, nested groups, a double negation
+    let raw = RawQuery {
+        filter: Some(Cond::And(vec![
+            Cond::And(vec![a.clone()]),
+            Cond::Not(Box::new(Cond::Not(Box::new(Cond::Or(vec![b.clone()]))))),
+        ])),
+        ..RawQuery::default()
+    };
+    assert_eq!(
+        raw.clone().canonical().filter,
+        Some(Cond::And(vec![a.clone(), b.clone()]))
+    );
+    // empty absorbs everything; a slice to nothing is empty
+    let empty = Query::<Product>::all()
+        .filter(product::TITLE.exact("a"))
+        .unwrap()
+        .none();
+    assert_eq!(
+        serde_json::to_string(&empty.canonical().unwrap()).unwrap(),
+        r#"{"empty":true}"#
+    );
+    let sliced = RawQuery {
+        limit: Some(0),
+        offset: 3,
+        ..RawQuery::default()
+    };
+    assert_eq!(
+        sliced.canonical(),
+        RawQuery {
+            empty: true,
+            ..RawQuery::default()
+        }
+    );
+    // values: a datetime at UTC, a decimal at the scale, a float as a float, a UUID in lower case
+    let added = DateTime::parse_from_rfc3339("2026-12-14T11:00:00+01:00").unwrap();
+    let typed = Query::<Product>::all()
+        .filter(product::ADDED.lt(added) & product::PRICE.gt("1.5".parse::<Decimal>().unwrap()))
+        .unwrap();
+    let text = serde_json::to_string(&typed.clone().canonical().unwrap()).unwrap();
+    assert!(
+        text.contains(r#""value":"2026-12-14T10:00:00+00:00""#),
+        "{text}"
+    );
+    let from_json: Query<Product> = serde_json::from_value(json!({"filter": {"and": [
+        {"lookup": {"field": "added", "op": "lt", "value": "2026-12-14T10:00:00Z"}},
+        {"lookup": {"field": "price", "op": "gt", "value": "1.5"}},
+    ]}}))
+    .unwrap();
+    assert_eq!(from_json, typed.canonical().unwrap());
+    let float: Query<Shop> = serde_json::from_value(
+        json!({"filter": {"lookup": {"field": "rating", "op": "gt", "value": 3}}}),
+    )
+    .unwrap();
+    assert!(
+        serde_json::to_string(&float)
+            .unwrap()
+            .contains(r#""value":3.0"#)
+    );
+    let uuid: Query<Product> = serde_json::from_value(
+        json!({"filter": {"lookup": {"field": "code", "op": "exact", "value": "A0000000-0000-0000-0000-000000000001"}}}),
+    )
+    .unwrap();
+    assert!(
+        serde_json::to_string(&uuid)
+            .unwrap()
+            .contains("a0000000-0000-0000-0000-000000000001")
+    );
+}
+
+#[test]
+fn integers_fit_their_width_and_literals_take_it() {
+    let small = product::RANK.exact(7); // an i16 field: the literal is an i16
+    assert!(
+        Query::<Product>::all()
+            .filter(small)
+            .unwrap()
+            .check()
+            .is_ok()
+    );
+    let lookup = |value: Value| json!({"lookup": {"field": "rank", "op": "gt", "value": value}});
+    assert!(validate::<Product>(lookup(json!(32767))).is_ok());
+    assert!(
+        validate::<Product>(lookup(json!(32768)))
+            .unwrap_err()
+            .contains("is not a Int { bits: 16 } value")
+    );
+    let stock = json!({"lookup": {"field": "stock", "op": "gt", "value": 2147483648_i64}});
+    assert!(validate::<Product>(stock).is_err());
+}
+
+#[test]
+fn geographic_lookups_need_metres_to_be_defined() {
+    let point = Geometry::point(19.9, 50.0, 4326);
+    assert!(
+        Query::<Shop>::all()
+            .filter(shop::LOCATION.dwithin(point.clone(), 10.0))
+            .unwrap()
+            .check()
+            .is_ok()
+    );
+    // a projected field: metres are not defined there
+    let projected = Query::<Shop>::all()
+        .filter(shop::AREA.dwithin(point.clone(), 10.0))
+        .unwrap();
+    assert_eq!(
+        projected.check().unwrap_err().to_string(),
+        "shop.Shop.area: the field is projected (SRID 2180); a distance in metres is defined only on a \
+         geography field or a geometry field in SRID 4326"
+    );
+    // a point in another SRID, a distance that is not finite
+    let other = Geometry::point(1.0, 2.0, 2180);
+    assert!(
+        Query::<Shop>::all()
+            .filter(shop::LOCATION.dwithin(other.clone(), 10.0))
+            .unwrap()
+            .check()
+            .is_err()
+    );
+    assert!(
+        Query::<Shop>::all()
+            .filter(shop::LOCATION.dwithin(point.clone(), f64::INFINITY))
+            .unwrap()
+            .check()
+            .is_err()
+    );
+    assert!(
+        Query::<Shop>::all()
+            .order_by([shop::LOCATION.distance_to(other).asc()])
+            .unwrap()
+            .check()
+            .is_err()
+    );
+    assert!(
+        Query::<Shop>::all()
+            .order_by([shop::AREA.distance_to(point).asc()])
+            .unwrap()
+            .check()
+            .is_err()
+    );
+}
+
+#[test]
+fn what_a_store_checks_first() {
+    // a non-finite float is written as null: the typed query is refused when it is run
+    let nan = Query::<Shop>::all()
+        .filter(shop::RATING.gt(f64::NAN))
+        .unwrap();
+    assert!(
+        nan.check()
+            .unwrap_err()
+            .to_string()
+            .contains("is not a finite number")
+    );
+}
+
+#[test]
+fn json_null_is_asked_with_isnull() {
+    assert_eq!(
+        product::EXTRA.exact(Value::Null),
+        product::EXTRA.isnull(true)
+    );
+    assert_eq!(
+        product::EXTRA.is_in([Value::Null]),
+        product::EXTRA.isnull(true)
+    );
+    assert_eq!(
+        product::EXTRA.is_in([json!({"a": 1}), Value::Null]),
+        product::EXTRA.is_in([json!({"a": 1})]) | product::EXTRA.isnull(true)
+    );
+    // so no builder writes what validate refuses
+    let q = Query::<Product>::all()
+        .filter(product::EXTRA.exact(Value::Null))
+        .unwrap();
+    assert!(q.check().is_ok());
+}
+
+#[test]
+fn empty_lists_and_negated_relations_are_queries_too() {
+    let none_in = Query::<Product>::all()
+        .filter(product::STOCK.is_in(Vec::<i32>::new()))
+        .unwrap();
+    assert_eq!(
+        none_in.raw().filter,
+        Some(cond(
+            json!({"lookup": {"field": "stock", "op": "in", "value": []}})
+        ))
+    );
+    assert!(none_in.check().is_ok());
+    let all_in = Query::<Product>::all()
+        .exclude(product::STOCK.is_in(Vec::<i32>::new()))
+        .unwrap();
+    assert!(all_in.check().is_ok());
+    let no_tea = Query::<Shop>::all()
+        .exclude(shop::PRODUCTS.via(product::TITLE.icontains("tea")))
+        .unwrap();
+    assert!(
+        matches!(&no_tea.raw().filter, Some(Cond::Not(inner)) if matches!(**inner, Cond::Via { .. }))
+    );
+    assert!(no_tea.check().is_ok());
+}
+
+#[test]
+fn typed_expression_members() {
+    use common::shop_expressions;
+
+    let q = Query::<Shop>::all()
+        .filter(shop_expressions::PRODUCT_COUNT.gte(2))
+        .unwrap()
+        .order_by([shop_expressions::PRODUCT_COUNT.desc()])
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&q).unwrap(),
+        json!({"filter": {"member": {"name": "product_count", "op": "gte", "value": 2}},
+               "order": [{"member": {"name": "product_count", "desc": true}}]})
+    );
+    assert!(q.check().is_ok());
+}
+
+#[test]
+fn meta_ordering() {
+    // shop.Shop is ordered by name; reverse() flips it; order_by() drops it
+    let by_name = Order::Field {
+        name: "name".into(),
+        desc: false,
+    };
+    assert_eq!(
+        Query::<Shop>::all().effective_order().unwrap(),
+        vec![by_name.clone()]
+    );
+    assert!(Query::<Shop>::all().is_ordered());
+    assert_eq!(
+        Query::<Shop>::all()
+            .reverse()
+            .unwrap()
+            .effective_order()
+            .unwrap(),
+        vec![by_name.flipped()]
+    );
+    assert!(
+        Query::<Shop>::all()
+            .order_by([])
+            .unwrap()
+            .effective_order()
+            .unwrap()
+            .is_empty()
+    );
+    // shop.Product's Meta.ordering is not carried: refused only where a query relies on it
+    assert_eq!(
+        Query::<Product>::all()
+            .effective_order()
+            .unwrap_err()
+            .to_string(),
+        "shop.Product: the query is ordered by Meta.ordering, which is not carried to Rust \
+         (shop__name: a relation path); order it explicitly"
+    );
+    assert!(
+        Query::<Product>::all()
+            .order_by([product::ID.asc()])
+            .unwrap()
+            .effective_order()
+            .is_ok()
+    );
+}
+
+/// The guarantee the compile-fail cases check, checked on every toolchain: a text lookup exists
+/// on a text handle only (the builders are bounded by these traits).
+#[test]
+fn text_lookups_exist_on_text_handles_only() {
+    use std::marker::PhantomData;
+
+    trait NotText {
+        const TEXT: bool = false;
+    }
+    struct Probe<T>(PhantomData<T>);
+    impl<T> NotText for Probe<T> {}
+    impl<T: django_orm_bridge::TextValue> Probe<T> {
+        const TEXT: bool = true;
+    }
+    // checked when the test compiles: a failure is a compile error on every toolchain
+    const _: () = assert!(Probe::<String>::TEXT);
+    const _: () = assert!(!Probe::<i32>::TEXT && !Probe::<i64>::TEXT && !Probe::<f64>::TEXT);
+    const _: () =
+        assert!(!Probe::<Uuid>::TEXT && !Probe::<Decimal>::TEXT && !Probe::<DateTime>::TEXT);
 }

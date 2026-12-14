@@ -181,20 +181,58 @@ def _slice(entries: list[str]) -> str:
     return "&[]" if not entries else "&[\n" + "\n".join(entries) + "\n    ]"
 
 
-_EXPRESSION_KINDS = {"int": "Int", "float": "Float", "bool": "Bool", "str": "Text"}
+_EXPRESSION_KINDS = {"int": "Int { bits: 64 }", "float": "Float", "bool": "Bool", "str": "Text"}
+# The Rust value type of an expression member of each kind, for its typed handle.
+_EXPRESSION_TYPES = {"int": "i64", "float": "f64", "bool": "bool", "str": "String"}
+
+
+def _expression_scalar(returns: str) -> tuple[str | None, bool]:
+    """The scalar (`int`, `float`, `bool`, `str`) of an `@expression` member's annotation, None for
+    another one, and whether it allows None."""
+    parts = [p.strip() for p in returns.split("|")]
+    m = re.fullmatch(r"(?:typing\.)?Optional\[(\w+)\]", returns.strip())
+    if m:
+        parts = [m.group(1), "None"]
+    rest = [p for p in parts if p != "None"]
+    scalar = rest[0] if len(rest) == 1 and rest[0] in _EXPRESSION_KINDS else None
+    return scalar, "None" in parts
 
 
 def expression_kind(returns: str) -> tuple[str, bool]:
     """The `FieldKind` and nullability of an `@expression` member's annotation (`int`, `str | None`);
     `Other` for an annotation outside the scalars."""
-    parts = [p.strip() for p in returns.split("|")]
-    m = re.fullmatch(r"(?:typing\.)?Optional\[(\w+)\]", returns.strip())
-    if m:
-        parts = [m.group(1), "None"]
-    nullable = "None" in parts
-    rest = [p for p in parts if p != "None"]
-    kind = _EXPRESSION_KINDS.get(rest[0], "Other") if len(rest) == 1 else "Other"
-    return kind, nullable
+    scalar, nullable = _expression_scalar(returns)
+    return (_EXPRESSION_KINDS[scalar] if scalar else "Other"), nullable
+
+
+def expression_handles(entity) -> str | None:
+    """The module `expressions`: an `Expression<Model, T>` per `@expression` member whose
+    annotation is a scalar; None when there is none."""
+    members = []
+    for member in entity.desc["members"]:
+        scalar, nullable = _expression_scalar(member["returns"])
+        if member["kind"] == "expression" and scalar:
+            rust = _EXPRESSION_TYPES[scalar]
+            members.append((member["name"], f"Option<{rust}>" if nullable else rust))
+    if not members:
+        return None
+    names = handle_names([name for name, _ in members])
+    lines = [f"    pub const {const}: Expression<Model, {rust}> = Expression::new({_string(name)});"
+             for const, (name, rust) in zip(names, members)]
+    return (f"/// Typed handles on the `@expression` members of {entity.label}, for queries: "
+            f"`expressions::{names[0]}`.\n"
+            f"pub mod expressions {{\n    use {SUPPORT}::Expression;\n\n    use super::Model;\n\n"
+            + "\n".join(lines) + "\n}")
+
+
+def ordering(entity) -> str:
+    """`Meta.ordering` as the description carries it."""
+    found = entity.desc.get("ordering") or {"keys": []}
+    if "not_carried" in found:
+        return f"{SUPPORT}::DefaultOrdering::NotCarried({_string(found['not_carried'])})"
+    keys = ", ".join(f"{SUPPORT}::OrderMeta::new({_string(name)}, {'true' if desc else 'false'})"
+                     for name, desc in found["keys"])
+    return f"{SUPPORT}::DefaultOrdering::Keys(&[{keys}])"
 
 
 def expressions(entity) -> list[str]:
@@ -240,7 +278,8 @@ def bridge_model(entity, entities) -> str:
         f"    const FIELDS: &'static [{SUPPORT}::FieldMeta] = {_slice(fields)};\n"
         f"    const RELATIONS: &'static [{SUPPORT}::RelationMeta] = "
         f"{_slice([_relation_meta(r, entities) for r in relations(entity, entities)])};\n"
-        f"    const EXPRESSIONS: &'static [{SUPPORT}::ExpressionMeta] = {_slice(expressions(entity))};\n\n"
+        f"    const EXPRESSIONS: &'static [{SUPPORT}::ExpressionMeta] = {_slice(expressions(entity))};\n"
+        f"    const ORDERING: {SUPPORT}::DefaultOrdering = {ordering(entity)};\n\n"
         f"    fn pk(&self) -> {pk_type} {{\n        {pk_value}\n    }}\n}}"
     )
 

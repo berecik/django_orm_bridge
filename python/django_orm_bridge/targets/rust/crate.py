@@ -437,6 +437,9 @@ def _generated_model(entity: _Entity, relations: _Relations, pointing: list, cus
     shared, expressions = _shared(entity)
     plain = [*interface.interface(entity), *shared, interface.bridge_model(entity, relations.entities),
              interface.handles(entity, relations.entities)]
+    members = interface.expression_handles(entity)
+    if members:
+        plain.append(members)
     return _render("generated_model.rs", {
         "header": HEADER_GENERATED,
         "label": entity.label,

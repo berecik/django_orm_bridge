@@ -25,7 +25,7 @@ impl BridgeModel for Shop {
     const TABLE: &'static str = "shop_shop";
     const PK: &'static str = "id";
     const FIELDS: &'static [FieldMeta] = &[
-        FieldMeta::new("id", "id", FieldKind::Int, false),
+        FieldMeta::new("id", "id", FieldKind::Int { bits: 64 }, false),
         FieldMeta::new("name", "name", FieldKind::Text, false),
     ];
     const RELATIONS: &'static [RelationMeta] = &[
@@ -57,8 +57,8 @@ impl BridgeModel for Product {
     const TABLE: &'static str = "shop_product";
     const PK: &'static str = "id";
     const FIELDS: &'static [FieldMeta] = &[
-        FieldMeta::new("id", "id", FieldKind::Int, false),
-        FieldMeta::new("shop_id", "shop_id", FieldKind::Int, false),
+        FieldMeta::new("id", "id", FieldKind::Int { bits: 64 }, false),
+        FieldMeta::new("shop_id", "shop_id", FieldKind::Int { bits: 64 }, false),
         FieldMeta::new("title", "title", FieldKind::Text, false),
         FieldMeta::new("price", "price", FieldKind::Decimal { scale: 2 }, true),
     ];
@@ -155,6 +155,9 @@ fn a_handle_of_a_field_the_model_does_not_describe_panics_on_meta() {
 #[test]
 fn metadata_reads_as_debug_and_compares() {
     let first = Product::FIELDS[0];
-    assert_eq!(first, FieldMeta::new("id", "id", FieldKind::Int, false));
+    assert_eq!(
+        first,
+        FieldMeta::new("id", "id", FieldKind::Int { bits: 64 }, false)
+    );
     assert!(format!("{first:?}").contains("Int"));
 }

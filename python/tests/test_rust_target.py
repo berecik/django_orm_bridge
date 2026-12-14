@@ -520,7 +520,8 @@ def test_field_kinds_follow_the_type_table(rendered):
         return field_metas(text)[name][1]
 
     assert [kind(shop, n) for n in ("id", "name", "location", "opened", "meta", "last_ip", "logo", "owner_id")] == [
-        "Int", "Text", "Geometry { geography: false, srid: 4326 }", "DateTime", "Json", "Ip", "File", "Int"]
+        "Int { bits: 64 }", "Text", "Geometry { geography: false, srid: 4326 }", "DateTime", "Json", "Ip", "File",
+        "Int { bits: 32 }"]   # owner_id: auth.User's AutoField
     assert [kind(defaults, n) for n in ("price", "day", "ref")] == ["Decimal { scale: 2 }", "Date", "Uuid"]
     assert kind(rendered["src/generated/shapes/place.rs"], "location") == "Geometry { geography: true, srid: 4326 }"
     assert kind(rendered["src/generated/shop/category.rs"], "parent_id") == "Text"   # a key to a slug
@@ -705,14 +706,20 @@ def test_the_generated_wrapper_still_reaches_the_generated_bodies(rendered):
 def test_expression_members_are_described(rendered):
     text = rendered["src/generated/shop/shop.rs"]
     block = text.split("const EXPRESSIONS")[1].split("fn pk")[0]
-    assert re.findall(r'ExpressionMeta::new\(\s*"(\w+)",\s*django_orm_bridge::FieldKind::(\w+),\s*(\w+),?\s*\)', block) == [
-        ("product_count", "Int", "false"), ("cheap_count", "Int", "false")]
+    assert re.findall(r'ExpressionMeta::new\(\s*"(\w+)",\s*django_orm_bridge::FieldKind::(\w+(?: \{[^}]*\})?),'
+                      r'\s*(\w+),?\s*\)', block) == [
+        ("product_count", "Int { bits: 64 }", "false"), ("cheap_count", "Int { bits: 64 }", "false")]
+    # and their typed handles
+    assert ('pub mod expressions {\n    use django_orm_bridge::Expression;\n\n    use super::Model;\n\n'
+            '    pub const PRODUCT_COUNT: Expression<Model, i64> = Expression::new("product_count");\n'
+            '    pub const CHEAP_COUNT: Expression<Model, i64> = Expression::new("cheap_count");\n}') in text
+    assert "pub mod expressions" not in rendered["src/generated/shop/product.rs"]
     assert ("    const EXPRESSIONS: &'static [django_orm_bridge::ExpressionMeta] = &[];\n"
             in rendered["src/generated/shop/product.rs"])
 
 
 @pytest.mark.parametrize(("returns", "expected"), [
-    ("int", ("Int", False)), ("float | None", ("Float", True)), ("None | str", ("Text", True)),
+    ("int", ("Int { bits: 64 }", False)), ("float | None", ("Float", True)), ("None | str", ("Text", True)),
     ("Optional[bool]", ("Bool", True)), ("Decimal", ("Other", False)), ("int | str", ("Other", False)),
 ])
 def test_the_kind_of_an_expression_member(returns, expected):
@@ -853,3 +860,12 @@ def test_a_key_column_takes_the_kind_of_the_target_field(desc, rendered):
     files = render(desc).always
     assert field_metas(files["src/generated/shop/category.rs"])["parent_id"][1] == "Decimal { scale: 3 }"
     assert field_metas(files["src/generated/shop/shop_categories.rs"])["category_id"][1] == "Decimal { scale: 3 }"
+
+
+def test_meta_ordering_is_carried_or_said_not_to_be(rendered):
+    assert ("    const ORDERING: django_orm_bridge::DefaultOrdering = django_orm_bridge::DefaultOrdering::Keys(&["
+            'django_orm_bridge::OrderMeta::new("maybe", false), django_orm_bridge::OrderMeta::new("value", true)]);'
+            ) in rendered["src/generated/shapes/reading.rs"]
+    assert ('django_orm_bridge::DefaultOrdering::NotCarried("Lower(F(name)): an expression")'
+            in rendered["src/generated/shapes/mod_.rs"])
+    assert "DefaultOrdering::Keys(&[]);" in rendered["src/generated/shop/shop.rs"]

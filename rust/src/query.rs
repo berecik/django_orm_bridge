@@ -3,17 +3,65 @@
 //! a query (over SQL, over rows held in memory, or by asking a server), so the same query runs in
 //! the service, in WebAssembly and offline.
 //!
-//! A [`Query<M>`] is built from the typed handles of the generated `fields` modules
-//! (`fields::TITLE.icontains("x")`), whose builders take only the field's own value type. Its JSON
-//! form ([`RawQuery`]) names fields as text, so a server deserialises it without a model type and
-//! checks it against a model's metadata with [`RawQuery::validate`]. The JSON form is
-//! deterministic (fixed field order, no maps of unstable order) and strict: an unknown key or
-//! lookup is an error.
+//! A [`Query<M>`] is built from the typed handles of the generated `fields` and `expressions`
+//! modules (`fields::TITLE.icontains("x")`), whose builders take only the field's own value type.
+//! Its JSON form ([`RawQuery`]) names fields as text, so a server deserialises it without a model
+//! type and checks it against a model's metadata with [`RawQuery::validate`].
 //!
 //! The lazy methods are Django's, as pure functions on the data: `filter` twice is an `and`,
 //! `exclude(c)` is `and(not(c))`, slices compose as Django's do, `order_by` replaces the order,
-//! `reverse` flips it, and what Django refuses on a sliced queryset (filter, exclude, order_by,
-//! reverse, distinct) is an error.
+//! `reverse` flips whatever ordering applies (an unordered query stays unordered, as in Django),
+//! and what Django refuses on a sliced queryset (filter, exclude, order_by, reverse, distinct) is
+//! an error. `exact(None)` does not exist: None is asked with `isnull(true)`.
+//!
+//! # What every store must implement
+//!
+//! A store (SQL, in memory, remote) gives the rows of a query with these semantics; tests compare
+//! the stores with Django on the same rows.
+//!
+//! - **None.** A lookup on a NULL column is false (`isnull` aside); `Not(lookup)` on a NULL column
+//!   is true: Django's two-valued result (`exclude(price__gt=5)` keeps the rows without a price).
+//! - **`in`.** `in []` matches nothing; `Not(in [])` matches every row.
+//! - **Text.** The case-insensitive lookups compare by Unicode lower-casing.
+//!   `contains`/`startswith`/`endswith` match literally: `%` and `_` are no wildcards. Ordering
+//!   text and `gt`/`lt` on text follow the store's collation: a SQL store the database's, the
+//!   in-memory store Unicode code point order. **These can differ** (accents, case), so a query
+//!   that orders or compares text gives the same rows everywhere only where both orders agree.
+//! - **Values.** Datetimes compare as instants whatever their offset; decimals numerically.
+//! - **Ordering.** NULLs come last ascending and first descending, as PostgreSQL orders them. The
+//!   keys are the query's, else the model's `Meta.ordering` ([`Query::effective_order`]); rows
+//!   equal on every key come in no defined order.
+//! - **Relations.** A relation step ([`Cond::Via`]) is existential: a row is returned once
+//!   however many related rows match, so `distinct()` never changes the result of a `via` filter.
+//!   Two `via`s in one condition may be met by different related rows: that is Django's
+//!   `filter(rel__a).filter(rel__b)`, not `filter(rel__a, rel__b)` across a multi-valued relation;
+//!   for one related row to meet both, put them in one `via`. `Not(via(c))` is "no related row
+//!   meets c", Django's `exclude(rel__c)`.
+//! - **Geography.** `dwithin`, `distance_lte` and `distance_to` take a point in SRID 4326 and
+//!   **metres**, the geodesic distance on WGS84; `validate` allows them only on a geography field
+//!   or a geometry field in SRID 4326 (a projected field is an error). A SQL store computes on the
+//!   spheroid, the in-memory store on a sphere of radius 6371008.8 m: near a threshold the two
+//!   can differ by up to about 0.5 %.
+//! - **Checks.** A store calls [`Query::check`] before it runs a typed query (a non-finite float,
+//!   say, is refused there) and [`RawQuery::validate`] on a query read from JSON.
+//!
+//! # The JSON form
+//!
+//! It is a wire format and a cache key. Its keys come in a fixed order; a JSON object inside a
+//! value (a `JSONField`'s) keeps serde_json's map order, which is sorted unless a crate in the
+//! build enables serde_json's `preserve_order`. Every part of [`RawQuery`] is optional on input
+//! and left out on output when it is at its default (`Model.objects.all()` is `{}`), so a part a
+//! later version adds does not change the text of existing queries; an unknown key or lookup is
+//! an error.
+//!
+//! **Canonical form** ([`RawQuery::canonical`], [`Query::canonical`], and what `validate` gives):
+//! an empty query, or one sliced to nothing, is just `{"empty": true}`; an `and`/`or` of one
+//! condition is that condition, nested ones are flattened, a double negation is removed; values
+//! are written in one text per kind (a datetime at UTC in the model's form, a decimal at the
+//! field's scale, a float as a float, an integer as an integer, a UUID and an address as Python
+//! writes them, a geometry as `Geometry` writes it). Not normalised: the order of the operands of
+//! an `and`/`or`, WKT beyond what `Geometry`'s printer gives, and conditions that are equivalent
+//! but written differently.
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -22,7 +70,10 @@ use std::ops::{BitAnd, BitOr, Not};
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::Geometry;
-use crate::model::{BridgeModel, ExpressionMeta, Field, FieldKind, FieldMeta, Rel, RelationMeta};
+use crate::model::{
+    BridgeModel, DefaultOrdering, Expression, ExpressionMeta, Field, FieldKind, FieldMeta, Rel,
+    RelationMeta,
+};
 use crate::types::{Date, DateTime, Decimal, IpNetwork, Json, Time, Uuid};
 
 /// A value in a condition, in the JSON form of a model's field (the README's table): a decimal is
@@ -126,7 +177,7 @@ impl Op {
             _ if self.is_text() => matches!(kind, K::Text | K::File | K::Other),
             _ if self.is_ordering() => matches!(
                 kind,
-                K::Int
+                K::Int { .. }
                     | K::Float
                     | K::Decimal { .. }
                     | K::DateTime
@@ -278,6 +329,16 @@ pub enum QueryError {
     /// Django turns `field=None` into `field__isnull=True`; here it is written that way.
     #[error("{model}.{name}__{op}: None is not a value to compare with; use isnull")]
     NullValue { model: String, name: String, op: Op },
+    /// A distance in metres on a field whose SRID is a projection.
+    #[error(
+        "{model}.{name}: the field is projected (SRID {srid}); a distance in metres is defined only on a \
+         geography field or a geometry field in SRID 4326"
+    )]
+    Projected {
+        model: String,
+        name: String,
+        srid: i32,
+    },
     #[error("{model}.{relation}: a condition across a relation cannot cross another one ({inner})")]
     NestedVia {
         model: String,
@@ -290,6 +351,23 @@ pub enum QueryError {
     MemberAcrossRelation { model: String, relation: String },
     #[error("an empty {0} condition")]
     EmptyGroup(&'static str),
+    /// The query relies on `Meta.ordering`, which the generator could not carry.
+    #[error(
+        "{model}: the query is ordered by Meta.ordering, which is not carried to Rust ({reason}); order it explicitly"
+    )]
+    OrderingNotCarried { model: String, reason: String },
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_yes(value: &bool) -> bool {
+    *value
 }
 
 /// The data of a query, without its model: the JSON form. Built through [`Query`], or read from
@@ -299,17 +377,26 @@ pub enum QueryError {
 /// whatever ordering applies, now or set later, and leaves an unordered query unordered (as
 /// Django does: `reverse()` with no ordering has no effect on the rows' order). `default_ordering`
 /// false is `order_by()` with no keys: not even the model's `Meta.ordering`. `offset` and `limit`
-/// are Django's low mark and `high - low`.
+/// are Django's low mark and `high - low`. Every part is optional in JSON and left out when it is
+/// at its default (see the module documentation).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<Cond>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<Order>,
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub default_ordering: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub reversed: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub distinct: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub empty: bool,
 }
 
@@ -326,6 +413,40 @@ impl Default for RawQuery {
             distinct: false,
             empty: false,
         }
+    }
+}
+
+/// The canonical form of a condition: groups of one are their member, nested groups of the same
+/// kind are flattened, a double negation is removed.
+fn canonical_cond(cond: Cond) -> Cond {
+    let group = |parts: Vec<Cond>, and: bool| {
+        let mut flat = Vec::with_capacity(parts.len());
+        for part in parts.into_iter().map(canonical_cond) {
+            match (part, and) {
+                (Cond::And(inner), true) | (Cond::Or(inner), false) => flat.extend(inner),
+                (other, _) => flat.push(other),
+            }
+        }
+        if flat.len() == 1 {
+            flat.pop().expect("one part")
+        } else if and {
+            Cond::And(flat)
+        } else {
+            Cond::Or(flat)
+        }
+    };
+    match cond {
+        Cond::And(parts) => group(parts, true),
+        Cond::Or(parts) => group(parts, false),
+        Cond::Not(inner) => match canonical_cond(*inner) {
+            Cond::Not(twice) => *twice,
+            other => Cond::Not(Box::new(other)),
+        },
+        Cond::Via { relation, cond } => Cond::Via {
+            relation,
+            cond: Box::new(canonical_cond(*cond)),
+        },
+        lookup => lookup,
     }
 }
 
@@ -415,6 +536,11 @@ impl RawQuery {
         self.empty || !self.order.is_empty() || (self.default_ordering && !default.is_empty())
     }
 
+    /// Whether the rows' order comes from the model's `Meta.ordering`.
+    pub fn uses_default_ordering(&self) -> bool {
+        self.order.is_empty() && self.default_ordering
+    }
+
     /// The keys the rows are ordered by, for a model whose `Meta.ordering` is `default`: the
     /// query's own, else the default unless `order_by()` removed it, each flipped when reversed;
     /// empty when the rows come in no defined order.
@@ -432,9 +558,29 @@ impl RawQuery {
             .collect()
     }
 
+    /// The structural canonical form (see the module documentation): an empty query (also one
+    /// sliced to nothing) is just `empty`; groups of one, nested groups and double negations are
+    /// folded. The values are put in their canonical text by [`RawQuery::validate`], which knows
+    /// their kinds.
+    pub fn canonical(self) -> RawQuery {
+        if self.empty || self.limit == Some(0) {
+            return RawQuery {
+                empty: true,
+                ..RawQuery::default()
+            };
+        }
+        RawQuery {
+            filter: self.filter.map(canonical_cond),
+            ..self
+        }
+    }
+
     /// Checks the query against the model `M`: every field, relation and expression member it
     /// names exists, every lookup applies to its field's kind, and every value has the JSON form
-    /// of that kind. The typed query on success.
+    /// of that kind and fits it (an integer its width, a distance a geographic field). The typed
+    /// query on success, in canonical form, values included: a datetime at UTC in the model's
+    /// text, a decimal at the field's scale, a float as a float, a UUID and an address as Python
+    /// writes them.
     pub fn validate<M: BridgeModel>(self) -> Result<Query<M>, QueryError> {
         let model = Model {
             label: M::LABEL,
@@ -442,14 +588,15 @@ impl RawQuery {
             relations: M::RELATIONS,
             expressions: M::EXPRESSIONS,
         };
-        if let Some(cond) = &self.filter {
-            model.check(cond, None)?;
+        let mut raw = self.canonical();
+        if let Some(cond) = raw.filter.take() {
+            raw.filter = Some(model.check(cond, None)?);
         }
-        for key in &self.order {
+        for key in &raw.order {
             model.check_order(key)?;
         }
         Ok(Query {
-            raw: self,
+            raw,
             model: PhantomData,
         })
     }
@@ -484,12 +631,14 @@ impl Model<'_> {
             })
     }
 
-    /// `across`: the relation this condition is inside of, if any.
-    fn check(&self, cond: &Cond, across: Option<&str>) -> Result<(), QueryError> {
-        match cond {
+    /// The condition checked, with its values in canonical form. `across`: the relation this
+    /// condition is inside of, if any.
+    fn check(&self, cond: Cond, across: Option<&str>) -> Result<Cond, QueryError> {
+        Ok(match cond {
             Cond::Lookup { field, op, value } => {
-                let meta = self.field(field)?;
-                check_lookup(self.label, field, meta.kind, *op, value)
+                let meta = self.field(&field)?;
+                let value = check_lookup(self.label, &field, meta.kind, op, value)?;
+                Cond::Lookup { field, op, value }
             }
             Cond::Member { name, op, value } => {
                 if let Some(relation) = across {
@@ -498,15 +647,16 @@ impl Model<'_> {
                         relation: relation.to_owned(),
                     });
                 }
-                let meta = self.member(name)?;
-                check_lookup(self.label, name, meta.kind, *op, value)
+                let meta = self.member(&name)?;
+                let value = check_lookup(self.label, &name, meta.kind, op, value)?;
+                Cond::Member { name, op, value }
             }
             Cond::Via { relation, cond } => {
                 if let Some(outer) = across {
                     return Err(QueryError::NestedVia {
                         model: self.label.to_owned(),
                         relation: outer.to_owned(),
-                        inner: relation.clone(),
+                        inner: relation,
                     });
                 }
                 let meta = self
@@ -523,7 +673,7 @@ impl Model<'_> {
                     relations: &[],
                     expressions: &[],
                 };
-                target.check(cond, Some(relation)).map_err(|e| match e {
+                let cond = target.check(*cond, Some(&relation)).map_err(|e| match e {
                     // name the relation from this model's side
                     QueryError::NestedVia { inner, .. } => QueryError::NestedVia {
                         model: self.label.to_owned(),
@@ -535,20 +685,22 @@ impl Model<'_> {
                         relation: relation.clone(),
                     },
                     other => other,
-                })
-            }
-            Cond::And(parts) | Cond::Or(parts) => {
-                if parts.is_empty() {
-                    return Err(QueryError::EmptyGroup(if matches!(cond, Cond::And(_)) {
-                        "and"
-                    } else {
-                        "or"
-                    }));
+                })?;
+                Cond::Via {
+                    relation,
+                    cond: Box::new(cond),
                 }
-                parts.iter().try_for_each(|c| self.check(c, across))
             }
-            Cond::Not(inner) => self.check(inner, across),
-        }
+            Cond::And(parts) if parts.is_empty() => return Err(QueryError::EmptyGroup("and")),
+            Cond::Or(parts) if parts.is_empty() => return Err(QueryError::EmptyGroup("or")),
+            Cond::And(parts) => Cond::And(self.check_all(parts, across)?),
+            Cond::Or(parts) => Cond::Or(self.check_all(parts, across)?),
+            Cond::Not(inner) => Cond::Not(Box::new(self.check(*inner, across)?)),
+        })
+    }
+
+    fn check_all(&self, parts: Vec<Cond>, across: Option<&str>) -> Result<Vec<Cond>, QueryError> {
+        parts.into_iter().map(|c| self.check(c, across)).collect()
     }
 
     fn check_order(&self, key: &Order) -> Result<(), QueryError> {
@@ -557,21 +709,14 @@ impl Model<'_> {
             Order::Member { name, .. } => self.member(name).map(|_| ()),
             Order::Distance { field, point, .. } => {
                 let meta = self.field(field)?;
-                if !matches!(meta.kind, FieldKind::Geometry { .. }) {
-                    return Err(QueryError::OpNotForKind {
-                        model: self.label.to_owned(),
-                        name: field.clone(),
-                        op: Op::DistanceLte,
-                        kind: meta.kind,
-                    });
-                }
-                if point.x().is_none() {
+                geographic(self.label, field, meta.kind, Op::DistanceLte)?;
+                if !is_wgs84_point(point) {
                     return Err(QueryError::BadValue {
                         model: self.label.to_owned(),
                         name: field.clone(),
                         op: Op::DistanceLte,
                         value: point.to_wkt(),
-                        expected: "a point".to_owned(),
+                        expected: "a point in SRID 4326".to_owned(),
                     });
                 }
                 Ok(())
@@ -580,13 +725,38 @@ impl Model<'_> {
     }
 }
 
+/// Whether metres are defined on a field of this kind: a geography, or a geometry in SRID 4326.
+fn geographic(model: &str, name: &str, kind: FieldKind, op: Op) -> Result<(), QueryError> {
+    match kind {
+        FieldKind::Geometry { geography, srid } if geography || srid == 4326 => Ok(()),
+        FieldKind::Geometry { srid, .. } => Err(QueryError::Projected {
+            model: model.to_owned(),
+            name: name.to_owned(),
+            srid,
+        }),
+        kind => Err(QueryError::OpNotForKind {
+            model: model.to_owned(),
+            name: name.to_owned(),
+            op,
+            kind,
+        }),
+    }
+}
+
+fn is_wgs84_point(point: &Geometry) -> bool {
+    point.srid() == 4326
+        && point.x().is_some_and(f64::is_finite)
+        && point.y().is_some_and(f64::is_finite)
+}
+
+/// The value of a lookup checked against the field's kind, in canonical form.
 fn check_lookup(
     model: &str,
     name: &str,
     kind: FieldKind,
     op: Op,
-    value: &Value,
-) -> Result<(), QueryError> {
+    value: Value,
+) -> Result<Value, QueryError> {
     if !op.applies_to(kind) {
         return Err(QueryError::OpNotForKind {
             model: model.to_owned(),
@@ -595,93 +765,133 @@ fn check_lookup(
             kind,
         });
     }
-    let bad = |expected: &str| QueryError::BadValue {
+    let bad = |value: &Value, expected: &str| QueryError::BadValue {
         model: model.to_owned(),
         name: name.to_owned(),
         op,
         value: value.to_string(),
         expected: expected.to_owned(),
     };
-    let one = |v: &Value| -> Result<(), QueryError> {
+    let one = |v: &Value| -> Result<Value, QueryError> {
         if v.is_null() {
+            if kind == FieldKind::Float {
+                return Err(bad(v, "a finite number"));
+            }
             return Err(QueryError::NullValue {
                 model: model.to_owned(),
                 name: name.to_owned(),
                 op,
             });
         }
-        if fits(kind, v) {
-            Ok(())
-        } else {
-            Err(bad(&format!("a {kind:?} value")))
-        }
+        canonical_value(kind, v).ok_or_else(|| bad(v, &format!("a {kind:?} value")))
     };
     match op {
-        Op::Isnull => value
-            .as_bool()
-            .map(|_| ())
-            .ok_or_else(|| bad("true or false")),
-        Op::In => value
-            .as_array()
-            .ok_or_else(|| bad("a list"))?
-            .iter()
-            .try_for_each(one),
-        Op::Range => match value.as_array() {
-            Some(pair) if pair.len() == 2 => pair.iter().try_for_each(one),
-            _ => Err(bad("a list of two values")),
+        Op::Isnull => match value {
+            Value::Bool(_) => Ok(value),
+            other => Err(bad(&other, "true or false")),
+        },
+        Op::In => match &value {
+            Value::Array(items) => items
+                .iter()
+                .map(one)
+                .collect::<Result<_, _>>()
+                .map(Value::Array),
+            other => Err(bad(other, "a list")),
+        },
+        Op::Range => match &value {
+            Value::Array(pair) if pair.len() == 2 => pair
+                .iter()
+                .map(one)
+                .collect::<Result<_, _>>()
+                .map(Value::Array),
+            other => Err(bad(other, "a list of two values")),
         },
         Op::Dwithin | Op::DistanceLte => {
+            geographic(model, name, kind, op)?;
             let within = value.as_object().filter(|o| o.len() == 2).and_then(|o| {
                 let point = serde_json::from_value::<Geometry>(o.get("point")?.clone()).ok()?;
                 let metres = o.get("metres")?.as_f64()?;
-                (point.x().is_some() && metres >= 0.0).then_some(())
+                (is_wgs84_point(&point) && metres.is_finite() && metres >= 0.0)
+                    .then(|| within_value(&point, metres))
             });
-            within
-                .ok_or_else(|| bad("{\"point\": <a point>, \"metres\": <a distance of 0 or more>}"))
+            within.ok_or_else(|| {
+                bad(
+                    &value,
+                    "{\"point\": <a point in SRID 4326>, \"metres\": <a finite distance of 0 or more>}",
+                )
+            })
         }
-        _ => one(value),
+        _ => one(&value),
     }
 }
 
-/// Whether a JSON value is the form of a value of this kind.
-fn fits(kind: FieldKind, value: &Value) -> bool {
+fn within_value(point: &Geometry, metres: f64) -> Value {
+    let mut value = serde_json::Map::new();
+    value.insert("metres".to_owned(), json(&metres));
+    value.insert("point".to_owned(), json(point));
+    Value::Object(value)
+}
+
+fn int_range(bits: u8) -> (i64, i64) {
+    match bits {
+        16 => (i16::MIN.into(), i16::MAX.into()),
+        32 => (i32::MIN.into(), i32::MAX.into()),
+        _ => (i64::MIN, i64::MAX),
+    }
+}
+
+/// A JSON value of this kind in its canonical text; None when it is not of the kind.
+fn canonical_value(kind: FieldKind, value: &Value) -> Option<Value> {
     use FieldKind as K;
     let text = value.as_str();
-    match kind {
-        K::Int => value.is_i64() || value.is_u64(),
-        K::Float => value.is_number(),
-        K::Bool => value.is_boolean(),
-        K::Text | K::File => text.is_some(),
-        K::Decimal { .. } => text.is_some_and(|t| t.parse::<Decimal>().is_ok()),
-        K::DateTime => serde_json::from_value::<DateTimeText>(value.clone()).is_ok(),
-        K::Date => serde_json::from_value::<Date>(value.clone()).is_ok(),
-        K::Time => serde_json::from_value::<TimeText>(value.clone()).is_ok(),
-        K::Uuid => text.is_some_and(|t| t.parse::<Uuid>().is_ok()),
-        K::Json | K::Other => true,
-        K::Bytes => value
-            .as_array()
-            .is_some_and(|a| a.iter().all(|b| b.as_u64().is_some_and(|b| b <= 255))),
-        K::Geometry { .. } => serde_json::from_value::<Geometry>(value.clone()).is_ok(),
-        K::Ip => text.is_some_and(|t| t.parse::<std::net::IpAddr>().is_ok()),
-    }
+    Some(match kind {
+        K::Int { bits } => {
+            let n = value.as_i64()?;
+            let (low, high) = int_range(bits);
+            if n < low || n > high {
+                return None;
+            }
+            Value::from(n)
+        }
+        K::Float => Value::from(value.as_f64().filter(|f| f.is_finite())?),
+        K::Bool => Value::Bool(value.as_bool()?),
+        K::Text | K::File => Value::String(text?.to_owned()),
+        K::Decimal { scale } => Value::String(crate::serde_decimal::decimal_text(
+            &text?.parse::<Decimal>().ok()?,
+            scale,
+        )),
+        K::DateTime => {
+            let DateTimeText(moment) = serde_json::from_value(value.clone()).ok()?;
+            let utc = moment.with_timezone(&chrono::FixedOffset::east_opt(0).expect("UTC"));
+            Value::String(crate::serde_temporal::datetime_text(&utc))
+        }
+        K::Date => json(&serde_json::from_value::<Date>(value.clone()).ok()?),
+        K::Time => {
+            let TimeText(time) = serde_json::from_value(value.clone()).ok()?;
+            time.to_value(kind)
+        }
+        K::Uuid => Value::String(text?.parse::<Uuid>().ok()?.to_string()),
+        K::Json | K::Other => value.clone(),
+        K::Bytes => {
+            let bytes = value.as_array()?;
+            if !bytes.iter().all(|b| b.as_u64().is_some_and(|b| b <= 255)) {
+                return None;
+            }
+            value.clone()
+        }
+        K::Geometry { .. } => json(&serde_json::from_value::<Geometry>(value.clone()).ok()?),
+        K::Ip => Value::String(text?.parse::<std::net::IpAddr>().ok()?.to_string()),
+    })
 }
 
 // Reading a datetime or a time as the model's fields read them.
 #[derive(Deserialize)]
 #[serde(transparent)]
-struct DateTimeText(
-    #[serde(with = "crate::serde_temporal::serde_datetime")]
-    #[allow(dead_code)]
-    DateTime,
-);
+struct DateTimeText(#[serde(with = "crate::serde_temporal::serde_datetime")] DateTime);
 
 #[derive(Deserialize)]
 #[serde(transparent)]
-struct TimeText(
-    #[serde(with = "crate::serde_temporal::serde_time")]
-    #[allow(dead_code)]
-    Time,
-);
+struct TimeText(#[serde(with = "crate::serde_temporal::serde_time")] Time);
 
 // --- the typed side ------------------------------------------------------------------------------
 
@@ -754,6 +964,70 @@ impl<M> Query<M> {
     /// `none()`.
     pub fn none(self) -> Query<M> {
         Query::with(self.raw.none())
+    }
+}
+
+impl<M: BridgeModel> Query<M> {
+    /// Checks the query against `M` as [`RawQuery::validate`] does. A typed query is built from
+    /// handles and fits `M`, but a value can still be out of reach (a non-finite float, a point in
+    /// another SRID, a distance on a projected field): every store calls this before it runs a
+    /// query.
+    pub fn check(&self) -> Result<(), QueryError> {
+        self.raw.clone().validate::<M>().map(|_| ())
+    }
+
+    /// The canonical form (see the module documentation), values included: what a cache key is
+    /// made from.
+    pub fn canonical(self) -> Result<Query<M>, QueryError> {
+        self.raw.validate::<M>()
+    }
+
+    /// The model's `Meta.ordering` as ordering keys; an error when the generator could not carry it.
+    pub fn default_order() -> Result<Vec<Order>, QueryError> {
+        match M::ORDERING {
+            DefaultOrdering::NotCarried(reason) => Err(QueryError::OrderingNotCarried {
+                model: M::LABEL.to_owned(),
+                reason: reason.to_owned(),
+            }),
+            DefaultOrdering::Keys(keys) => Ok(keys
+                .iter()
+                .map(|k| Order::Field {
+                    name: k.field.to_owned(),
+                    desc: k.desc,
+                })
+                .collect()),
+        }
+    }
+
+    /// The keys the rows come in, `Meta.ordering` included ([`RawQuery::effective_order`]); an
+    /// error only when the query relies on a `Meta.ordering` that is not carried.
+    pub fn effective_order(&self) -> Result<Vec<Order>, QueryError> {
+        let default = if self.raw.uses_default_ordering() {
+            Self::default_order()?
+        } else {
+            Vec::new()
+        };
+        Ok(self.raw.effective_order(&default))
+    }
+
+    /// Django's `QuerySet.ordered`.
+    pub fn is_ordered(&self) -> bool {
+        match M::ORDERING {
+            DefaultOrdering::Keys(keys) => {
+                let default: Vec<Order> = keys
+                    .iter()
+                    .map(|k| Order::Field {
+                        name: k.field.to_owned(),
+                        desc: k.desc,
+                    })
+                    .collect();
+                self.raw.is_ordered(&default)
+            }
+            DefaultOrdering::NotCarried(_) => self.raw.is_ordered(&[Order::Field {
+                name: M::PK.to_owned(),
+                desc: false,
+            }]),
+        }
     }
 }
 
@@ -961,7 +1235,12 @@ pub trait TextValue: LookupValue {}
 /// Values with an order (`gt`, `lte`, `range`...).
 pub trait OrderedValue: LookupValue {}
 /// Values compared by equality (`exact`, `is_in`).
-pub trait ExactValue: LookupValue {}
+pub trait ExactValue: LookupValue {
+    /// Whether this is a JSON `null`, which `exact` asks with `isnull`.
+    fn is_null_value(&self) -> bool {
+        false
+    }
+}
 
 macro_rules! field_types {
     ($($t:ty: [$($marker:ident),*];)*) => {$(
@@ -988,7 +1267,7 @@ field_types! {
     Time: [OrderedValue, ExactValue];
     Uuid: [OrderedValue, ExactValue];
     IpNetwork: [ExactValue];
-    Json: [ExactValue];
+    Json: [];
     Vec<u8>: [ExactValue];
     Geometry: [];
 }
@@ -1020,6 +1299,12 @@ plain_values!(
     Vec<u8>,
     Geometry
 );
+
+impl ExactValue for Json {
+    fn is_null_value(&self) -> bool {
+        self.is_null()
+    }
+}
 
 impl LookupValue for Decimal {
     /// At the field's scale, as the model writes it.
@@ -1055,120 +1340,219 @@ impl LookupValue for IpNetwork {
 
 // --- the builders --------------------------------------------------------------------------------
 
-impl<M: BridgeModel, T: FieldType> Field<M, T> {
-    fn value(&self, value: impl Into<T::Value>) -> Value {
-        value.into().to_value(self.meta().kind)
-    }
+/// A value a builder takes for a field whose lookup value is `V`: `V` itself, and `&str` for text.
+/// Nothing else converts, so `STOCK.exact(true)` does not compile, and an integer literal takes the
+/// field's own width.
+pub trait IntoValue<V> {
+    fn into_value(self) -> V;
+}
 
-    fn lookup(&self, op: Op, value: Value) -> Q<M> {
-        Q::new(Cond::Lookup {
-            field: self.name.to_owned(),
-            op,
-            value,
-        })
-    }
-
-    /// `field=value`. For None use `isnull(true)`.
-    pub fn exact(&self, value: impl Into<T::Value>) -> Q<M>
-    where
-        T::Value: ExactValue,
-    {
-        self.lookup(Op::Exact, self.value(value))
-    }
-
-    /// `field__in=[...]`.
-    pub fn is_in<V: Into<T::Value>>(&self, values: impl IntoIterator<Item = V>) -> Q<M>
-    where
-        T::Value: ExactValue,
-    {
-        self.lookup(
-            Op::In,
-            Value::Array(values.into_iter().map(|v| self.value(v)).collect()),
-        )
-    }
-
-    /// `field__isnull=...`, on any field.
-    pub fn isnull(&self, yes: bool) -> Q<M> {
-        self.lookup(Op::Isnull, Value::Bool(yes))
-    }
-
-    /// `field__range=(low, high)`, both ends included.
-    pub fn range(&self, low: impl Into<T::Value>, high: impl Into<T::Value>) -> Q<M>
-    where
-        T::Value: OrderedValue,
-    {
-        self.lookup(
-            Op::Range,
-            Value::Array(vec![self.value(low), self.value(high)]),
-        )
-    }
-
-    /// Ascending, `"field"`.
-    pub fn asc(&self) -> OrderBy<M> {
-        OrderBy::new(Order::Field {
-            name: self.name.to_owned(),
-            desc: false,
-        })
-    }
-
-    /// Descending, `"-field"`.
-    pub fn desc(&self) -> OrderBy<M> {
-        OrderBy::new(Order::Field {
-            name: self.name.to_owned(),
-            desc: true,
-        })
+impl<V: LookupValue> IntoValue<V> for V {
+    fn into_value(self) -> V {
+        self
     }
 }
 
-macro_rules! builders {
-    ($bound:ident: $($name:ident => $op:ident, $doc:literal;)*) => {
-        impl<M: BridgeModel, T: FieldType> Field<M, T>
-        where
-            T::Value: $bound,
-        {
-            $(
-                #[doc = $doc]
-                pub fn $name(&self, value: impl Into<T::Value>) -> Q<M> {
-                    self.lookup(Op::$op, self.value(value))
+impl IntoValue<String> for &str {
+    fn into_value(self) -> String {
+        self.to_owned()
+    }
+}
+
+/// What the builders need of a handle: the kind of its values, and how a lookup and an ordering
+/// key name it.
+trait Handle {
+    fn kind(&self) -> FieldKind;
+    fn cond(&self, op: Op, value: Value) -> Cond;
+    fn key(&self, desc: bool) -> Order;
+}
+
+impl<M: BridgeModel, T> Handle for Field<M, T> {
+    fn kind(&self) -> FieldKind {
+        self.meta().kind
+    }
+
+    fn cond(&self, op: Op, value: Value) -> Cond {
+        Cond::Lookup {
+            field: self.name.to_owned(),
+            op,
+            value,
+        }
+    }
+
+    fn key(&self, desc: bool) -> Order {
+        Order::Field {
+            name: self.name.to_owned(),
+            desc,
+        }
+    }
+}
+
+impl<M: BridgeModel, T> Handle for Expression<M, T> {
+    fn kind(&self) -> FieldKind {
+        self.meta().kind
+    }
+
+    fn cond(&self, op: Op, value: Value) -> Cond {
+        Cond::Member {
+            name: self.name.to_owned(),
+            op,
+            value,
+        }
+    }
+
+    fn key(&self, desc: bool) -> Order {
+        Order::Member {
+            name: self.name.to_owned(),
+            desc,
+        }
+    }
+}
+
+macro_rules! lookups {
+    ($handle:ident, $what:literal) => {
+        impl<M: BridgeModel, T: FieldType> $handle<M, T> {
+            fn value(&self, value: impl IntoValue<T::Value>) -> Value {
+                value.into_value().to_value(self.kind())
+            }
+
+            fn lookup(&self, op: Op, value: Value) -> Q<M> {
+                Q::new(self.cond(op, value))
+            }
+
+            #[doc = concat!("`", $what, "=value`. None is asked with `isnull(true)` (a JSON `null` too).")]
+            pub fn exact(&self, value: impl IntoValue<T::Value>) -> Q<M>
+            where
+                T::Value: ExactValue,
+            {
+                let value = value.into_value();
+                if value.is_null_value() {
+                    return self.isnull(true);
                 }
-            )*
+                self.lookup(Op::Exact, value.to_value(self.kind()))
+            }
+
+            #[doc = concat!("`", $what, "__in=[...]`; a JSON `null` among a JSON field's values is asked with `isnull`.")]
+            pub fn is_in<V: IntoValue<T::Value>>(&self, values: impl IntoIterator<Item = V>) -> Q<M>
+            where
+                T::Value: ExactValue,
+            {
+                let (nulls, values): (Vec<T::Value>, Vec<T::Value>) =
+                    values.into_iter().map(IntoValue::into_value).partition(ExactValue::is_null_value);
+                let kind = self.kind();
+                let found = self.lookup(Op::In, Value::Array(values.iter().map(|v| v.to_value(kind)).collect()));
+                if nulls.is_empty() {
+                    found
+                } else if values.is_empty() {
+                    self.isnull(true)
+                } else {
+                    found | self.isnull(true)
+                }
+            }
+
+            #[doc = concat!("`", $what, "__isnull=...`.")]
+            pub fn isnull(&self, yes: bool) -> Q<M> {
+                self.lookup(Op::Isnull, Value::Bool(yes))
+            }
+
+            #[doc = concat!("`", $what, "__range=(low, high)`, both ends included.")]
+            pub fn range(&self, low: impl IntoValue<T::Value>, high: impl IntoValue<T::Value>) -> Q<M>
+            where
+                T::Value: OrderedValue,
+            {
+                self.lookup(Op::Range, Value::Array(vec![self.value(low), self.value(high)]))
+            }
+
+            /// Ascending.
+            pub fn asc(&self) -> OrderBy<M> {
+                OrderBy::new(self.key(false))
+            }
+
+            /// Descending.
+            pub fn desc(&self) -> OrderBy<M> {
+                OrderBy::new(self.key(true))
+            }
+        }
+
+        impl<M: BridgeModel, T: FieldType> $handle<M, T>
+        where
+            T::Value: TextValue,
+        {
+            /// `__iexact`: equal, ignoring case (Unicode lower-casing).
+            pub fn iexact(&self, value: impl IntoValue<T::Value>) -> Q<M> {
+                self.lookup(Op::Iexact, self.value(value))
+            }
+
+            /// `__contains`, literally (`%` and `_` are no wildcards).
+            pub fn contains(&self, value: impl IntoValue<T::Value>) -> Q<M> {
+                self.lookup(Op::Contains, self.value(value))
+            }
+
+            /// `__icontains`.
+            pub fn icontains(&self, value: impl IntoValue<T::Value>) -> Q<M> {
+                self.lookup(Op::Icontains, self.value(value))
+            }
+
+            /// `__startswith`.
+            pub fn startswith(&self, value: impl IntoValue<T::Value>) -> Q<M> {
+                self.lookup(Op::Startswith, self.value(value))
+            }
+
+            /// `__istartswith`.
+            pub fn istartswith(&self, value: impl IntoValue<T::Value>) -> Q<M> {
+                self.lookup(Op::Istartswith, self.value(value))
+            }
+
+            /// `__endswith`.
+            pub fn endswith(&self, value: impl IntoValue<T::Value>) -> Q<M> {
+                self.lookup(Op::Endswith, self.value(value))
+            }
+
+            /// `__iendswith`.
+            pub fn iendswith(&self, value: impl IntoValue<T::Value>) -> Q<M> {
+                self.lookup(Op::Iendswith, self.value(value))
+            }
+        }
+
+        impl<M: BridgeModel, T: FieldType> $handle<M, T>
+        where
+            T::Value: OrderedValue,
+        {
+            /// `__gt`.
+            pub fn gt(&self, value: impl IntoValue<T::Value>) -> Q<M> {
+                self.lookup(Op::Gt, self.value(value))
+            }
+
+            /// `__gte`.
+            pub fn gte(&self, value: impl IntoValue<T::Value>) -> Q<M> {
+                self.lookup(Op::Gte, self.value(value))
+            }
+
+            /// `__lt`.
+            pub fn lt(&self, value: impl IntoValue<T::Value>) -> Q<M> {
+                self.lookup(Op::Lt, self.value(value))
+            }
+
+            /// `__lte`.
+            pub fn lte(&self, value: impl IntoValue<T::Value>) -> Q<M> {
+                self.lookup(Op::Lte, self.value(value))
+            }
         }
     };
 }
 
-builders! { TextValue:
-    iexact => Iexact, "`field__iexact=value`: equal, ignoring case.";
-    contains => Contains, "`field__contains=value`.";
-    icontains => Icontains, "`field__icontains=value`: contains, ignoring case.";
-    startswith => Startswith, "`field__startswith=value`.";
-    istartswith => Istartswith, "`field__istartswith=value`.";
-    endswith => Endswith, "`field__endswith=value`.";
-    iendswith => Iendswith, "`field__iendswith=value`.";
-}
-
-builders! { OrderedValue:
-    gt => Gt, "`field__gt=value`.";
-    gte => Gte, "`field__gte=value`.";
-    lt => Lt, "`field__lt=value`.";
-    lte => Lte, "`field__lte=value`.";
-}
+lookups!(Field, "field");
+lookups!(Expression, "member");
 
 impl<M: BridgeModel, T: FieldType<Value = Geometry>> Field<M, T> {
-    fn within(&self, op: Op, point: Geometry, metres: f64) -> Q<M> {
-        let mut value = serde_json::Map::new();
-        value.insert("metres".to_owned(), json(&metres));
-        value.insert("point".to_owned(), json(&point));
-        self.lookup(op, Value::Object(value))
-    }
-
-    /// `field__dwithin=(point, D(m=metres))`: within `metres` of the point.
+    /// `field__dwithin=(point, D(m=metres))`: within `metres` of the point (geodesic, WGS84).
     pub fn dwithin(&self, point: Geometry, metres: f64) -> Q<M> {
-        self.within(Op::Dwithin, point, metres)
+        self.lookup(Op::Dwithin, within_value(&point, metres))
     }
 
     /// `field__distance_lte=(point, D(m=metres))`.
     pub fn distance_lte(&self, point: Geometry, metres: f64) -> Q<M> {
-        self.within(Op::DistanceLte, point, metres)
+        self.lookup(Op::DistanceLte, within_value(&point, metres))
     }
 
     /// The distance to `point`, to order by.

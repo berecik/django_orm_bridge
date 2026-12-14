@@ -234,3 +234,27 @@ def test_postponed_annotations_are_exported_resolved(desc):
     assert member_desc(desc, "shapes.Club", "member_count")["returns"] == "int"
     assert member_desc(desc, "shapes.Child", "shout") == {"name": "shout", "kind": "shared", "rust": "native",
                                                           "returns": "str"}
+
+
+def test_meta_ordering(desc):
+    assert model(desc, "shapes.Reading")["ordering"] == {"keys": [["maybe", False], ["value", True]]}
+    assert model(desc, "shop.Shop")["ordering"] == {"keys": []}
+    assert model(desc, "shapes.Mod")["ordering"] == {"not_carried": "Lower(F(name)): an expression"}
+
+
+@pytest.mark.parametrize(("ordering", "expected"), [
+    (["-pk", "name"], {"keys": [["id", True], ["name", False]]}),
+    (["?"], {"not_carried": "'?': a random order"}),
+    (["owner__username"], {"not_carried": "owner__username: a relation path"}),
+    (["-owner"], {"not_carried": "-owner: a relation, which Django orders by its model's ordering"}),
+    (["gone"], {"not_carried": "gone: not a field of the model's own table"}),
+])
+def test_meta_orderings_that_are_not_carried(ordering, expected):
+    from types import SimpleNamespace
+
+    from django_orm_bridge.export import _ordering
+    from tests.example.shop.models import Shop
+
+    own = list(Shop._meta.local_fields)
+    stub = SimpleNamespace(_meta=SimpleNamespace(ordering=ordering, pk=Shop._meta.pk))
+    assert _ordering(stub, own) == expected

@@ -25,6 +25,8 @@ pub trait BridgeModel:
     const RELATIONS: &'static [RelationMeta];
     /// The `@expression` members, which a query may filter and order by.
     const EXPRESSIONS: &'static [ExpressionMeta] = &[];
+    /// Django's `Meta.ordering`: the order of a query that sets none.
+    const ORDERING: DefaultOrdering = DefaultOrdering::Keys(&[]);
 
     /// The value of the primary key of this row.
     fn pk(&self) -> Self::Pk;
@@ -57,12 +59,39 @@ pub struct ExpressionMeta {
     pub nullable: bool,
 }
 
+/// A model's `Meta.ordering`, as far as the generator could carry it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DefaultOrdering {
+    /// Plain fields of the model, each ascending or descending (none: the rows have no order).
+    Keys(&'static [OrderMeta]),
+    /// `Meta.ordering` names what a query cannot express (a relation path, an expression,
+    /// `"?"`): a store refuses a query that would rely on it, rather than order otherwise.
+    NotCarried(&'static str),
+}
+
+/// One key of `Meta.ordering`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct OrderMeta {
+    /// The field's `attname`.
+    pub field: &'static str,
+    pub desc: bool,
+}
+
+impl OrderMeta {
+    pub const fn new(field: &'static str, desc: bool) -> OrderMeta {
+        OrderMeta { field, desc }
+    }
+}
+
 /// What a column holds, as the JSON form of a model writes it (see the README's table).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum FieldKind {
-    /// Every integer field and an automatic key: a JSON number.
-    Int,
+    /// Every integer field and an automatic key: a JSON number, held in `bits` bits (16, 32 or
+    /// 64, as the Rust type of the field).
+    Int { bits: u8 },
     /// `FloatField`: a JSON number.
     Float,
     /// `BooleanField`.
@@ -308,6 +337,32 @@ impl<M: BridgeModel, Target> Rel<M, Target> {
     }
 }
 
+/// A typed handle on an `@expression` member of the model `M` whose value is a `T` (`i64`,
+/// `f64`, `bool`, `String`, `Option` of one when the annotation allows None):
+/// `shop::expressions::PRODUCT_COUNT`. The database computes it; a query filters and orders by it.
+pub struct Expression<M, T> {
+    pub name: &'static str,
+    marker: PhantomData<fn() -> (M, T)>,
+}
+
+impl<M, T> Expression<M, T> {
+    pub const fn new(name: &'static str) -> Self {
+        Expression {
+            name,
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<M: BridgeModel, T> Expression<M, T> {
+    /// The member's metadata. Panics when `M` does not describe a member of that name, which a
+    /// generated handle always does.
+    pub fn meta(&self) -> &'static ExpressionMeta {
+        M::expression_meta(self.name)
+            .unwrap_or_else(|| panic!("{} has no expression member {}", M::LABEL, self.name))
+    }
+}
+
 // Written by hand: a derive would ask `M` and `T` for the same traits.
 macro_rules! handle_impls {
     ($handle:ident) => {
@@ -331,10 +386,17 @@ macro_rules! handle_impls {
 
 handle_impls!(Field);
 handle_impls!(Rel);
+handle_impls!(Expression);
 
 impl<M: BridgeModel, T> fmt::Debug for Field<M, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Field({}.{})", M::LABEL, self.name)
+    }
+}
+
+impl<M: BridgeModel, T> fmt::Debug for Expression<M, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Expression({}.{})", M::LABEL, self.name)
     }
 }
 

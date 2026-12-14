@@ -16,6 +16,7 @@ from django.contrib.gis.db.models import PointField, PolygonField
 from django.contrib.gis.geos import Point
 from django.db import models
 from django.db.models import Count
+from django.db.models.functions import Lower
 
 from django_orm_bridge import expression, shared
 
@@ -149,11 +150,19 @@ class Area(models.Model):
 
 
 class Mod(models.Model):
-    """A model whose module would be `mod`, the name of a module's own file."""
+    """A model whose module would be `mod`, the name of a module's own file. Its `Meta.ordering` is
+    an expression, which is not carried to Rust."""
     name = models.CharField(max_length=32, default="")
+
+    class Meta:
+        ordering = [Lower("name")]
 
 
 class Reading(models.Model):
     """Floats in a column: their JSON form must carry every double exactly."""
     value = models.FloatField()
     maybe = models.FloatField(null=True)
+
+    class Meta:
+        # a nullable key first: NULLs last ascending, as PostgreSQL orders them
+        ordering = ["maybe", "-value"]

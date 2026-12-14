@@ -313,6 +313,8 @@ def field_kind(field: dict) -> str:
     kind = _KINDS.get(name) if _BUILT_IN.get(name) is found else None
     if kind is None:
         return FIELD_KIND + "Other"
+    if kind == "Int":
+        return f"{FIELD_KIND}Int {{ bits: {found.rust.removeprefix('i')} }}"
     if kind == "Decimal":
         return f"{FIELD_KIND}Decimal {{ scale: {decimal_places(field)} }}"
     if kind == "Geometry":

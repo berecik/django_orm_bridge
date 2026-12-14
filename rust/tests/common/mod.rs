@@ -3,9 +3,10 @@
 
 #![allow(dead_code)]
 
-use django_orm_bridge::types::{Date, DateTime, Decimal, IpNetwork, Time, Uuid};
+use django_orm_bridge::types::{Date, DateTime, Decimal, IpNetwork, Json, Time, Uuid};
 use django_orm_bridge::{
-    BridgeModel, ExpressionMeta, FieldKind, FieldMeta, Geometry, RelationKind, RelationMeta,
+    BridgeModel, DefaultOrdering, ExpressionMeta, FieldKind, FieldMeta, Geometry, OrderMeta,
+    RelationKind, RelationMeta,
 };
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -14,6 +15,7 @@ pub struct Shop {
     pub name: String,
     pub location: Geometry,
     pub rating: Option<f64>,
+    pub area: Option<Geometry>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -28,6 +30,8 @@ pub struct Product {
     pub code: Uuid,
     pub ip: Option<IpNetwork>,
     pub stock: i32,
+    pub rank: Option<i16>,
+    pub extra: Option<Json>,
 }
 
 const fn field(name: &'static str, kind: FieldKind, nullable: bool) -> FieldMeta {
@@ -40,7 +44,7 @@ impl BridgeModel for Shop {
     const TABLE: &'static str = "shop_shop";
     const PK: &'static str = "id";
     const FIELDS: &'static [FieldMeta] = &[
-        field("id", FieldKind::Int, false),
+        field("id", FieldKind::Int { bits: 64 }, false),
         field("name", FieldKind::Text, false),
         field(
             "location",
@@ -51,7 +55,16 @@ impl BridgeModel for Shop {
             false,
         ),
         field("rating", FieldKind::Float, true),
+        field(
+            "area",
+            FieldKind::Geometry {
+                geography: false,
+                srid: 2180,
+            },
+            true,
+        ),
     ];
+    const ORDERING: DefaultOrdering = DefaultOrdering::Keys(&[OrderMeta::new("name", false)]);
     const RELATIONS: &'static [RelationMeta] = &[RelationMeta::new(
         "products",
         RelationKind::Reverse,
@@ -59,8 +72,11 @@ impl BridgeModel for Shop {
         <Product as BridgeModel>::FIELDS,
     )
     .on("id", "id", "shop_id", "shop_id")];
-    const EXPRESSIONS: &'static [ExpressionMeta] =
-        &[ExpressionMeta::new("product_count", FieldKind::Int, false)];
+    const EXPRESSIONS: &'static [ExpressionMeta] = &[ExpressionMeta::new(
+        "product_count",
+        FieldKind::Int { bits: 64 },
+        false,
+    )];
 
     fn pk(&self) -> i64 {
         self.id
@@ -73,8 +89,8 @@ impl BridgeModel for Product {
     const TABLE: &'static str = "shop_product";
     const PK: &'static str = "id";
     const FIELDS: &'static [FieldMeta] = &[
-        field("id", FieldKind::Int, false),
-        field("shop_id", FieldKind::Int, false),
+        field("id", FieldKind::Int { bits: 64 }, false),
+        field("shop_id", FieldKind::Int { bits: 64 }, false),
         field("title", FieldKind::Text, false),
         field("price", FieldKind::Decimal { scale: 2 }, true),
         field("added", FieldKind::DateTime, false),
@@ -82,8 +98,11 @@ impl BridgeModel for Product {
         field("at", FieldKind::Time, false),
         field("code", FieldKind::Uuid, false),
         field("ip", FieldKind::Ip, true),
-        field("stock", FieldKind::Int, false),
+        field("stock", FieldKind::Int { bits: 32 }, false),
+        field("rank", FieldKind::Int { bits: 16 }, true),
+        field("extra", FieldKind::Json, true),
     ];
+    const ORDERING: DefaultOrdering = DefaultOrdering::NotCarried("shop__name: a relation path");
     const RELATIONS: &'static [RelationMeta] = &[RelationMeta::new(
         "shop",
         RelationKind::ForeignKey,
@@ -106,11 +125,12 @@ pub mod shop_fields {
     pub const NAME: Field<Shop, String> = Field::new("name");
     pub const LOCATION: Field<Shop, Geometry> = Field::new("location");
     pub const RATING: Field<Shop, Option<f64>> = Field::new("rating");
+    pub const AREA: Field<Shop, Option<Geometry>> = Field::new("area");
     pub const PRODUCTS: Rel<Shop, Product> = Rel::new("products");
 }
 
 pub mod product_fields {
-    use django_orm_bridge::types::{Date, DateTime, Decimal, IpNetwork, Time, Uuid};
+    use django_orm_bridge::types::{Date, DateTime, Decimal, IpNetwork, Json, Time, Uuid};
     use django_orm_bridge::{Field, Rel};
 
     use super::{Product, Shop};
@@ -125,5 +145,15 @@ pub mod product_fields {
     pub const CODE: Field<Product, Uuid> = Field::new("code");
     pub const IP: Field<Product, Option<IpNetwork>> = Field::new("ip");
     pub const STOCK: Field<Product, i32> = Field::new("stock");
+    pub const RANK: Field<Product, Option<i16>> = Field::new("rank");
+    pub const EXTRA: Field<Product, Option<Json>> = Field::new("extra");
     pub const SHOP: Rel<Product, Shop> = Rel::new("shop");
+}
+
+pub mod shop_expressions {
+    use django_orm_bridge::Expression;
+
+    use super::Shop;
+
+    pub const PRODUCT_COUNT: Expression<Shop, i64> = Expression::new("product_count");
 }

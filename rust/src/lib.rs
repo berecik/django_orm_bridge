@@ -25,14 +25,14 @@ mod write;
 pub use error::BridgeError;
 pub use geometry::Geometry;
 pub use model::{
-    BridgeModel, ExpressionMeta, Field, FieldKind, FieldMeta, Rel, RelationKind, RelationMeta,
-    Through,
+    BridgeModel, DefaultOrdering, Expression, ExpressionMeta, Field, FieldKind, FieldMeta,
+    OrderMeta, Rel, RelationKind, RelationMeta, Through,
 };
 pub use pyfmt::py_float;
 pub use pyops::{PyDivMod, py_floordiv, py_mod, py_strip};
 pub use query::{
-    Cond, Distance, ExactValue, FieldType, Join, Joined, Local, LookupValue, Op, Order, OrderBy,
-    OrderedValue, Q, Query, QueryError, RawQuery, TextValue, Value,
+    Cond, Distance, ExactValue, FieldType, IntoValue, Join, Joined, Local, LookupValue, Op, Order,
+    OrderBy, OrderedValue, Q, Query, QueryError, RawQuery, TextValue, Value,
 };
 pub use schema::SchemaVersion;
 #[cfg(feature = "seaorm")]
