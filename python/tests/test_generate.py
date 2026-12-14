@@ -1,7 +1,9 @@
 import copy
 import json
 import re
+import shutil
 import tomllib
+from pathlib import Path
 
 import pytest
 from django.core.management import CommandError, call_command
@@ -57,7 +59,14 @@ def test_custom_file_survives_regeneration_and_check_ignores_it(crate):
     generate(crate)
     assert custom.read_text().endswith("// mine\n")
     assert (crate / "src/generated/shop/product.rs").read_text() != GENERATED + "\nstale\n"
-    generate(crate, "--check")   # no SystemExit
+    generate(crate, "--check")   # no CommandError
+
+
+def check_lines(out, *args) -> list[str]:
+    """What `generate --check` reports: it stops with the list (exit status 1 on the command line)."""
+    with pytest.raises(CommandError) as stopped:
+        generate(out, *args)
+    return str(stopped.value).splitlines()
 
 
 def test_check_reports_and_writes_nothing(crate, capsys):
@@ -65,11 +74,10 @@ def test_check_reports_and_writes_nothing(crate, capsys):
     target.write_text(GENERATED + "\nstale\n")
     (crate / "src/custom/shop/tagged.rs").unlink()
     capsys.readouterr()
-    with pytest.raises(SystemExit) as e:
-        generate(crate, "--check")
-    assert e.value.code == 1 and target.read_text() == GENERATED + "\nstale\n"
+    lines = check_lines(crate, "--check")
+    assert target.read_text() == GENERATED + "\nstale\n"
     assert not (crate / "src/custom/shop/tagged.rs").exists()
-    assert capsys.readouterr().out.splitlines() == [
+    assert lines == [
         "differs: src/generated/shop/product.rs",
         "missing: src/custom/shop/tagged.rs",
     ]
@@ -94,9 +102,7 @@ def test_a_vanished_model(crate, capsys):
 def test_check_reports_a_stale_generated_file(crate, capsys):
     (crate / "src/generated/shop/ghost.rs").write_text(GENERATED + "\nx\n")
     capsys.readouterr()
-    with pytest.raises(SystemExit):
-        generate(crate, "--check")
-    assert capsys.readouterr().out.splitlines() == ["stale: src/generated/shop/ghost.rs"]
+    assert check_lines(crate, "--check") == ["stale: src/generated/shop/ghost.rs"]
     assert (crate / "src/generated/shop/ghost.rs").exists()
 
 
@@ -111,9 +117,7 @@ def test_a_stale_generated_test_file_goes_and_the_developers_tests_stay(crate, c
     (crate / "tests/data").mkdir()
     (crate / "tests/data/rows.json").write_text("[]")
     capsys.readouterr()
-    with pytest.raises(SystemExit):
-        generate(crate, "--check")
-    assert capsys.readouterr().out.splitlines() == ["stale: tests/old.rs"]
+    assert check_lines(crate, "--check") == ["stale: tests/old.rs"]
     generate(crate)
     assert not (crate / "tests/old.rs").exists()
     assert (crate / "tests/mine.rs").read_text() == "// mine\n"
@@ -127,9 +131,7 @@ def test_a_changed_generated_test_file_is_reported_and_rewritten(crate, capsys):
     text = smoke.read_text()
     smoke.write_text(GENERATED + "\nchanged\n")
     capsys.readouterr()
-    with pytest.raises(SystemExit):
-        generate(crate, "--check")
-    assert capsys.readouterr().out.splitlines() == ["differs: tests/smoke.rs"]
+    assert check_lines(crate, "--check") == ["differs: tests/smoke.rs"]
     generate(crate)
     assert smoke.read_text() == text
 
@@ -140,9 +142,7 @@ def test_a_file_without_the_header_where_a_generated_one_goes_stops(crate, capsy
     mine.write_text("// mine\n")
     (crate / "src/generated/shop/tagged.rs").unlink()
     capsys.readouterr()
-    with pytest.raises(SystemExit):
-        generate(crate, "--check")
-    assert capsys.readouterr().out.splitlines() == [f"not generated: {rel}", "missing: src/generated/shop/tagged.rs"]
+    assert check_lines(crate, "--check") == [f"not generated: {rel}", "missing: src/generated/shop/tagged.rs"]
     with pytest.raises(CommandError, match=rf"^{re.escape(rel)} exists and is not a generated file; "
                                            r"move it away or delete it$"):
         generate(crate)
@@ -264,7 +264,7 @@ def test_cargo_toml_is_created_once_and_pins_the_support_crates_sea_orm(crate):
     assert sea["version"] == support["version"]
     assert sea["default-features"] is False and sea["optional"] is True
     assert sea["features"] == support["features"] + ["with-rust_decimal"]
-    mine = '# mine\n[package]\nname = "django_models"\n'
+    mine = '# mine\n[package]\nname = "django_models"\n\n[features]\nseaorm = []\n'
     (crate / "Cargo.toml").write_text(mine)
     generate(crate)
     assert (crate / "Cargo.toml").read_text() == mine
@@ -278,9 +278,7 @@ def test_the_crate_name_comes_from_cargo_toml(tmp_path, capsys):
     generate(tmp_path)
     assert "use shop_db as models;" in (tmp_path / "tests/smoke.rs").read_text()
     capsys.readouterr()
-    with pytest.raises(SystemExit):
-        generate(tmp_path, "--check", "--crate-name", "other")
-    assert capsys.readouterr().out.splitlines() == [
+    assert check_lines(tmp_path, "--check", "--crate-name", "other") == [
         "differs: tests/smoke.rs", "differs: tests/parity.rs", "differs: tests/serde.rs"]
     (tmp_path / "Cargo.toml").write_text("[workspace]\n")
     with pytest.raises(CommandError, match=r"Cargo\.toml names no package; pass --crate-name$"):
@@ -606,3 +604,116 @@ def test_the_crate_is_clippy_clean(crate):
         result = cargo(crate, "clippy", "--all-targets", *build, "--", "-D", "warnings", bridge_path=REPO / "rust")
         assert result.returncode == 0, result.stderr
 
+
+
+# --- the former target name and crates generated by 0.1 -------------------------------------------
+
+DATA = Path(__file__).parent / "data"
+ALIAS = 'the target "seaorm" is now "rust" (SeaORM is its feature "seaorm"); this name goes away in 0.3'
+NO_FEATURE = ('Cargo.toml has no feature "seaorm": add the [features] block and make sea-orm optional '
+              "(see README, Upgrading from 0.1)")
+
+
+def test_seaorm_alias_works_and_says_so(tmp_path, capsys):
+    call_command("orm_bridge", "generate", "--target", "seaorm", "--out", str(tmp_path))
+    assert capsys.readouterr().err.splitlines()[0] == ALIAS
+    assert (tmp_path / "src/generated/mod.rs").exists()
+    # the same crate as the target rust
+    call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path), "--check")
+    assert ALIAS not in capsys.readouterr().err
+
+
+def files_of(crate) -> dict[str, bytes]:
+    return {p.relative_to(crate).as_posix(): p.read_bytes() for p in sorted(crate.rglob("*")) if p.is_file()}
+
+
+def upgrade_cargo_toml(crate, bridge=None):
+    """The `Cargo.toml` change of the README's "Upgrading from 0.1"."""
+    manifest = crate / "Cargo.toml"
+    text = manifest.read_text()
+    text = text.replace("[dependencies]\n", '[features]\ndefault = []\nseaorm = ["dep:sea-orm", '
+                                             '"django_orm_bridge/seaorm"]\n\n[dependencies]\n')
+    text = text.replace('sea-orm = { version = "1.1.20", ', 'sea-orm = { version = "1.1.20", optional = true, ')
+    text = text.replace("# float_roundtrip", 'serde = { version = "1", features = ["derive"] }\n# float_roundtrip')
+    if bridge:
+        text = re.sub(r"(?m)^django_orm_bridge = .*$", f"django_orm_bridge = {bridge}", text)
+    manifest.write_text(text)
+
+
+def test_a_crate_generated_by_0_1_is_upgraded_in_place(tmp_path, capsys):
+    # tests/data/crate_0_1/: a crate as 0.1.0 wrote it, with one edited custom file
+    shutil.copytree(DATA / "crate_0_1", tmp_path, dirs_exist_ok=True)
+    custom_before = {rel: text for rel, text in files_of(tmp_path).items() if rel.startswith("src/custom/")}
+    assert "fn tier(&self)" in custom_before["src/custom/shop/product.rs"].decode()
+    with pytest.raises(CommandError) as stale:
+        generate(tmp_path, "--check")
+    assert "differs: src/generated/shop/product.rs" in str(stale.value)
+    assert str(stale.value).splitlines()[-1] == NO_FEATURE
+    # Cargo.toml is the owner's: the write stops before writing anything
+    before = files_of(tmp_path)
+    with pytest.raises(CommandError, match=rf"^{re.escape(NO_FEATURE)}$"):
+        generate(tmp_path)
+    assert files_of(tmp_path) == before
+
+    upgrade_cargo_toml(tmp_path)
+    capsys.readouterr()
+    generate(tmp_path)
+    after = files_of(tmp_path)
+    for rel, text in custom_before.items():
+        assert after[rel] == text, rel   # byte for byte
+    assert after["tests/serde.rs"].startswith(GENERATED.encode())
+    # the custom files of 0.1 name SeaORM ungated: the plain build fails until their owner gates them
+    err = capsys.readouterr().err
+    assert ('warning: these custom files name SeaORM outside #[cfg(feature = "seaorm")], so the plain build fails '
+            "until they are gated (see README, Upgrading from 0.1): src/custom/auth/group.rs, ") in err
+    assert "src/custom/shop/product.rs" in err and "src/custom/shapes/reading.rs" not in err   # created by 0.2
+    generate(tmp_path, "--check")
+
+
+def test_gated_custom_files_are_not_reported(tmp_path, capsys):
+    from django_orm_bridge.targets.rust.upgrade import names_seaorm_ungated
+
+    old = (DATA / "crate_0_1/src/custom/shop/product.rs").read_text()
+    assert names_seaorm_ungated(old)
+    new = render(describe()).once["src/custom/shop/product.rs"]
+    assert not names_seaorm_ungated(new)
+    assert not names_seaorm_ungated('#![cfg(feature = "seaorm")]\n' + old)
+    # the README's one-line gate, on each item that names SeaORM
+    gated = re.sub(r"(?m)^(use sea_orm|#\[async_trait\])", '#[cfg(feature = "seaorm")]\n\\1', old)
+    gated = gated.replace('#[cfg(feature = "seaorm")]\n#[async_trait]', '#[cfg(feature = "seaorm")]\n#[async_trait]')
+    assert not names_seaorm_ungated(gated.replace(
+        "use super::{ActiveModel, Model, ProductShared, apply_write_defaults};",
+        'use super::{Model, ProductShared};\n#[cfg(feature = "seaorm")]\nuse super::{ActiveModel, apply_write_defaults};'))
+    assert names_seaorm_ungated("fn f() -> sea_orm::DbErr { todo!() }\n")
+    assert not names_seaorm_ungated("// sea_orm in a comment\nfn f() {}\n")
+    generate(tmp_path)
+    assert "warning" not in capsys.readouterr().err
+
+
+@pytest.mark.rust
+def test_an_upgraded_0_1_crate_builds_with_seaorm_untouched(tmp_path):
+    shutil.copytree(DATA / "crate_0_1", tmp_path, dirs_exist_ok=True)
+    upgrade_cargo_toml(tmp_path, bridge=f'{{ path = "{REPO / "rust"}" }}')
+    generate(tmp_path)
+    write_native_members(tmp_path)
+    result = cargo(tmp_path, "check", "--all-targets", *SEAORM, bridge_path=REPO / "rust")
+    assert result.returncode == 0, result.stderr
+    assert "warning" not in result.stderr, result.stderr
+
+
+def test_a_template_under_the_former_folder_is_still_read(tmp_path, settings, capsys):
+    (tmp_path / "t/orm_bridge/seaorm").mkdir(parents=True)
+    (tmp_path / "t/orm_bridge/seaorm/custom_model.rs.tmpl").write_text("// {{ model }}: the old folder\n")
+    settings.TEMPLATES = [{"BACKEND": "django.template.backends.django.DjangoTemplates",
+                           "DIRS": [str(tmp_path / "t")], "APP_DIRS": True}]
+    generate(tmp_path / "a")
+    assert (tmp_path / "a/src/custom/shop/shop.rs").read_text() == "// shop.Shop: the old folder\n"
+    assert ("warning: the template orm_bridge/seaorm/custom_model.rs.tmpl overrides the target's own; move it to "
+            "orm_bridge/rust/ (the folder orm_bridge/seaorm/ is read until 0.3)") in capsys.readouterr().err
+    # one under the new folder wins
+    (tmp_path / "t/orm_bridge/rust").mkdir()
+    (tmp_path / "t/orm_bridge/rust/custom_model.rs.tmpl").write_text("// {{ model }}: the new folder\n")
+    settings.TEMPLATES = [{**settings.TEMPLATES[0]}]   # a fresh engine: Django caches the templates it found
+    generate(tmp_path / "b")
+    assert (tmp_path / "b/src/custom/shop/shop.rs").read_text() == "// shop.Shop: the new folder\n"
+    assert "orm_bridge/seaorm" not in capsys.readouterr().err

@@ -1,7 +1,7 @@
 """The Rust target: plain serialisable models, SeaORM entities behind the crate's `seaorm` feature."""
 
 from .. import Target
-from . import crate, printer, types
+from . import crate, printer, types, upgrade
 
 
 class Rust(Target):
@@ -24,6 +24,12 @@ class Rust(Target):
 
     def render(self, description: dict, crate_name: str, bridge_crate: str):
         return crate.render(description, crate_name, bridge_crate)
+
+    def refusals(self, out) -> list[str]:
+        return upgrade.refusals(out)
+
+    def after_write(self, out) -> list[str]:
+        return upgrade.after_write(out)
 
 
 target = Rust()

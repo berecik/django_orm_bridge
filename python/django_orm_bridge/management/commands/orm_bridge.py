@@ -7,7 +7,7 @@ from django.core.management.base import BaseCommand, CommandError
 
 from django_orm_bridge.export import ExportError, describe, dumps
 from django_orm_bridge import generate, parity
-from django_orm_bridge.targets import TargetError, get_target
+from django_orm_bridge.targets import ALIAS_NOTICES, TargetError, get_target
 
 DEFAULT_CRATE_NAME = "django_models"
 BRIDGE_CRATE = '{ git = "https://github.com/berecik/django_orm_bridge.git", tag = "v0.1.0" }'
@@ -45,7 +45,8 @@ class Command(BaseCommand):
         gen.add_argument("--bridge-crate", default=BRIDGE_CRATE,
                               help="The Cargo dependency of the support crate django_orm_bridge.")
         gen.add_argument("--check", action="store_true",
-                              help="Write nothing; exit 1 listing the files that differ, are missing or are stale.")
+                              help="Write nothing; exit 1 listing the files that differ, are missing or are stale, "
+                                   "and what Cargo.toml lacks.")
         gen.add_argument("--database", default="default")
         par = sub.add_parser("parity", help="Write the Python values of the generated shared members on every row, "
                                             "for the generated crate's parity test, and the rows themselves, for "
@@ -62,19 +63,25 @@ class Command(BaseCommand):
         out = Path(out)
         if out.exists() and not out.is_dir():
             raise CommandError(f"--out {out} is not a directory")
+        if target in ALIAS_NOTICES:
+            self.stderr.write(ALIAS_NOTICES[target])
         crate_name = crate_name or _crate_name(out)
         try:
-            rendered = get_target(target).render(describe(database), crate_name=crate_name, bridge_crate=bridge_crate)
+            chosen = get_target(target)
+            rendered = chosen.render(describe(database), crate_name=crate_name, bridge_crate=bridge_crate)
         except (ExportError, TargetError) as error:
             raise CommandError(str(error)) from error
         for warning in rendered.warnings:
             self.stderr.write(f"warning: {warning}")
+        # what the owner's created-once files must change first: refused before anything is written
+        refused = chosen.refusals(out)
         if check:
-            lines = generate.check(rendered, out)
+            lines = generate.check(rendered, out) + refused
             if lines:
-                self.stdout.write("\n".join(lines))
-                sys.exit(1)
+                raise CommandError("\n".join(lines))
             return
+        if refused:
+            raise CommandError("\n".join(refused))
         gone = [rel for rel in generate.orphans(rendered, out) if rel.startswith(generate.CUSTOM_DIR + "/")]
         foreign = generate.foreign(rendered, out)
         try:
@@ -85,6 +92,8 @@ class Command(BaseCommand):
             self.stdout.write(f"kept: {rel} (its model is gone)")
         for rel in foreign:
             self.stdout.write(f"kept: {rel} (not a generated file)")
+        for warning in chosen.after_write(out):
+            self.stderr.write(f"warning: {warning}")
 
     def _parity(self, out, rows, database, **_):
         if not out and not rows:

@@ -18,8 +18,9 @@ import tomllib
 from collections import defaultdict
 from dataclasses import dataclass, field
 from functools import cache
+from pathlib import Path
 
-from django.template import Context, Engine, engines
+from django.template import Context, Engine, TemplateDoesNotExist, engines
 from django.template.backends.django import DjangoTemplates
 
 from ...generate import CUSTOM_DIR, GENERATED_DIR, GENERATED_HEADER, TESTS_DIR, Rendered
@@ -53,10 +54,26 @@ def _fallback_engine() -> Engine:
     return Engine(app_dirs=True)
 
 
+# The package's own templates, which a project's template of the same name overrides.
+_OWN_TEMPLATES = Path(__file__).resolve().parents[2] / "templates"
+# The templates found under the target's former folder name during one `render`.
+_legacy_used: list[str] = []
+
+
 def _template(name: str):
-    """`orm_bridge/rust/<name>.tmpl` from the project's Django template engine, so a project overrides one by name."""
+    """`orm_bridge/rust/<name>.tmpl` from the project's Django template engine, so a project overrides
+    one by name. A project's override under the former folder, `orm_bridge/seaorm/`, is used where
+    the project has none under `orm_bridge/rust/` (and reported, as that name goes away in 0.3)."""
     engine = next((e.engine for e in engines.all() if isinstance(e, DjangoTemplates)), None) or _fallback_engine()
-    return engine.get_template(f"orm_bridge/rust/{name}.tmpl")
+    found = engine.get_template(f"orm_bridge/rust/{name}.tmpl")
+    if Path(found.origin.name).resolve().is_relative_to(_OWN_TEMPLATES):
+        try:
+            legacy = engine.get_template(f"orm_bridge/seaorm/{name}.tmpl")
+        except TemplateDoesNotExist:
+            return found
+        _legacy_used.append(f"orm_bridge/seaorm/{name}.tmpl")
+        return legacy
+    return found
 
 
 def _render(name: str, context: dict) -> str:
@@ -498,6 +515,7 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
     apps = {app: sorted(models, key=lambda e: e.module) for app, models in sorted(apps.items())}
 
     bridge, warnings = _bridge_crate(bridge_crate)
+    _legacy_used.clear()
     rendered = _Files()
     rendered.once["Cargo.toml"] = _render("Cargo.toml", {
         "header": "#" + HEADER_ONCE.removeprefix("//"),
@@ -535,4 +553,6 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
     rendered.always[f"{TESTS_DIR}/serde.rs"] = _render("serde.rs", {
         "header": HEADER_GENERATED, "crate": crate, "arms": serde.arms(entities),
     })
+    warnings += [f"the template {legacy} overrides the target's own; move it to orm_bridge/rust/ "
+                 "(the folder orm_bridge/seaorm/ is read until 0.3)" for legacy in dict.fromkeys(_legacy_used)]
     return Rendered(always=dict(rendered.always), once=dict(rendered.once), warnings=warnings)

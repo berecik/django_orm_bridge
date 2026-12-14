@@ -1,0 +1,17 @@
+# Created once by django_orm_bridge. This file is yours; it is never overwritten.
+
+[package]
+name = "django_models"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+
+[dependencies]
+django_orm_bridge = { git = "https://github.com/berecik/django_orm_bridge.git", tag = "v0.1.0" }
+sea-orm = { version = "1.1.20", default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-chrono", "with-json", "with-uuid", "with-ipnetwork", "with-rust_decimal"] }
+# float_roundtrip: the parity test compares floats read from JSON exactly
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+
+[dev-dependencies]
+sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio-rustls"] }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }

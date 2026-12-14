@@ -31,9 +31,21 @@ class Target:
         """The files of a crate for a description: a `generate.Rendered`."""
         raise NotImplementedError
 
+    def refusals(self, out) -> list[str]:
+        """Why the crate already at `out` cannot take the rendered files (checked before anything
+        is written): what its owner has to change in a created-once file."""
+        return []
 
-# Former names of targets, still accepted.
+    def after_write(self, out) -> list[str]:
+        """Warnings about the crate at `out` once it is written: what its owner's files still need."""
+        return []
+
+
+# Former names of targets, still accepted, and what the command says when one is used.
 _ALIASES = {"seaorm": "rust"}
+ALIAS_NOTICES = {
+    "seaorm": 'the target "seaorm" is now "rust" (SeaORM is its feature "seaorm"); this name goes away in 0.3',
+}
 
 
 def _available() -> list[str]:
