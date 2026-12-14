@@ -5,6 +5,12 @@ from tests.example.shop.models import Product, Shop
 from tests.helpers import tree, tree_of
 
 PY_FLOAT = "django_orm_bridge::py_float"
+PRICE = "i64::from(self.price_cents)"   # an IntegerField (i32) widened: integers are i64
+M = "django.db.models."
+
+
+def fld(name, t, cls):
+    return {"op": "field", "name": name, "type": t, "class": M + cls}
 
 
 @pytest.fixture
@@ -16,9 +22,11 @@ def test_printer(p):
     assert p(tree_of(Shop, "lon")) == 'self.location.x().expect("point")'
     # superseded by the f-string decision: a float in an f-string prints as Python's str(float)
     assert p(tree_of(Product, "label")) == \
-        f'format!("{{}} ({{}})", self.title, {PY_FLOAT}((self.price_cents as f64) / (100 as f64)))'
-    assert p(tree_of(Product, "tier")) == 'if self.price_cents >= 10000 { "premium".to_string() } else { "standard".to_string() }'
-    assert "self.r#type" in p({"op": "field", "name": "type", "type": {"optional": "str"}})
+        f'format!("{{}} ({{}})", self.title, {PY_FLOAT}((self.price_cents as f64) / (100i64 as f64)))'
+    # superseded by the integer ruling: fields widen to i64, literals are i64
+    assert p(tree_of(Product, "tier")) == \
+        f'if {PRICE} >= 10000i64 {{ "premium".to_string() }} else {{ "standard".to_string() }}'
+    assert "self.r#type" in p(fld("type", {"optional": "str"}, "CharField"))
 
 
 def test_picture_narrows_the_file_and_wraps_the_value(p):
@@ -40,7 +48,7 @@ def lit(value, t):
 
 
 def test_literals(p):
-    assert p(lit(-3, "int")) == "-3"
+    assert p(lit(-3, "int")) == "-3i64"
     assert p(lit(True, "bool")) == "true"
     assert p(lit(False, "bool")) == "false"
     assert p(lit(1.5, "float")) == "1.5"
@@ -63,21 +71,65 @@ def test_integer_literal_out_of_i64_stops(p):
 
 
 def test_fields_clone_what_is_not_copy(p):
-    assert p({"op": "field", "name": "title", "type": "str"}) == "self.title.clone()"
-    assert p({"op": "field", "name": "note", "type": {"optional": "str"}}) == "self.note.clone()"
-    assert p({"op": "field", "name": "price_cents", "type": "int"}) == "self.price_cents"
-    assert p({"op": "field", "name": "ratio", "type": {"optional": "float"}}) == "self.ratio"
-    assert p({"op": "field", "name": "ok", "type": "bool"}) == "self.ok"
+    assert p(fld("title", "str", "CharField")) == "self.title.clone()"
+    assert p(fld("note", {"optional": "str"}, "TextField")) == "self.note.clone()"
+    assert p(fld("ratio", {"optional": "float"}, "FloatField")) == "self.ratio"
+    assert p(fld("ok", "bool", "BooleanField")) == "self.ok"
+
+
+def test_integer_fields_are_i64(p):
+    assert p(fld("price_cents", "int", "IntegerField")) == PRICE
+    assert p(fld("small", "int", "SmallIntegerField")) == "i64::from(self.small)"
+    assert p(fld("id", "int", "BigAutoField")) == "self.id"
+    assert p(fld("count", {"optional": "int"}, "PositiveIntegerField")) == "self.count.map(i64::from)"
+    assert p(fld("shop_id", "int", "ForeignKey")) == "i64::from(self.shop_id)"   # width of the target unknown
+
+
+def test_mixed_integer_widths_meet_as_i64(p):
+    def f(self) -> int:
+        return self.shop_id + self.price_cents
+
+    assert p(tree(f)) == f"i64::from(self.shop_id) + {PRICE}"
+
+
+def test_ip_addresses_are_python_text(p):
+    def fstring(self) -> str:
+        return f"{self.last_ip}" if self.last_ip else "-"
+
+    def compare(self) -> bool:
+        return self.last_ip is not None and self.last_ip == "10.0.0.1"
+
+    assert p(tree(fstring, Shop)) == ('if self.last_ip.is_some() '
+                                      '{ format!("{}", self.last_ip.unwrap().ip().to_string()) } '
+                                      'else { "-".to_string() }')
+    assert p(tree(compare, Shop)) == ('self.last_ip.is_some() && '
+                                      'self.last_ip.unwrap().ip().to_string().as_str() == "10.0.0.1"')
+    assert p(fld("last_ip", {"optional": "str"}, "GenericIPAddressField")) == \
+        "self.last_ip.map(|v| v.ip().to_string())"
+    assert p(fld("ip", "str", "GenericIPAddressField")) == "self.ip.ip().to_string()"
+    truthy_ip = {"op": "truthy", "type": "bool", "x": fld("ip", "str", "GenericIPAddressField")}
+    assert p(truthy_ip) == "true"
+
+
+def test_a_field_held_as_another_rust_type_stops(p, settings):
+    settings.ORM_BRIDGE = {"TYPES": {"seaorm": {M + "CharField": {"rust": "MyText", "attrs": [], "sample": "x"}}}}
+    with pytest.raises(TargetError, match=r"^self\.title: no faithful conversion of MyText to a Python str"):
+        p(fld("title", "str", "CharField"))
+
+
+def test_a_field_node_without_class_stops(p):
+    with pytest.raises(TargetError, match=r"^the field node self\.title does not name its class"):
+        p({"op": "field", "name": "title", "type": "str"})
 
 
 def test_a_field_named_self_stops(p):
     with pytest.raises(TargetError, match=r"no seaorm name for 'self'"):
-        p({"op": "field", "name": "self", "type": "int"})
+        p(fld("self", "int", "BigIntegerField"))
 
 
 def test_an_opaque_field_as_a_value_stops(p):
     with pytest.raises(TargetError, match=r"^cannot print a value of type point"):
-        p({"op": "field", "name": "location", "type": "point"})
+        p({"op": "field", "name": "location", "type": "point", "class": "django.contrib.gis.db.models.PointField"})
 
 
 # --- arithmetic ---------------------------------------------------------------------------------
@@ -93,7 +145,7 @@ def test_arithmetic(p):
     def concat(self) -> str:
         return self.title + "!" + self.title
 
-    assert p(tree(add)) == "(self.price_cents + 1) - (2 * self.price_cents)"
+    assert p(tree(add)) == f"({PRICE} + 1i64) - (2i64 * {PRICE})"
     assert p(tree(mixed)) == "(self.price_cents as f64) * 1.5"
     assert p(tree(concat)) == '(self.title.clone() + "!") + self.title.as_str()'
 
@@ -105,7 +157,7 @@ def test_true_division_is_float(p):
     def float_by_int(self) -> float:
         return 1.5 / self.price_cents
 
-    assert p(tree(ints)) == "(self.price_cents as f64) / (3 as f64)"
+    assert p(tree(ints)) == "(self.price_cents as f64) / (3i64 as f64)"
     assert p(tree(float_by_int)) == "1.5 / (self.price_cents as f64)"
 
 
@@ -128,18 +180,38 @@ def test_floor_division_and_modulo_follow_python(p):
     def float_mod(self) -> float:
         return 1.5 % 2
 
-    assert p(tree(floordiv_pos)) == "self.price_cents.div_euclid(100)"
-    assert p(tree(mod_pos)) == "self.price_cents.rem_euclid(7)"
-    assert p(tree(floordiv_neg)) == "django_orm_bridge::py_floordiv(self.price_cents, -100)"
-    assert p(tree(mod_field)) == "django_orm_bridge::py_mod(7, self.price_cents)"
+    assert p(tree(floordiv_pos)) == f"{PRICE}.div_euclid(100i64)"
+    assert p(tree(mod_pos)) == f"{PRICE}.rem_euclid(7i64)"
+    assert p(tree(floordiv_neg)) == f"django_orm_bridge::py_floordiv({PRICE}, -100i64)"
+    assert p(tree(mod_field)) == f"django_orm_bridge::py_mod(7i64, {PRICE})"
     # no parentheses around a cast that is a whole argument: rustc warns about them
     assert p(tree(float_floordiv)) == "django_orm_bridge::py_floordiv(self.price_cents as f64, 2.0)"
-    assert p(tree(float_mod)) == "django_orm_bridge::py_mod(1.5, 2 as f64)"
+    assert p(tree(float_mod)) == "django_orm_bridge::py_mod(1.5, 2i64 as f64)"
 
 
-def test_negative_literal_receiver_is_parenthesised(p):
-    node = {"op": "bin", "fn": "//", "type": "int", "l": lit(-7, "int"), "r": lit(2, "int")}
-    assert p(node) == "(-7).div_euclid(2)"
+def test_literal_only_floor_division_has_a_typed_receiver(p):
+    def literal(self) -> int:
+        return 7 // 2
+
+    def negative(self) -> int:
+        return -7 % 2
+
+    def grouped(self) -> int:
+        return (1 + 2) // 3
+
+    def branch(self) -> int:
+        return (1 if self.title else 2) // 3
+
+    assert p(tree(literal)) == "7i64.div_euclid(2i64)"
+    assert p(tree(negative)) == "(-7i64).rem_euclid(2i64)"
+    assert p(tree(grouped)) == "(1i64 + 2i64).div_euclid(3i64)"
+    assert p(tree(branch)) == "(if !self.title.is_empty() { 1i64 } else { 2i64 }).div_euclid(3i64)"
+
+
+def test_str_bin_other_than_plus_stops(p):
+    node = {"op": "bin", "fn": "*", "type": "str", "l": lit("a", "str"), "r": lit("b", "str")}
+    with pytest.raises(TargetError, match=r"^unknown str bin fn '\*'"):
+        p(node)
 
 
 # --- comparisons, bool, not ---------------------------------------------------------------------
@@ -158,17 +230,17 @@ def test_comparisons(p):
     def bools(self) -> bool:
         return (self.price_cents > 1) == True  # noqa: E712
 
-    assert p(tree(ints)) == "self.price_cents != 5"
+    assert p(tree(ints)) == f"{PRICE} != 5i64"
     assert p(tree(mixed)) == "(self.price_cents as f64) < 2.5"
     assert p(tree(strings)) == 'self.title.as_str() <= "m"'
-    assert p(tree(bools)) == "(self.price_cents > 1) == true"
+    assert p(tree(bools)) == f"({PRICE} > 1i64) == true"
 
 
 def test_bool_and_not(p):
     def f(self) -> bool:
         return not (self.price_cents > 1 and self.price_cents < 9 or self.title == "x")
 
-    assert p(tree(f)) == '!((self.price_cents > 1 && self.price_cents < 9) || self.title.as_str() == "x")'
+    assert p(tree(f)) == f'!(({PRICE} > 1i64 && {PRICE} < 9i64) || self.title.as_str() == "x")'
 
 
 # --- None and truthiness ------------------------------------------------------------------------
@@ -203,27 +275,46 @@ def test_truthiness(p):
         "else { django_orm_bridge::py_strip(self.note.as_deref().unwrap()).to_string() }")
 
 
-def truthy(t):
-    return p_of({"op": "truthy", "type": "bool", "x": {"op": "field", "name": "x", "type": {"optional": t}}})
+_CLASSES = {"str": "CharField", "file": "FileField", "int": "IntegerField", "float": "FloatField",
+            "bool": "BooleanField", "json": "JSONField", "datetime": "DateTimeField"}
 
 
-def p_of(node):
-    return get_target("seaorm").print_expr(node)
+def truthy(t, optional=True):
+    x = fld("x", {"optional": t} if optional else t, _CLASSES[t])
+    return get_target("seaorm").print_expr({"op": "truthy", "type": "bool", "x": x})
 
 
-def test_truthiness_of_optional_values_follows_python():
+def test_truthiness_follows_python():
     assert truthy("str") == "self.x.as_ref().is_some_and(|v| !v.is_empty())"
     assert truthy("file") == "self.x.as_ref().is_some_and(|v| !v.is_empty())"
     assert truthy("int") == "self.x.as_ref().is_some_and(|v| *v != 0)"
     assert truthy("float") == "self.x.as_ref().is_some_and(|v| *v != 0.0)"
     assert truthy("bool") == "self.x.as_ref().is_some_and(|v| *v)"
-    assert truthy("decimal") == "self.x.as_ref().is_some_and(|v| !v.is_zero())"
-    assert truthy("binary") == "self.x.as_ref().is_some_and(|v| !v.is_empty())"
-    for always in ("datetime", "date", "time", "uuid"):
-        assert truthy(always) == "self.x.is_some()"
-    for refused in ("json", "point", "duration"):
+    assert truthy("str", optional=False) == "!self.x.is_empty()"
+    assert truthy("file", optional=False) == "!self.x.is_empty()"
+    assert truthy("int", optional=False) == "self.x != 0"
+    assert truthy("float", optional=False) == "self.x != 0.0"
+    assert truthy("bool", optional=False) == "self.x"
+    for refused in ("json", "datetime"):
         with pytest.raises(TargetError, match=rf"^cannot print the truthiness of a {refused} value"):
             truthy(refused)
+
+
+def test_truthiness_of_a_non_null_int(p):
+    def f(self) -> str:
+        return "paid" if self.price_cents else "free"
+
+    assert p(tree(f)) == 'if self.price_cents != 0 { "paid".to_string() } else { "free".to_string() }'
+
+
+def test_url_of_a_non_null_file_checked_by_truthiness(p):
+    doc = fld("doc", "file", "FileField")
+    node = {"op": "if", "type": {"optional": "str"},
+            "test": {"op": "truthy", "type": "bool", "x": doc},
+            "then": {"op": "attr", "fn": "file_url", "type": "str", "x": doc},
+            "else": lit(None, {"optional": "str"})}
+    assert p(node) == ("if !self.doc.is_empty() { Some(django_orm_bridge::settings::media_url(&self.doc)) } "
+                       "else { None }")
 
 
 def test_narrowing_through_and(p):
@@ -261,15 +352,15 @@ def test_elif_and_none(p):
         else:
             return "c"
 
-    assert p(tree(f)) == ('if self.price_cents > 100 { Some("a".to_string()) } '
-                          'else if self.price_cents > 10 { None } else { Some("c".to_string()) }')
+    assert p(tree(f)) == (f'if {PRICE} > 100i64 {{ Some("a".to_string()) }} '
+                          f'else if {PRICE} > 10i64 {{ None }} else {{ Some("c".to_string()) }}')
 
 
 def test_if_as_operand_is_parenthesised(p):
     def f(self) -> int:
         return (1 if self.title else 2) + 3
 
-    assert p(tree(f)) == "(if !self.title.is_empty() { 1 } else { 2 }) + 3"
+    assert p(tree(f)) == "(if !self.title.is_empty() { 1i64 } else { 2i64 }) + 3i64"
 
 
 def test_fstrings_print_python_text(p):
@@ -277,8 +368,8 @@ def test_fstrings_print_python_text(p):
         return f"{{x}} \"{self.price_cents}\" {self.price_cents > 1} {self.price_cents * 0.5} {'lit'} {self.title.upper()}"
 
     assert p(tree(f)) == (
-        'format!("{{x}} \\"{}\\" {} {} {} {}", self.price_cents, '
-        'if self.price_cents > 1 { "True" } else { "False" }, '
+        f'format!("{{{{x}}}} \\"{{}}\\" {{}} {{}} {{}} {{}}", {PRICE}, '
+        f'if {PRICE} > 1i64 {{ "True" }} else {{ "False" }}, '
         f'{PY_FLOAT}((self.price_cents as f64) * 0.5), "lit", self.title.to_uppercase())')
 
 
@@ -290,17 +381,13 @@ def test_string_methods(p):
                           'django_orm_bridge::py_strip(self.title.as_str()).to_string().starts_with("x")')
 
 
-def test_file_url_of_a_file_that_is_not_optional(p):
-    node = {"op": "attr", "fn": "file_url", "type": "str", "x": {"op": "field", "name": "doc", "type": "file"}}
-    assert p(node) == "django_orm_bridge::settings::media_url(&self.doc)"
-
-
 # --- unknown nodes stop -------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("node, message", [
     ({"op": "lambda", "type": "int"}, "unknown node 'lambda'"),
-    ({"op": "attr", "fn": "point_z", "type": "float", "x": {"op": "field", "name": "location", "type": "point"}},
+    ({"op": "attr", "fn": "point_z", "type": "float",
+      "x": {"op": "field", "name": "location", "type": "point", "class": "django.contrib.gis.db.models.PointField"}},
      "unknown attr fn 'point_z'"),
     ({"op": "call", "fn": "title", "type": "str", "x": lit("a", "str"), "args": []}, "unknown call fn 'title'"),
     ({"op": "bin", "fn": "**", "type": "int", "l": lit(1, "int"), "r": lit(2, "int")}, "unknown bin fn '\\*\\*'"),

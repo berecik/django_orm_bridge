@@ -1,16 +1,18 @@
 """Print the expression tree of a `@shared` member (see `translate.py`) as one Rust expression.
 
 The printed Rust computes what the Python computes: `//` and `%` floor like Python, `/` divides
-as floats, a float in an f-string prints as Python's `str(float)`, truthiness is Python's. A
-field that the tree narrowed from `T | None` to `T` is still an `Option` in Rust; the printer
-follows the same narrowing facts as the translator and unwraps it there, where it is `Some`.
-Anything it does not know stops with a `TargetError`.
+as floats, a float in an f-string prints as Python's `str(float)`, truthiness is Python's.
+Integers are `i64` (fields of every width are widened, literals carry the suffix), and an IP
+address field is used as the text Python holds. A field that the tree narrowed from `T | None`
+to `T` is still an `Option` in Rust; the printer follows the same narrowing facts as the
+translator and unwraps it there, where it is `Some`. Anything it does not know stops with a
+`TargetError`.
 """
 
 import math
 
 from .. import TargetError
-from .types import rust_name, rust_string
+from .types import class_rust, rust_name, rust_string
 
 SUPPORT = "django_orm_bridge"
 
@@ -22,10 +24,12 @@ _ARITH = {"+": ADD, "-": ADD, "*": MUL, "/": MUL}
 _CMP = ("==", "!=", "<", "<=", ">", ">=")
 _COPY = ("int", "float", "bool")
 _STRINGS = ("str", "file")
-# Python truthiness of a value that is not None, as a predicate on `v: &T`; None: always true.
-_TRUTHY = {"str": "!v.is_empty()", "file": "!v.is_empty()", "binary": "!v.is_empty()",
-           "int": "*v != 0", "float": "*v != 0.0", "bool": "*v", "decimal": "!v.is_zero()",
-           "datetime": None, "date": None, "time": None, "uuid": None}
+# Python truthiness of a value that is not None, as a predicate on `v: &T`.
+_TRUTHY = {"str": "!v.is_empty()", "file": "!v.is_empty()", "int": "*v != 0", "float": "*v != 0.0", "bool": "*v"}
+# The Rust types the type map may give a field the tree uses as each type.
+_HELD_AS = {"int": ("i16", "i32", "i64"), "float": ("f64",), "bool": ("bool",), "str": ("String", "IpNetwork"),
+            "file": ("String",), "point": ("django_orm_bridge::Geometry",)}
+_IP = "IpNetwork"
 _I64 = range(-(2**63), 2**63)
 
 
@@ -53,6 +57,23 @@ def _narrowed(node, narrowed) -> bool:
 
 def _place(node) -> str:
     return f"self.{rust_name(node['name'])}"
+
+
+def _raw(node, narrowed) -> str:
+    """The field as Rust holds it, unwrapped where the tree narrowed it."""
+    return f"{_place(node)}.unwrap()" if _narrowed(node, narrowed) else _place(node)
+
+
+def _rust(node) -> str | None:
+    """The Rust type of a field node's class; None for a foreign key column (its target's type)."""
+    name = node["name"]
+    if "class" not in node:
+        raise TargetError(f"the field node self.{name} does not name its class")
+    rust = class_rust(node["class"], name)
+    base = _base(node["type"])
+    if rust is not None and rust not in _HELD_AS.get(base, (rust,)):
+        raise TargetError(f"self.{name}: no faithful conversion of {rust} to a Python {base}")
+    return rust
 
 
 def _facts(node) -> tuple[frozenset, frozenset]:
@@ -89,7 +110,7 @@ def _value(node, narrowed) -> tuple[str, int]:
 
 def _receiver(node, narrowed) -> str:
     """A str (or file path) value to call a `str` method on, without moving or cloning it."""
-    if node["op"] == "field" and node["type"] in _STRINGS:
+    if node["op"] == "field" and node["type"] in _STRINGS and _rust(node) != _IP:
         return f"{_place(node)}.as_deref().unwrap()" if _narrowed(node, narrowed) else _place(node)
     if node["op"] == "lit" and isinstance(node["value"], str):
         return rust_string(node["value"])
@@ -99,7 +120,7 @@ def _receiver(node, narrowed) -> str:
 def _as_str(node, narrowed) -> str:
     """A `&str` of a str node, for comparisons and arguments."""
     text = _receiver(node, narrowed)
-    if node["op"] == "lit" or _narrowed(node, narrowed):
+    if node["op"] == "lit" or (_narrowed(node, narrowed) and _rust(node) != _IP):
         return text
     return f"{text}.as_str()"
 
@@ -130,7 +151,7 @@ def _lit(node, narrowed):
     if type(value) is int:
         if value not in _I64:
             raise TargetError(f"integer literal {value} does not fit i64")
-        return str(value), (UNARY if value < 0 else ATOM)
+        return f"{value}i64", (UNARY if value < 0 else ATOM)
     if type(value) is float:
         if math.isnan(value):
             return "f64::NAN", ATOM
@@ -147,14 +168,25 @@ def _field(node, narrowed):
     base = _base(t)
     if base not in _COPY and base != "str":
         raise TargetError(f"cannot print a value of type {base}")
-    place = _place(node)
+    rust = _rust(node)
+    if rust == _IP:   # Python holds the address as text
+        if _optional(t):
+            return f"{_place(node)}.map(|v| v.ip().to_string())", ATOM
+        return f"{_raw(node, narrowed)}.ip().to_string()", ATOM
+    if base == "int" and rust != "i64":
+        if _optional(t):
+            return f"{_place(node)}.map(i64::from)", ATOM
+        return f"i64::from({_raw(node, narrowed)})", ATOM
     if base == "str":
-        place += ".clone()"
-    return (f"{place}.unwrap()" if _narrowed(node, narrowed) else place), ATOM
+        place = f"{_place(node)}.clone()"
+        return (f"{place}.unwrap()" if _narrowed(node, narrowed) else place), ATOM
+    return _raw(node, narrowed), ATOM
 
 
 def _attr(node, narrowed):
     fn, x = node["fn"], node["x"]
+    if x["op"] == "field":
+        _rust(x)
     if fn in ("point_x", "point_y"):
         if x["op"] == "field":
             point = f"{_place(x)}.as_ref().unwrap()" if _narrowed(x, narrowed) else _place(x)
@@ -170,10 +202,12 @@ def _attr(node, narrowed):
 
 
 def _number(node, narrowed, as_float: bool) -> tuple[str, int]:
-    printed = _value(node, narrowed)
     if as_float and node["type"] == "int":
-        return f"{_wrap(printed, UNARY)} as f64", CAST
-    return printed
+        if node["op"] == "field":
+            _rust(node)
+            return f"{_raw(node, narrowed)} as f64", CAST
+        return f"{_wrap(_value(node, narrowed), UNARY)} as f64", CAST
+    return _value(node, narrowed)
 
 
 def _bin(node, narrowed):
@@ -181,6 +215,8 @@ def _bin(node, narrowed):
     if fn not in ("+", "-", "*", "/", "//", "%"):
         raise TargetError(f"unknown bin fn '{fn}'")
     if node["type"] == "str":
+        if fn != "+":
+            raise TargetError(f"unknown str bin fn '{fn}'")
         return f"{_wrap(_value(left, narrowed), UNARY)} + {_as_str(right, narrowed)}", ADD
     as_float = node["type"] == "float"
     lp, rp = _number(left, narrowed, as_float), _number(right, narrowed, as_float)
@@ -226,16 +262,17 @@ def _truthy(node, narrowed):
     x = node["x"]
     t = x["type"]
     base = _base(t)
-    if not _optional(t):
-        if base not in _STRINGS:
-            raise TargetError(f"cannot print the truthiness of a {base} value")
-        return f"!{_receiver(x, narrowed)}.is_empty()", UNARY
-    if base not in _TRUTHY:
+    if x["op"] != "field" or base not in _TRUTHY:
         raise TargetError(f"cannot print the truthiness of a {base} value")
-    place = _place(x) if x["op"] == "field" else _wrap(_value(x, narrowed), ATOM)
-    if _TRUTHY[base] is None:
-        return f"{place}.is_some()", ATOM
-    return f"{place}.as_ref().is_some_and(|v| {_TRUTHY[base]})", ATOM
+    if _rust(x) == _IP:   # the text of an address is never empty
+        return (f"{_place(x)}.is_some()" if _optional(t) else "true"), ATOM
+    if _optional(t):
+        return f"{_place(x)}.as_ref().is_some_and(|v| {_TRUTHY[base]})", ATOM
+    if base in _STRINGS:
+        return f"!{_receiver(x, narrowed)}.is_empty()", UNARY
+    if base == "bool":
+        return _raw(x, narrowed), ATOM
+    return f"{_raw(x, narrowed)} != {'0.0' if base == 'float' else '0'}", CMP
 
 
 def _is_none(node, narrowed):

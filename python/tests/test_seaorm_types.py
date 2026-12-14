@@ -131,11 +131,26 @@ def test_column_attrs(desc, t):
         'column_type = "custom(\\"geometry\\")"', 'select_as = "bytea"', 'save_as = "geometry"']
 
 
+# The Rust reference's keyword table (2024 edition): strict, then reserved.
+STRICT = """as break const continue crate else enum extern false fn for if impl in let loop match mod move
+            mut pub ref return self Self static struct super trait true type unsafe use where while
+            async await dyn""".split()
+RESERVED = "abstract become box do final macro override priv typeof unsized virtual yield try gen".split()
+
+
+def test_a_key_whose_class_cannot_be_imported_stops(settings, t):
+    settings.ORM_BRIDGE = {"TYPES": {"seaorm": {"nowhere.Key": {"rust": "i64", "attrs": [], "sample": "1"}}}}
+    f = {"class": "nowhere.Key", "null": False, "model": "x.Y", "name": "id", "column": "id", "pk": True}
+    with pytest.raises(TargetError, match=r"^x\.Y\.id: cannot import nowhere\.Key to tell whether the key is generated"):
+        t.column_attrs(f)
+
+
 def test_rust_names(t):
     assert t.rust_name("title") == "title"
-    assert t.rust_name("type") == "r#type"
-    assert t.rust_name("async") == "r#async"
-    assert t.rust_name("yield") == "r#yield"
+    assert t.rust_name("mod") == "r#mod"
+    for keyword in STRICT + RESERVED:
+        if keyword not in ("self", "Self", "super", "crate"):
+            assert t.rust_name(keyword) == f"r#{keyword}", keyword
     assert t.rust_name("union") == "union"    # a weak keyword is an identifier
     for name in ("self", "Self", "super", "crate"):
         with pytest.raises(TargetError, match=rf"^shop\.Shop\.{name}: no seaorm name for '{name}'; rename the field"):

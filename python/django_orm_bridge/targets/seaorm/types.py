@@ -10,7 +10,7 @@ from django.conf import settings
 from django.db.models.fields import AutoFieldMixin
 from django.utils.module_loading import import_string
 
-from ...export import class_path
+from ...fields import class_path
 from .. import TargetError
 
 
@@ -22,7 +22,7 @@ class UnmappedField(TargetError):
 # Strict and reserved keywords: a field with one of these names is printed as a raw identifier.
 KEYWORDS = frozenset("""
     as async await break const continue dyn else enum extern false fn for gen if impl in let loop match
-    move mut pub ref return static struct trait true type unsafe use where while
+    mod move mut pub ref return static struct trait true type unsafe use where while
     abstract become box do final macro override priv try typeof unsized virtual yield
 """.split())
 # Keywords that cannot be raw identifiers either.
@@ -182,22 +182,33 @@ def _project_entry(name: str, entry) -> Entry:
     return Entry(entry["rust"], tuple(entry["attrs"]), _fixed(entry["sample"]))
 
 
-def entry(field: dict) -> Entry:
-    """The map entry of a column: project entries first, the most specific class first."""
+def _find(field: dict) -> tuple[str, Entry | str]:
+    """The matching map key and entry: project entries first, the most specific class first."""
     project = getattr(settings, "ORM_BRIDGE", {}).get("TYPES", {}).get("seaorm", {})
     for name in _mro(field["class"])[0]:
         if name in project:
-            return _project_entry(name, project[name])
-        found = _BUILT_IN.get(name)
-        if found is _RELATION:
-            if not field.get("target_class"):
-                raise TargetError(f"{where(field)}: the description does not say what the relation points to")
-            return entry({**field, "class": field["target_class"], "target_class": None})
-        if found is not None:
-            if name == _GEOMETRY:
-                _geometry_type(field)   # a geography column stops here
-            return found
+            return name, _project_entry(name, project[name])
+        if name in _BUILT_IN:
+            return name, _BUILT_IN[name]
     raise UnmappedField(field.get("model"), field.get("name"), field["class"])
+
+
+def entry(field: dict) -> Entry:
+    """The map entry of a column; a relation takes the entry of the column it points to."""
+    name, found = _find(field)
+    if found is _RELATION:
+        if not field.get("target_class"):
+            raise TargetError(f"{where(field)}: the description does not say what the relation points to")
+        return entry({**field, "class": field["target_class"], "target_class": None})
+    if name == _GEOMETRY:
+        _geometry_type(field)   # a geography column stops here
+    return found
+
+
+def class_rust(cls: str, name: str) -> str | None:
+    """The Rust type of a field class; None for a relation, whose type is its target's."""
+    found = _find({"class": cls, "model": "self", "name": name})[1]
+    return None if found is _RELATION else found.rust
 
 
 def rust_type(field: dict) -> str:
@@ -212,7 +223,9 @@ def column_attrs(field: dict) -> list[str]:
     if field["pk"]:
         attrs.append("primary_key")
         cls = _mro(field["class"])[1]
-        if not (cls is not None and issubclass(cls, AutoFieldMixin)):
+        if cls is None:
+            raise TargetError(f"{where(field)}: cannot import {field['class']} to tell whether the key is generated")
+        if not issubclass(cls, AutoFieldMixin):
             attrs.append("auto_increment = false")
     return attrs + list(entry(field).attrs)
 
