@@ -40,8 +40,14 @@ The public repository is [github.com/berecik/django_orm_bridge](https://github.c
 The Python package lives in `python/`, the Rust support crate in `rust/`.
 
 ```sh
-uv add "django-orm-bridge @ git+https://github.com/berecik/django_orm_bridge.git@v0.2.0#subdirectory=python"
+pip install django-orm-bridge        # or: uv add django-orm-bridge
 ```
+
+The package is on [PyPI](https://pypi.org/project/django-orm-bridge/) and the support crate on
+[crates.io](https://crates.io/crates/django_orm_bridge) ([docs.rs](https://docs.rs/django_orm_bridge)).
+Coding agents: see [AGENTS.md](AGENTS.md); Claude Code users can install the skill with
+`/plugin marketplace add berecik/django_orm_bridge` and
+`/plugin install django-orm-bridge@django-orm-bridge`.
 
 Add `"django_orm_bridge"` to `INSTALLED_APPS`. The management command `orm_bridge` has three
 actions; each takes `--database` (default `default`), the connection used to compile
@@ -65,8 +71,8 @@ python manage.py orm_bridge parity --out parity.json --rows rows.json
 `<out>/Cargo.toml`, or `django_models` for a new crate, so `--check` compares the generated tests,
 which name the crate, with the name it was created with; a `Cargo.toml` that names no package
 stops: `<out>/Cargo.toml names no package; pass --crate-name`) and `--bridge-crate` (the Cargo dependency on the support crate, default
-`{ git = "https://github.com/berecik/django_orm_bridge.git", tag = "v0.2.0" }`;
-pass a `path` or a `branch` to use another copy; it is written as given, and must be one line
+`"0.2"`, the release on crates.io;
+pass a `path` or a `git` table to use another copy; it is written as given, and must be one line
 holding a TOML inline table or a version string; one that enables the support crate's `seaorm`
 feature itself gets a warning on stderr, as the crate's default build is then not database-free).
 With `--check` it writes nothing and exits 1 listing (on stderr) `not generated: <file>`,
@@ -225,7 +231,7 @@ yours: the generator never edits them. In order:
 2. **Change `Cargo.toml`** before generating: until it has the feature, `generate` stops, before
    writing anything, with `Cargo.toml has no feature "seaorm": add the [features] block and make
    sea-orm optional (see README, Upgrading from 0.1)`, and `--check` lists the same line. Add the
-   block, `optional = true` on `sea-orm`, and `serde`, and move the support crate to `v0.2.0`:
+   block, `optional = true` on `sea-orm`, and `serde`, and move the support crate to `0.2`:
 
    ```toml
    [features]
@@ -233,7 +239,7 @@ yours: the generator never edits them. In order:
    seaorm = ["dep:sea-orm", "django_orm_bridge/seaorm"]
 
    [dependencies]
-   django_orm_bridge = { git = "https://github.com/berecik/django_orm_bridge.git", tag = "v0.2.0" }
+   django_orm_bridge = "0.2"
    sea-orm = { version = "1.1.20", optional = true, default-features = false, features = [...as before...] }
    serde = { version = "1", features = ["derive"] }
    ```

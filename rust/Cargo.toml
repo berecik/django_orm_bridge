@@ -1,11 +1,14 @@
 [package]
 name = "django_orm_bridge"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.94"
 description = "Support crate of the Rust models django_orm_bridge generates from Django models: plain and serialisable, SeaORM entities with the feature seaorm"
 license = "MIT"
 repository = "https://github.com/berecik/django_orm_bridge"
+readme = "README.md"
+keywords = ["django", "seaorm", "orm", "codegen", "wasm"]
+categories = ["database", "web-programming", "wasm"]
 
 [features]
 default = []

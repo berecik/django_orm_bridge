@@ -1,0 +1,23 @@
+{
+  "name": "django-orm-bridge",
+  "description": "django_orm_bridge for Claude Code: the skill for projects that share Django models with Rust.",
+  "owner": {
+    "name": "Adam Mańczuk",
+    "url": "https://github.com/berecik"
+  },
+  "plugins": [
+    {
+      "name": "django-orm-bridge",
+      "source": "./",
+      "description": "Skill for projects that share Django models with Rust through django_orm_bridge: mark model members, regenerate the crate, keep generated and custom code apart, verify.",
+      "version": "0.2.1",
+      "license": "MIT",
+      "keywords": [
+        "django",
+        "rust",
+        "seaorm",
+        "codegen"
+      ]
+    }
+  ]
+}
