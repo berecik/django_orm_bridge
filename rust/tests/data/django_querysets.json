@@ -1,0 +1,617 @@
+[
+ {
+  "case": "all",
+  "steps": [],
+  "django": {
+   "offset": 0,
+   "limit": null,
+   "order": [],
+   "reversed": false,
+   "default_ordering": true,
+   "distinct": false,
+   "empty": false,
+   "filtered": false,
+   "ordered": false,
+   "effective": []
+  }
+ },
+ {
+  "case": "filter twice",
+  "steps": [
+   [
+    "filter"
+   ],
+   [
+    "filter"
+   ]
+  ],
+  "django": {
+   "offset": 0,
+   "limit": null,
+   "order": [],
+   "reversed": false,
+   "default_ordering": true,
+   "distinct": false,
+   "empty": false,
+   "filtered": true,
+   "ordered": false,
+   "effective": []
+  }
+ },
+ {
+  "case": "exclude",
+  "steps": [
+   [
+    "exclude"
+   ]
+  ],
+  "django": {
+   "offset": 0,
+   "limit": null,
+   "order": [],
+   "reversed": false,
+   "default_ordering": true,
+   "distinct": false,
+   "empty": false,
+   "filtered": true,
+   "ordered": false,
+   "effective": []
+  }
+ },
+ {
+  "case": "slice then slice",
+  "steps": [
+   [
+    "slice",
+    5,
+    null
+   ],
+   [
+    "slice",
+    null,
+    3
+   ]
+  ],
+  "django": {
+   "offset": 5,
+   "limit": 3,
+   "order": [],
+   "reversed": false,
+   "default_ordering": true,
+   "distinct": false,
+   "empty": false,
+   "filtered": false,
+   "ordered": false,
+   "effective": []
+  }
+ },
+ {
+  "case": "slice inside a slice",
+  "steps": [
+   [
+    "slice",
+    2,
+    8
+   ],
+   [
+    "slice",
+    1,
+    3
+   ]
+  ],
+  "django": {
+   "offset": 3,
+   "limit": 2,
+   "order": [],
+   "reversed": false,
+   "default_ordering": true,
+   "distinct": false,
+   "empty": false,
+   "filtered": false,
+   "ordered": false,
+   "effective": []
+  }
+ },
+ {
+  "case": "slice past the end of a slice",
+  "steps": [
+   [
+    "slice",
+    2,
+    4
+   ],
+   [
+    "slice",
+    5,
+    null
+   ]
+  ],
+  "django": {
+   "offset": 4,
+   "limit": 0,
+   "order": [],
+   "reversed": false,
+   "default_ordering": true,
+   "distinct": false,
+   "empty": true,
+   "filtered": true,
+   "ordered": true,
+   "effective": []
+  }
+ },
+ {
+  "case": "slice ending where it starts",
+  "steps": [
+   [
+    "slice",
+    3,
+    3
+   ]
+  ],
+  "django": {
+   "offset": 3,
+   "limit": 0,
+   "order": [],
+   "reversed": false,
+   "default_ordering": true,
+   "distinct": false,
+   "empty": true,
+   "filtered": true,
+   "ordered": true,
+   "effective": []
+  }
+ },
+ {
+  "case": "slice with the stop before the start",
+  "steps": [
+   [
+    "slice",
+    5,
+    2
+   ]
+  ],
+  "django": {
+   "offset": 2,
+   "limit": 0,
+   "order": [],
+   "reversed": false,
+   "default_ordering": true,
+   "distinct": false,
+   "empty": true,
+   "filtered": true,
+   "ordered": true,
+   "effective": []
+  }
+ },
+ {
+  "case": "slice of a slice with a stop",
+  "steps": [
+   [
+    "slice",
+    10,
+    null
+   ],
+   [
+    "slice",
+    2,
+    5
+   ]
+  ],
+  "django": {
+   "offset": 12,
+   "limit": 3,
+   "order": [],
+   "reversed": false,
+   "default_ordering": true,
+   "distinct": false,
+   "empty": false,
+   "filtered": false,
+   "ordered": false,
+   "effective": []
+  }
+ },
+ {
+  "case": "filter after a slice",
+  "steps": [
+   [
+    "slice",
+    1,
+    3
+   ],
+   [
+    "filter"
+   ]
+  ],
+  "django": {
+   "error": "Cannot filter a query once a slice has been taken.",
+   "at": 1
+  }
+ },
+ {
+  "case": "exclude after a slice",
+  "steps": [
+   [
+    "slice",
+    1,
+    3
+   ],
+   [
+    "exclude"
+   ]
+  ],
+  "django": {
+   "error": "Cannot filter a query once a slice has been taken.",
+   "at": 1
+  }
+ },
+ {
+  "case": "order_by after a slice",
+  "steps": [
+   [
+    "slice",
+    1,
+    3
+   ],
+   [
+    "order_by",
+    [
+     "title"
+    ]
+   ]
+  ],
+  "django": {
+   "error": "Cannot reorder a query once a slice has been taken.",
+   "at": 1
+  }
+ },
+ {
+  "case": "reverse after a slice",
+  "steps": [
+   [
+    "slice",
+    null,
+    3
+   ],
+   [
+    "reverse"
+   ]
+  ],
+  "django": {
+   "error": "Cannot reverse a query once a slice has been taken.",
+   "at": 1
+  }
+ },
+ {
+  "case": "distinct after a slice",
+  "steps": [
+   [
+    "slice",
+    1,
+    null
+   ],
+   [
+    "distinct"
+   ]
+  ],
+  "django": {
+   "error": "Cannot create distinct fields once a slice has been taken.",
+   "at": 1
+  }
+ },
+ {
+  "case": "order_by replaces",
+  "steps": [
+   [
+    "order_by",
+    [
+     "title"
+    ]
+   ],
+   [
+    "order_by",
+    [
+     "-id",
+     "title"
+    ]
+   ]
+  ],
+  "django": {
+   "offset": 0,
+   "limit": null,
+   "order": [
+    "-id",
+    "title"
+   ],
+   "reversed": false,
+   "default_ordering": true,
+   "distinct": false,
+   "empty": false,
+   "filtered": false,
+   "ordered": true,
+   "effective": [
+    "-id",
+    "title"
+   ]
+  }
+ },
+ {
+  "case": "order_by with no keys",
+  "steps": [
+   [
+    "order_by",
+    [
+     "title"
+    ]
+   ],
+   [
+    "order_by",
+    []
+   ]
+  ],
+  "django": {
+   "offset": 0,
+   "limit": null,
+   "order": [],
+   "reversed": false,
+   "default_ordering": false,
+   "distinct": false,
+   "empty": false,
+   "filtered": false,
+   "ordered": false,
+   "effective": []
+  }
+ },
+ {
+  "case": "reverse without an order",
+  "steps": [
+   [
+    "reverse"
+   ]
+  ],
+  "django": {
+   "offset": 0,
+   "limit": null,
+   "order": [],
+   "reversed": true,
+   "default_ordering": true,
+   "distinct": false,
+   "empty": false,
+   "filtered": false,
+   "ordered": false,
+   "effective": []
+  }
+ },
+ {
+  "case": "reverse then order_by",
+  "steps": [
+   [
+    "reverse"
+   ],
+   [
+    "order_by",
+    [
+     "title"
+    ]
+   ]
+  ],
+  "django": {
+   "offset": 0,
+   "limit": null,
+   "order": [
+    "title"
+   ],
+   "reversed": true,
+   "default_ordering": true,
+   "distinct": false,
+   "empty": false,
+   "filtered": false,
+   "ordered": true,
+   "effective": [
+    "-title"
+   ]
+  }
+ },
+ {
+  "case": "reverse twice",
+  "steps": [
+   [
+    "order_by",
+    [
+     "title"
+    ]
+   ],
+   [
+    "reverse"
+   ],
+   [
+    "reverse"
+   ]
+  ],
+  "django": {
+   "offset": 0,
+   "limit": null,
+   "order": [
+    "title"
+   ],
+   "reversed": false,
+   "default_ordering": true,
+   "distinct": false,
+   "empty": false,
+   "filtered": false,
+   "ordered": true,
+   "effective": [
+    "title"
+   ]
+  }
+ },
+ {
+  "case": "reverse flips every key",
+  "steps": [
+   [
+    "order_by",
+    [
+     "-title",
+     "id"
+    ]
+   ],
+   [
+    "reverse"
+   ]
+  ],
+  "django": {
+   "offset": 0,
+   "limit": null,
+   "order": [
+    "-title",
+    "id"
+   ],
+   "reversed": true,
+   "default_ordering": true,
+   "distinct": false,
+   "empty": false,
+   "filtered": false,
+   "ordered": true,
+   "effective": [
+    "title",
+    "-id"
+   ]
+  }
+ },
+ {
+  "case": "order_by with no keys then reverse",
+  "steps": [
+   [
+    "order_by",
+    []
+   ],
+   [
+    "reverse"
+   ]
+  ],
+  "django": {
+   "offset": 0,
+   "limit": null,
+   "order": [],
+   "reversed": true,
+   "default_ordering": false,
+   "distinct": false,
+   "empty": false,
+   "filtered": false,
+   "ordered": false,
+   "effective": []
+  }
+ },
+ {
+  "case": "distinct",
+  "steps": [
+   [
+    "distinct"
+   ]
+  ],
+  "django": {
+   "offset": 0,
+   "limit": null,
+   "order": [],
+   "reversed": false,
+   "default_ordering": true,
+   "distinct": true,
+   "empty": false,
+   "filtered": false,
+   "ordered": false,
+   "effective": []
+  }
+ },
+ {
+  "case": "none",
+  "steps": [
+   [
+    "none"
+   ]
+  ],
+  "django": {
+   "offset": 0,
+   "limit": null,
+   "order": [],
+   "reversed": false,
+   "default_ordering": true,
+   "distinct": false,
+   "empty": true,
+   "filtered": true,
+   "ordered": true,
+   "effective": []
+  }
+ },
+ {
+  "case": "none of a slice",
+  "steps": [
+   [
+    "slice",
+    1,
+    3
+   ],
+   [
+    "none"
+   ]
+  ],
+  "django": {
+   "offset": 1,
+   "limit": 2,
+   "order": [],
+   "reversed": false,
+   "default_ordering": true,
+   "distinct": false,
+   "empty": true,
+   "filtered": true,
+   "ordered": true,
+   "effective": []
+  }
+ },
+ {
+  "case": "slice of none",
+  "steps": [
+   [
+    "none"
+   ],
+   [
+    "slice",
+    1,
+    3
+   ]
+  ],
+  "django": {
+   "offset": 1,
+   "limit": 2,
+   "order": [],
+   "reversed": false,
+   "default_ordering": true,
+   "distinct": false,
+   "empty": true,
+   "filtered": true,
+   "ordered": true,
+   "effective": []
+  }
+ },
+ {
+  "case": "filter after none",
+  "steps": [
+   [
+    "none"
+   ],
+   [
+    "filter"
+   ]
+  ],
+  "django": {
+   "offset": 0,
+   "limit": null,
+   "order": [],
+   "reversed": false,
+   "default_ordering": true,
+   "distinct": false,
+   "empty": true,
+   "filtered": true,
+   "ordered": true,
+   "effective": []
+  }
+ }
+]

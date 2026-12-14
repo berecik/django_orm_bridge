@@ -12,6 +12,7 @@ mod geometry;
 mod model;
 mod pyfmt;
 mod pyops;
+mod query;
 mod schema;
 pub mod serde_decimal;
 pub mod serde_ip;
@@ -24,10 +25,15 @@ mod write;
 pub use error::BridgeError;
 pub use geometry::Geometry;
 pub use model::{
-    BridgeModel, Field, FieldKind, FieldMeta, Rel, RelationKind, RelationMeta, Through,
+    BridgeModel, ExpressionMeta, Field, FieldKind, FieldMeta, Rel, RelationKind, RelationMeta,
+    Through,
 };
 pub use pyfmt::py_float;
 pub use pyops::{PyDivMod, py_floordiv, py_mod, py_strip};
+pub use query::{
+    Cond, Distance, ExactValue, FieldType, Join, Joined, Local, LookupValue, Op, Order, OrderBy,
+    OrderedValue, Q, Query, QueryError, RawQuery, TextValue, Value,
+};
 pub use schema::SchemaVersion;
 #[cfg(feature = "seaorm")]
 pub use schema::ensure_schema;

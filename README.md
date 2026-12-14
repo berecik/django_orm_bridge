@@ -268,6 +268,69 @@ names in upper snake case (`logoUrl` is `LOGO_URL`, `type` is `TYPE`); a name al
 `_` appended, fields first, so a relation yields to a field. A handle is `Copy`, holds the name
 only and gives its metadata with `.meta()`; queries are built from them.
 
+### Queries
+
+`django_orm_bridge::Query<M>` is a Django queryset as data: a condition, an ordering, a slice,
+`distinct` and `none()`. Nothing runs it yet (the stores come next); it is plain, so it builds for
+WebAssembly. It is built from the field handles:
+
+```rust
+use models::shop::{product, shop};
+use django_orm_bridge::{Geometry, Query};
+
+let here = Geometry::point(19.9354, 50.054, 4326);
+let q = Query::<shop::Model>::all()
+    .filter(shop::fields::PRODUCTS.via(product::fields::TITLE.icontains("tea")))?
+    .exclude(shop::fields::TYPE.isnull(true))?
+    .filter(shop::fields::LOCATION.dwithin(here.clone(), 500.0) | shop::fields::NAME.startswith("The"))?
+    .order_by([shop::fields::LOCATION.distance_to(here).asc(), shop::fields::NAME.desc()])?
+    .slice(0, Some(20));
+```
+
+| Builder | On | Django |
+|---|---|---|
+| `exact(v)`, `is_in([..])` | every field but a geometry | `f=v`, `f__in=[..]` |
+| `iexact`, `contains`, `icontains`, `startswith`, `istartswith`, `endswith`, `iendswith` | text fields (`String`) | `f__icontains=v`... |
+| `gt`, `gte`, `lt`, `lte`, `range(a, b)` | numbers, decimals, dates, times, datetimes, text, UUIDs | `f__gt=v`, `f__range=(a, b)` |
+| `isnull(bool)` | every field | `f__isnull=True` |
+| `dwithin(point, metres)`, `distance_lte(point, metres)` | geometry fields | `f__dwithin=(p, D(m=..))` |
+| `asc()`, `desc()`, `distance_to(point).asc()` | fields, geometry fields | `order_by("f")`, `"-f"`, `Distance("f", p)` |
+| `REL.via(cond)` | a relation handle, `cond` on the related model's own fields | `rel__f__...` |
+| `a & b`, `a \| b`, `!a` | conditions | `Q(a) & Q(b)`, `\|`, `~` |
+
+A builder takes the field's own value type (or one that converts into it losslessly, `From`), and
+writes it in the JSON form of the field, as the model writes it (a decimal at the field's scale, a
+datetime with its offset); a nullable field's lookups take the inner type, and None is asked with
+`isnull(true)` (Django turns `f=None` into that; `exact(None)` does not compile). A condition fits
+only a query of its own model, a text lookup only a text field, and a condition across a relation
+cannot cross another one: all three are compile errors. `REL.via(a & b)` asks for one related row
+meeting both; `REL.via(a) & REL.via(b)` lets two different rows meet them, as Django's
+`filter(rel__a).filter(rel__b)` across a multi-valued relation; `!REL.via(a)` is Django's
+`exclude(rel__a)`: no related row meets `a`.
+
+The methods are Django's, with its rules (checked against Django by `tests/test_query_rules.py`):
+`filter` twice is an `and` (`filter(a).filter(b)` and `filter(a & b)` are the same query, the same
+JSON), `exclude(c)` is `filter(!c)`, `order_by` replaces the order and `order_by([])` removes even
+`Meta.ordering`, `reverse()` flips whatever ordering applies (an unordered query stays unordered),
+slices compose (`[5:][:3]` is offset 5, limit 3; an empty slice makes the query empty), and
+`filter`, `exclude`, `order_by`, `reverse` and `distinct` on a sliced query are errors with
+Django's message.
+
+**The JSON form** (`serde`) is a wire format and a cache key: its keys come in a fixed order, and
+an unknown key or lookup is an error. Fields, relations and members are named as text, so a
+server reads it as a `RawQuery` with no model type and checks it against a model with
+`raw.validate::<M>()`, which names the unknown field, relation or member, the lookup that does
+not apply to a field's kind, or the value that is not of the field's kind
+(`shop.Product.stock: the lookup icontains does not apply to a Int value`); deserialising a
+`Query<M>` validates it. A condition or an ordering may name an `@expression` member
+(`{"member": {"name": "product_count", "op": "gt", "value": 0}}`), described by the model's
+`BridgeModel::EXPRESSIONS`.
+
+```json
+{"filter":{"lookup":{"field":"stock","op":"gt","value":1}},"order":[],"default_ordering":true,
+ "reversed":false,"offset":0,"limit":10,"distinct":false,"empty":false}
+```
+
 ## Upgrading from 0.1
 
 0.1 generated SeaORM-only code, and its created-once files (`Cargo.toml`, the custom files) are

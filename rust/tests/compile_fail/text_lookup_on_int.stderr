@@ -1,0 +1,8 @@
+error[E0599]: the method `icontains` exists for struct `django_orm_bridge::Field<common::Product, i32>`, but its trait bounds were not satisfied
+ --> tests/compile_fail/text_lookup_on_int.rs:8:28
+  |
+8 |     let _ = product::STOCK.icontains(3);
+  |                            ^^^^^^^^^ method cannot be called on `django_orm_bridge::Field<common::Product, i32>` due to unsatisfied trait bounds
+  |
+  = note: the following trait bounds were not satisfied:
+          `i32: TextValue`

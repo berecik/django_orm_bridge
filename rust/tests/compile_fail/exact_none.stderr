@@ -1,0 +1,28 @@
+error[E0277]: the trait bound `rust_decimal::decimal::Decimal: From<std::option::Option<_>>` is not satisfied
+ --> tests/compile_fail/exact_none.rs:8:34
+  |
+8 |     let _ = product::PRICE.exact(None);
+  |                            ----- ^^^^ the trait `From<std::option::Option<_>>` is not implemented for `rust_decimal::decimal::Decimal`
+  |                            |
+  |                            required by a bound introduced by this call
+  |
+  = help: `rust_decimal::decimal::Decimal` implements trait `From<T>`:
+            From<i128>
+            From<i16>
+            From<i32>
+            From<i64>
+            From<i8>
+            From<isize>
+            From<rust_decimal::decimal::UnpackedDecimal>
+            From<u128>
+            From<u16>
+            From<u32>
+            From<u64>
+            From<u8>
+            From<usize>
+  = note: required for `std::option::Option<_>` to implement `Into<rust_decimal::decimal::Decimal>`
+note: required by a bound in `django_orm_bridge::query::<impl django_orm_bridge::Field<M, T>>::exact`
+ --> src/query.rs
+  |
+  |     pub fn exact(&self, value: impl Into<T::Value>) -> Q<M>
+  |                                     ^^^^^^^^^^^^^^ required by this bound in `django_orm_bridge::query::<impl Field<M, T>>::exact`

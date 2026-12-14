@@ -5,6 +5,8 @@ trait `<Model>Like` (one accessor per field) implemented for `Model`, `impl Brid
 The shared members are written against the interface, not the struct, so any type implementing
 it (a remote handle, a cached row, a test double) runs the same members."""
 
+import re
+
 from .. import TargetError
 from . import types, writes
 from .names import snake, upper_camel
@@ -159,7 +161,7 @@ def _string(text: str) -> str:
     return types.rust_string(text)
 
 
-def _relation_meta(rel: dict) -> str:
+def _relation_meta(rel: dict, entities) -> str:
     through = "None"
     if rel["through"]:
         t = rel["through"]
@@ -169,6 +171,7 @@ def _relation_meta(rel: dict) -> str:
     items = [("name", _string(rel["name"])), ("kind", f"{SUPPORT}::RelationKind::{rel['kind']}"),
              ("target", _string(rel["target"])),
              *((k, _string(rel[k])) for k in ("field", "column", "target_field", "target_column")),
+             ("target_fields", f"<{entities[rel['target']].path}::Model as {SUPPORT}::BridgeModel>::FIELDS"),
              ("through", through)]
     inner = "".join(f"            {k}: {v},\n" for k, v in items)
     return f"        {SUPPORT}::RelationMeta {{\n{inner}        }},"
@@ -176,6 +179,34 @@ def _relation_meta(rel: dict) -> str:
 
 def _slice(entries: list[str]) -> str:
     return "&[]" if not entries else "&[\n" + "\n".join(entries) + "\n    ]"
+
+
+_EXPRESSION_KINDS = {"int": "Int", "float": "Float", "bool": "Bool", "str": "Text"}
+
+
+def expression_kind(returns: str) -> tuple[str, bool]:
+    """The `FieldKind` and nullability of an `@expression` member's annotation (`int`, `str | None`);
+    `Other` for an annotation outside the scalars."""
+    parts = [p.strip() for p in returns.split("|")]
+    m = re.fullmatch(r"(?:typing\.)?Optional\[(\w+)\]", returns.strip())
+    if m:
+        parts = [m.group(1), "None"]
+    nullable = "None" in parts
+    rest = [p for p in parts if p != "None"]
+    kind = _EXPRESSION_KINDS.get(rest[0], "Other") if len(rest) == 1 else "Other"
+    return kind, nullable
+
+
+def expressions(entity) -> list[str]:
+    found = []
+    for member in entity.desc["members"]:
+        if member["kind"] != "expression":
+            continue
+        kind, nullable = expression_kind(member["returns"])
+        found.append(_struct(f"{SUPPORT}::ExpressionMeta", [
+            ("name", _string(member["name"])), ("kind", types.FIELD_KIND + kind),
+            ("nullable", "true" if nullable else "false")], "        "))
+    return found
 
 
 def bridge_model(entity, entities) -> str:
@@ -200,7 +231,8 @@ def bridge_model(entity, entities) -> str:
         f"    const PK: &'static str = {_string(pk['name'])};\n"
         f"    const FIELDS: &'static [{SUPPORT}::FieldMeta] = {_slice(fields)};\n"
         f"    const RELATIONS: &'static [{SUPPORT}::RelationMeta] = "
-        f"{_slice([_relation_meta(r) for r in relations(entity, entities)])};\n\n"
+        f"{_slice([_relation_meta(r, entities) for r in relations(entity, entities)])};\n"
+        f"    const EXPRESSIONS: &'static [{SUPPORT}::ExpressionMeta] = {_slice(expressions(entity))};\n\n"
         f"    fn pk(&self) -> {pk_type} {{\n        {pk_value}\n    }}\n}}"
     )
 

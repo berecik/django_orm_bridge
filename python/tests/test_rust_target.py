@@ -537,7 +537,7 @@ def relation_metas(text):
     return {m[0]: m for m in re.findall(
         r'name: "([^"]*)",\s*kind: django_orm_bridge::RelationKind::(\w+),\s*target: "([^"]*)",\s*'
         r'field: "([^"]*)",\s*column: "([^"]*)",\s*target_field: "([^"]*)",\s*target_column: "([^"]*)",\s*'
-        r'through: (None|Some\(django_orm_bridge::Through \{[^}]*\}\))', block)}
+        r'target_fields: [^,]*,\s*through: (None|Some\(django_orm_bridge::Through \{[^}]*\}\))', block)}
 
 
 def test_every_relation_of_the_description_is_described(desc, rendered):
@@ -689,3 +689,28 @@ def test_the_generated_wrapper_still_reaches_the_generated_bodies(rendered):
     shop = rendered["src/generated/shop/shop.rs"]
     assert ("impl<T: ShopShared> ShopShared for Generated<'_, T> {\n    fn score(&self) -> f64 {\n"
             "        self.0.score()\n    }\n}\n") in shop
+
+
+def test_expression_members_are_described(rendered):
+    text = rendered["src/generated/shop/shop.rs"]
+    block = text.split("const EXPRESSIONS")[1].split("fn pk")[0]
+    assert re.findall(r'name: "(\w+)",\s*kind: django_orm_bridge::FieldKind::(\w+),\s*nullable: (\w+)', block) == [
+        ("product_count", "Int", "false"), ("cheap_count", "Int", "false")]
+    assert ("    const EXPRESSIONS: &'static [django_orm_bridge::ExpressionMeta] = &[];\n"
+            in rendered["src/generated/shop/product.rs"])
+
+
+@pytest.mark.parametrize(("returns", "expected"), [
+    ("int", ("Int", False)), ("float | None", ("Float", True)), ("None | str", ("Text", True)),
+    ("Optional[bool]", ("Bool", True)), ("Decimal", ("Other", False)), ("int | str", ("Other", False)),
+])
+def test_the_kind_of_an_expression_member(returns, expected):
+    from django_orm_bridge.targets.rust.interface import expression_kind
+
+    assert expression_kind(returns) == expected
+
+
+def test_a_relation_carries_the_fields_of_its_target(rendered):
+    text = rendered["src/generated/shop/shop.rs"]
+    assert ("            target_fields: <crate::generated::shop::product::Model as django_orm_bridge::BridgeModel>"
+            "::FIELDS,\n") in text

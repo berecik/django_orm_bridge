@@ -95,10 +95,12 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert result.returncode == 0, result.stdout
     assert "warning" not in result.stdout, result.stdout
     ran = ran_tests(result.stdout)
-    assert ran == {"serde": 1, "smoke": 0, "parity": 0, "interface": 4, **{name: 0 for name in E2E_SEAORM}}, ran
+    assert ran == {"serde": 1, "smoke": 0, "parity": 0, "interface": 6, **{name: 0 for name in E2E_SEAORM}}, ran
     assert f"serde: compared {len(rows)} rows" in result.stdout, result.stdout
     found = re.search(r"interface: compared (\d+) products and (\d+) shops", result.stdout)
     assert found and int(found[1]) > 0 and int(found[2]) > 0, result.stdout
+    found = re.search(r"query values: compared (\d+) rows", result.stdout)
+    assert found and int(found[1]) > 0, result.stdout
     # the library's dependencies: no database crate. (The dev-dependency tokio, which the smoke and
     # parity tests need, is built by a plain `cargo test` too: Cargo has no optional dev-dependencies.)
     tree = cargo(crate, "tree", "-e", "normal", bridge_path=REPO / "rust")

@@ -47,6 +47,7 @@ impl BridgeModel for Shop {
             column: "id",
             target_field: "shop_id",
             target_column: "shop_id",
+            target_fields: <Product as BridgeModel>::FIELDS,
             through: None,
         },
         RelationMeta {
@@ -57,6 +58,7 @@ impl BridgeModel for Shop {
             column: "id",
             target_field: "slug",
             target_column: "slug",
+            target_fields: &[],
             through: Some(Through {
                 label: "shop.Shop_categories",
                 table: "shop_shop_categories",
@@ -112,6 +114,7 @@ impl BridgeModel for Product {
         column: "shop_id",
         target_field: "id",
         target_column: "id",
+        target_fields: <Shop as BridgeModel>::FIELDS,
         through: None,
     }];
 

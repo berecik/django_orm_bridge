@@ -23,6 +23,8 @@ pub trait BridgeModel:
     const FIELDS: &'static [FieldMeta];
     /// Every way the model reaches another one: forward, reverse and many-to-many relations.
     const RELATIONS: &'static [RelationMeta];
+    /// The `@expression` members, which a query may filter and order by.
+    const EXPRESSIONS: &'static [ExpressionMeta] = &[];
 
     /// The value of the primary key of this row.
     fn pk(&self) -> Self::Pk;
@@ -36,6 +38,22 @@ pub trait BridgeModel:
     fn relation_meta(name: &str) -> Option<&'static RelationMeta> {
         Self::RELATIONS.iter().find(|r| r.name == name)
     }
+
+    /// The `@expression` member named `name`.
+    fn expression_meta(name: &str) -> Option<&'static ExpressionMeta> {
+        Self::EXPRESSIONS.iter().find(|e| e.name == name)
+    }
+}
+
+/// An `@expression` member: a value the database computes for a row (its SQL is in the
+/// generated `<NAME>_SQL` constant), of the kind its Python annotation gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ExpressionMeta {
+    pub name: &'static str,
+    /// `Int`, `Float`, `Bool` or `Text`, from the annotation (`int`, `float`, `bool`, `str`).
+    pub kind: FieldKind,
+    /// Whether the annotation allows `None`.
+    pub nullable: bool,
 }
 
 /// What a column holds, as the JSON form of a model writes it (see the README's table).
@@ -118,6 +136,9 @@ pub struct RelationMeta {
     /// The target's field (and its column) matched against `field`.
     pub target_field: &'static str,
     pub target_column: &'static str,
+    /// The fields of the target model (its `BridgeModel::FIELDS`), so a condition across the
+    /// relation can be checked without the target's type.
+    pub target_fields: &'static [FieldMeta],
     /// The through table of a many-to-many relation.
     pub through: Option<Through>,
 }

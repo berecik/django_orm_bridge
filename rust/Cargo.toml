@@ -30,3 +30,4 @@ uuid = { version = "1.29.3", default-features = false, features = ["js"] }
 
 [dev-dependencies]
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }
+trybuild = "1.0.127"

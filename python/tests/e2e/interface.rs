@@ -229,3 +229,84 @@ fn the_same_members_on_a_different_self() {
     assert!(products > 0 && shops > 0, "no shop.Product or shop.Shop rows to compare");
     println!("interface: compared {products} products and {shops} shops");
 }
+
+/// A query's values are the text of the model's own JSON: on every row Django wrote, the value
+/// a builder writes for a field equals the field's value in the row.
+#[test]
+fn query_values_are_the_models_json() {
+    use django_models::shapes::reading;
+    use django_orm_bridge::Cond;
+
+    fn value<M>(q: django_orm_bridge::Q<M>) -> Value {
+        match q.into_cond() {
+            Cond::Lookup { value, .. } => value,
+            other => panic!("{other:?}"),
+        }
+    }
+    let Ok(path) = std::env::var("BRIDGE_ROWS_FILE") else {
+        println!("query values: skipped (BRIDGE_ROWS_FILE is not set)");
+        return;
+    };
+    let entries: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(path).expect("the rows file")).expect("JSON");
+    let mut compared = 0;
+    for entry in &entries {
+        let row = &entry["row"];
+        match entry["model"].as_str() {
+            Some("shop.Shop") => {
+                let m: shop::Model = serde_json::from_value(row.clone()).expect("a shop");
+                assert_eq!(value(shop::fields::OPENED.exact(m.opened)), row["opened"]);
+                assert_eq!(value(shop::fields::NAME.exact(m.name.clone())), row["name"]);
+                assert_eq!(value(shop::fields::META.exact(m.meta.clone())), row["meta"]);
+                if let Some(ip) = m.last_ip {
+                    assert_eq!(value(shop::fields::LAST_IP.exact(ip)), row["last_ip"]);
+                }
+                compared += 1;
+            }
+            Some("shapes.Defaults") => {
+                let m: defaults::Model = serde_json::from_value(row.clone()).expect("a defaults row");
+                assert_eq!(value(defaults::fields::PRICE.exact(m.price)), row["price"]);
+                assert_eq!(value(defaults::fields::DAY.exact(m.day)), row["day"]);
+                assert_eq!(value(defaults::fields::MOMENT.exact(m.moment)), row["moment"]);
+                assert_eq!(value(defaults::fields::REF.exact(m.r#ref)), row["ref"]);
+                compared += 1;
+            }
+            Some("shapes.Reading") => {
+                let m: reading::Model = serde_json::from_value(row.clone()).expect("a reading");
+                assert_eq!(value(reading::fields::VALUE.exact(m.value)), row["value"]);
+                compared += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(compared > 0);
+    println!("query values: compared {compared} rows");
+}
+
+/// Queries on the generated handles: across each kind of relation, by distance, by an
+/// `@expression` member; their JSON reads back as the same query, checked against the model.
+#[test]
+fn queries_on_the_generated_models() {
+    use django_orm_bridge::{Query, RawQuery};
+
+    let point = Geometry::point(19.9354, 50.054, 4326);
+    let q = Query::<shop::Model>::all()
+        .filter(shop::fields::PRODUCTS.via(product::fields::TITLE.icontains("tea") & product::fields::PRICE_CENTS.lt(500)))
+        .and_then(|q| q.filter(shop::fields::CATEGORIES.via(category::fields::SLUG.startswith("t"))))
+        .and_then(|q| q.exclude(shop::fields::OWNER.via(django_models::auth::user::fields::IS_ACTIVE.exact(false))))
+        .and_then(|q| q.filter(shop::fields::LOCATION.dwithin(point.clone(), 5000.0) & shop::fields::TYPE.isnull(false)))
+        .and_then(|q| q.order_by([shop::fields::LOCATION.distance_to(point).asc(), shop::fields::NAME.desc()]))
+        .expect("a query")
+        .slice(0, Some(20));
+    let text = serde_json::to_string(&q).expect("JSON");
+    let back: Query<shop::Model> = serde_json::from_str(&text).expect("the query reads back");
+    assert_eq!(back, q);
+    // an @expression member, by name
+    let raw: RawQuery = serde_json::from_value(serde_json::json!({
+        "filter": {"member": {"name": "product_count", "op": "gt", "value": 0}},
+        "order": [{"member": {"name": "cheap_count", "desc": true}}],
+        "default_ordering": true, "reversed": false, "offset": 0, "limit": null, "distinct": false, "empty": false,
+    }))
+    .expect("a raw query");
+    assert!(raw.clone().validate::<shop::Model>().is_ok());
+    assert_eq!(raw.validate::<product::Model>().unwrap_err().to_string(), "shop.Product has no expression member product_count");
+}

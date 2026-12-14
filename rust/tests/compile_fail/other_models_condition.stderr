@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+ --> tests/compile_fail/other_models_condition.rs:9:41
+  |
+9 |     let _ = Query::<Shop>::all().filter(product::TITLE.exact("x"));
+  |                                  ------ ^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Q<Shop, _>`, found `Q<Product>`
+  |                                  |
+  |                                  arguments to this method are incorrect
+  |
+  = note: expected struct `Q<Shop, _>`
+             found struct `Q<common::Product, Local>`
+note: method defined here
+ --> src/query.rs
+  |
+  |     pub fn filter<D>(self, q: Q<M, D>) -> Result<Query<M>, QueryError> {
+  |            ^^^^^^
