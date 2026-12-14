@@ -1,12 +1,17 @@
-//! Refuses a database whose applied migrations are not those the models were generated from.
+//! The migrations the models were generated from, as plain data; with the `seaorm` feature,
+//! `ensure_schema` refuses a database whose applied migrations are not those.
 
+#[cfg(feature = "seaorm")]
 use std::collections::BTreeSet;
 
+#[cfg(feature = "seaorm")]
 use sea_orm::{ConnectionTrait, DbErr, RuntimeErr, Statement, Value, sqlx};
 
+#[cfg(feature = "seaorm")]
 use crate::BridgeError;
 
 /// PostgreSQL's SQLSTATE for a table that does not exist.
+#[cfg(feature = "seaorm")]
 const UNDEFINED_TABLE: &str = "42P01";
 
 /// The migrations Django had applied when the crate was generated.
@@ -23,6 +28,7 @@ pub struct SchemaVersion {
     pub replaced: &'static [(&'static str, &'static str, &'static [&'static str])],
 }
 
+#[cfg(feature = "seaorm")]
 impl SchemaVersion {
     /// The labels (`app.name`) of what `app.squash` replaces.
     fn replaced_by(&self, label: &str) -> Vec<String> {
@@ -71,6 +77,7 @@ impl SchemaVersion {
 ///
 /// The table is looked up through the connection's search path. Call this on a connection, not
 /// inside an open transaction: a missing table aborts the transaction.
+#[cfg(feature = "seaorm")]
 pub async fn ensure_schema<C: ConnectionTrait>(
     db: &C,
     expected: &SchemaVersion,
@@ -134,6 +141,7 @@ pub async fn ensure_schema<C: ConnectionTrait>(
     }
 }
 
+#[cfg(feature = "seaorm")]
 fn is_undefined_table(err: &DbErr) -> bool {
     match err {
         DbErr::Query(RuntimeErr::SqlxError(sqlx::Error::Database(e)))

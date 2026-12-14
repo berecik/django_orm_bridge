@@ -5,21 +5,26 @@ an empty file name, URLs and NULLs; prices that divide to exact and inexact floa
 zero, on both sides of the premium tier; titles with unicode, quotes and braces. The unusual
 shapes of `tests/example/shapes`: a parent row on its own and under children, a user-like row with
 and without an email, rows keyed by UUIDs, places on a geography column (one at the real model's
-default point), and a row of every constant default left as Django writes it.
+default point), a row of every constant default left as Django writes it, and awkward floats. Their
+JSON form (the serde test) carries floats in a float column and in a JSON column, a decimal with
+trailing zeros and datetimes off UTC.
 """
 
 from django.contrib.gis.geos import Point, Polygon
 
-from tests.example.shapes.models import Account, Area, Base, Child, Defaults, Place, Token
+from tests.example.shapes.models import Account, Area, Base, Child, Defaults, Place, Reading, Token
 from tests.example.shop.models import Product, Shop
 
 SHOPS = [
-    {"location": Point(21.0122, 52.2297, srid=4326), "logo": "logos/a b.png", "last_ip": "192.168.0.1"},
+    {"location": Point(21.0122, 52.2297, srid=4326), "logo": "logos/a b.png", "last_ip": "192.168.0.1",
+     "meta": {"rating": 0.1, "big": 1e300, "mixed": [1, 2.5, None, "x"]}},
     {"location": Point(-0.1276, 51.5072, srid=4326), "logo_url": "https://example.com/l.png", "type": "café"},
     {"location": Point(0.1, 0.2, srid=4326), "logo": "", "logo_url": "https://example.com/empty.png"},
     {"location": Point(0, 0, srid=4326), "logo": "logos/ł ó/x.png", "logo_url": "https://example.com/unused.png"},
     {"location": Point(-180, -90, srid=4326), "type": ""},
 ]
+# doubles whose shortest text is long, tiny, huge, negative, an integer, and a NULL
+READINGS = [(0.1, None), (0.1 + 0.2, 1e-7), (1.7976931348623157e308, -2.5e-300), (-0.0, 5e-324), (-123.456, 3.0)]
 PRODUCTS = [
     ("Tea", 250),
     ("Zażółć gęślą jaźń", 0),
@@ -48,3 +53,5 @@ def load():
     Account.objects.create(username="bob", email="")
     Token.objects.create(code="a", order=-3, match="b", owner=owner)
     Token.objects.create(code="b")
+    for value, maybe in READINGS:
+        Reading.objects.create(value=value, maybe=maybe)

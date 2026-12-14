@@ -12,7 +12,7 @@ from django_orm_bridge.generate import write
 from django_orm_bridge.parity import ParityError, _key
 from tests.conftest import make_product, make_shop
 from tests.example.shop.models import Product
-from tests.helpers import REPO, cargo, render, write_native_members
+from tests.helpers import REPO, SEAORM, cargo, render, write_native_members
 
 
 def parity(tmp_path):
@@ -130,7 +130,7 @@ def test_a_crate_without_generated_members_compiles(tmp_path):
     rendered = render(desc)
     assert "// no model has a generated shared member" in rendered.always["tests/parity.rs"]
     write(rendered, tmp_path)
-    result = cargo(tmp_path, "clippy", "--all-targets", "--", "-D", "warnings", bridge_path=REPO / "rust")
+    result = cargo(tmp_path, "clippy", "--all-targets", *SEAORM, "--", "-D", "warnings", bridge_path=REPO / "rust")
     assert result.returncode == 0, result.stderr
     assert "warning" not in result.stderr, result.stderr
 
@@ -144,6 +144,148 @@ def test_a_uuid_key_compiles(tmp_path):
     assert "            let key = Uuid::parse_str(" in rendered.always["tests/parity.rs"]
     write(rendered, tmp_path)
     write_native_members(tmp_path)
-    result = cargo(tmp_path, "clippy", "--all-targets", "--", "-D", "warnings", bridge_path=REPO / "rust")
+    result = cargo(tmp_path, "clippy", "--all-targets", *SEAORM, "--", "-D", "warnings", bridge_path=REPO / "rust")
     assert result.returncode == 0, result.stderr
     assert "warning" not in result.stderr, result.stderr
+
+
+# --- parity --rows: every row in the JSON form of the models ----------------------------------------
+
+
+def rows(tmp_path, *args):
+    out = tmp_path / "deep" / "rows.json"
+    call_command("orm_bridge", "parity", "--rows", str(out), *args)
+    return json.loads(out.read_text(encoding="utf-8"))
+
+
+def row_of(entries, label, pk):
+    return next(e["row"] for e in entries if e["model"] == label and e["row"]["id"] == pk)
+
+
+def test_rows_are_written_in_the_json_form_of_the_models(tmp_path, settings):
+    settings.TIME_ZONE = "Europe/Warsaw"
+    shop = make_shop(19.9354, 50.054, logo="logos/a b.png", last_ip="192.168.0.1", type="café")
+    shop.refresh_from_db()
+    entries = rows(tmp_path)
+    row = row_of(entries, "shop.Shop", shop.pk)
+    assert row == {
+        "id": shop.pk, "name": 'The "Corner" \\ Café', "type": "café",
+        "location": {"srid": 4326, "wkt": "POINT (19.9354 50.054)"},
+        "opened": row["opened"], "changed": row["changed"], "meta": {}, "last_ip": "192.168.0.1",
+        "logo": "logos/a b.png", "logo_url": None, "owner_id": None,
+    }
+    # the current time zone's offset, as Django shows a datetime
+    opened = datetime.datetime.fromisoformat(row["opened"])
+    assert opened == shop.opened and opened.utcoffset() in (datetime.timedelta(hours=1), datetime.timedelta(hours=2))
+    assert {e["model"] for e in entries} >= {"shop.Shop", "auth.Permission", "contenttypes.ContentType"}
+    assert not (tmp_path / "deep" / "parity.json").exists()
+
+
+def test_rows_of_the_types_json_has_no_value_for(tmp_path):
+    from tests.example.shapes.models import Defaults
+
+    defaults = Defaults.objects.create()
+    row = row_of(rows(tmp_path), "shapes.Defaults", defaults.pk)
+    assert row["price"] == "0.00"
+    assert row["day"] == "2000-01-02"
+    assert row["ref"] == "12345678-1234-5678-1234-567812345678"
+    assert row["spot"] == {"srid": 4326, "wkt": "POINT (1.5 -2.25)"}
+    assert datetime.datetime.fromisoformat(row["moment"]) == datetime.datetime(2000, 1, 3, 4, 5, 6, tzinfo=datetime.UTC)
+
+
+def test_rows_carry_the_exact_bits_of_their_floats(tmp_path):
+    from django_orm_bridge.parity import float_bits
+    from tests.example.shapes.models import Reading
+
+    small = Reading.objects.create(value=0.1, maybe=None)
+    negative = Reading.objects.create(value=-0.0, maybe=5e-324)
+    entries = {e["row"]["id"]: e for e in rows(tmp_path) if e["model"] == "shapes.Reading"}
+    assert entries[small.pk]["floats"] == {"value": "0x3fb999999999999a", "maybe": None}
+    # the bits of what the database gave back (PostgreSQL may not keep the sign of a zero)
+    stored = Reading.objects.get(pk=negative.pk).value
+    assert entries[negative.pk]["floats"] == {"value": float_bits(stored), "maybe": "0x0000000000000001"}
+    assert float_bits(-0.0) == "0x8000000000000000" and float_bits(0.0) == "0x0000000000000000"
+    assert entries[small.pk]["row"] == {"id": small.pk, "value": 0.1, "maybe": None}
+    assert float_bits(1.0) == "0x3ff0000000000000"
+    # a model without float columns has no "floats"
+    assert all("floats" not in e for e in rows(tmp_path) if e["model"] != "shapes.Reading")
+
+
+def test_parity_and_rows_in_one_run(tmp_path):
+    make_product(make_shop())
+    out = tmp_path / "parity.json"
+    entries = rows(tmp_path, "--out", str(out))
+    assert any(e["model"] == "shop.Product" for e in entries)
+    assert json.loads(out.read_text(encoding="utf-8"))
+
+
+def test_parity_needs_a_file_to_write():
+    with pytest.raises(CommandError, match=r"^pass --out, --rows or both$"):
+        call_command("orm_bridge", "parity")
+
+
+@pytest.mark.parametrize(("value", "written"), [
+    (datetime.datetime(2026, 12, 14, 10, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=1))),
+     "2026-12-14T10:00:00+01:00"),
+    (datetime.datetime(2026, 12, 14, 10, 0, 0, 120000, tzinfo=datetime.UTC), "2026-12-14T10:00:00.120000+00:00"),
+    (datetime.datetime(2026, 12, 14, 20, 23, 7, tzinfo=datetime.UTC), "2026-12-14T20:23:07+00:00"),
+    (datetime.datetime(2026, 12, 14, 10, 0, 0, 5, tzinfo=datetime.timezone(-datetime.timedelta(hours=5, minutes=30))),
+     "2026-12-14T10:00:00.000005-05:30"),
+    (datetime.date(33, 2, 1), "0033-02-01"),
+    (datetime.time(4, 5, 6), "04:05:06"),
+    (datetime.time(4, 5, 6, 7000), "04:05:06.007000"),
+    (datetime.time(4, 5, 6, 7), "04:05:06.000007"),
+])
+def test_dates_and_times_are_written_as_django_writes_them(value, written):
+    from django.utils import timezone
+
+    from django_orm_bridge.parity import row_value
+
+    # a datetime is written in the current time zone: here its own
+    with timezone.override(getattr(value, "tzinfo", None) or "UTC"):
+        assert row_value(value, "x") == written
+
+
+@pytest.mark.parametrize(("wkt", "written"), [
+    ("POINT (1 2)", "POINT (1 2)"),
+    ("POINT (0.30000000000000004 1e-7)", "POINT (0.30000000000000004 0.0000001)"),
+    ("POINT (-0 1e20)", "POINT (-0 100000000000000000000)"),
+    ("LINESTRING (0 0, 1 1.5)", "LINESTRING (0 0, 1 1.5)"),
+    ("POLYGON ((0 0, 4 0, 4 4, 0 0), (1 1, 2 1, 2 2, 1 1))", "POLYGON ((0 0, 4 0, 4 4, 0 0), (1 1, 2 1, 2 2, 1 1))"),
+    ("MULTIPOINT ((1 2), (3 4))", "MULTIPOINT ((1 2), (3 4))"),
+    ("MULTIPOLYGON (((0 0, 4 0, 4 4, 0 0)))", "MULTIPOLYGON (((0 0, 4 0, 4 4, 0 0)))"),
+    ("GEOMETRYCOLLECTION (POINT (1 2), LINESTRING (0 0, 1 1))", "GEOMETRYCOLLECTION (POINT (1 2), LINESTRING (0 0, 1 1))"),
+    ("POLYGON EMPTY", "POLYGON EMPTY"),
+    ("GEOMETRYCOLLECTION EMPTY", "GEOMETRYCOLLECTION EMPTY"),
+])
+def test_geometries_are_written_as_the_support_crate_writes_them(wkt, written):
+    from django.contrib.gis.geos import GEOSGeometry
+
+    from django_orm_bridge.parity import row_value
+
+    assert row_value(GEOSGeometry(wkt, srid=4326), "x") == {"srid": 4326, "wkt": written}
+    assert row_value(GEOSGeometry("POINT (1 2)"), "x") == {"srid": None, "wkt": "POINT (1 2)"}
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("nan")])
+def test_a_row_float_json_has_no_number_for_stops(value):
+    from django_orm_bridge.parity import row_value
+
+    with pytest.raises(ParityError, match=r"^shop\.X\.f: .* has no JSON number$"):
+        row_value(value, "shop.X.f")
+
+
+def test_a_naive_datetime_stops():
+    from django_orm_bridge.parity import row_value
+
+    with pytest.raises(ParityError, match=r"^shop\.Shop\.opened holds a naive datetime; the JSON form needs an "
+                                          r"offset \(USE_TZ\)$"):
+        row_value(datetime.datetime(2026, 12, 14, 10, 0), "shop.Shop.opened")
+
+
+def test_rows_without_use_tz_stop(tmp_path, settings):
+    make_shop()
+    settings.USE_TZ = False
+    with pytest.raises(CommandError, match=r"^shop\.Shop\.opened holds a naive datetime; the JSON form needs an "
+                                           r"offset \(USE_TZ\)$"):
+        rows(tmp_path)

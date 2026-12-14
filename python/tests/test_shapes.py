@@ -20,7 +20,7 @@ GEOGRAPHY_ATTRS = ['column_type = "custom(\\"geography\\")"', 'select_as = "byte
 
 @pytest.fixture
 def t():
-    return get_target("seaorm")
+    return get_target("rust")
 
 
 # --- C1: constant defaults that JSON has no value for ---------------------------------------------
@@ -155,7 +155,8 @@ def desc():
 def test_the_app_is_exported(desc):
     names = {m["name"] for m in desc["models"] if m["app"] == "shapes"}
     assert names == {"Account", "Account_groups", "Account_user_permissions", "Area", "Base", "Child", "Club",
-                     "Defaults", "Membership", "Mod", "Person", "Person_friends", "Place", "Profile", "Token"}
+                     "Defaults", "Membership", "Mod", "Person", "Person_friends", "Place", "Profile", "Reading",
+                     "Token"}
     assert relation(desc, "shapes.Token", "owner")["to"] == "shapes.Account"
     assert field(desc, "shapes.Place", "location")["db_type"] == "geography(POINT,4326)"
     assert [m["name"] for m in model(desc, "shapes.Child")["members"]] == ["shout", "whisper"]
@@ -174,7 +175,7 @@ def test_typed_defaults_are_applied(desc):
     for name, value in [
         ("price", '"0.00".parse::<Decimal>().unwrap()'),
         ("day", "Date::from_ymd_opt(2000, 1, 2).unwrap()"),
-        ("moment", 'DateTimeWithTimeZone::parse_from_rfc3339("2000-01-03T04:05:06+00:00").unwrap()'),
+        ("moment", 'django_orm_bridge::types::DateTime::parse_from_rfc3339("2000-01-03T04:05:06+00:00").unwrap()'),
         ("r#ref", "Uuid::from_u128(0x12345678123456781234567812345678)"),
         ("spot", "django_orm_bridge::Geometry::point(1.5, -2.25, 4326)"),
     ]:

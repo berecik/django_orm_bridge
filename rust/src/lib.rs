@@ -1,16 +1,29 @@
-//! Runtime support for SeaORM entities generated from Django models.
+//! Runtime support for the models `django_orm_bridge` generates from Django models.
+//!
+//! The default build has no database and builds for `wasm32-unknown-unknown`. The `seaorm`
+//! feature adds everything that names SeaORM: the `Geometry` column conversions, the write and
+//! delete helpers, the schema check (`ensure_schema`) and `BridgeError::Db`.
 
 mod error;
 mod geometry;
 mod pyfmt;
 mod pyops;
 mod schema;
+pub mod serde_decimal;
+pub mod serde_ip;
+mod serde_temporal;
 pub mod settings;
+pub mod types;
+#[cfg(feature = "seaorm")]
 mod write;
 
 pub use error::BridgeError;
 pub use geometry::Geometry;
 pub use pyfmt::py_float;
 pub use pyops::{PyDivMod, py_floordiv, py_mod, py_strip};
-pub use schema::{SchemaVersion, ensure_schema};
+pub use schema::SchemaVersion;
+#[cfg(feature = "seaorm")]
+pub use schema::ensure_schema;
+pub use serde_temporal::{datetime_text, serde_datetime, serde_time};
+#[cfg(feature = "seaorm")]
 pub use write::{CollectFuture, Deletion, WriteFuture, now, time_now, today, uuid4};

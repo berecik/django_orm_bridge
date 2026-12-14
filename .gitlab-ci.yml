@@ -73,7 +73,8 @@ python_floor:
 
 rust:
   stage: test
-  # the support crate's tests, on the release end_to_end installs (RUST_VERSION)
+  # the support crate's tests, on the release end_to_end installs (RUST_VERSION): without features,
+  # with seaorm (the database tests, on the PostGIS service), and its WebAssembly build
   image: rust:$RUST_VERSION
   variables:
     # the image's own toolchain, not one under .cache
@@ -87,8 +88,11 @@ rust:
       - .cache/cargo/registry
       - rust/target
   script:
+    - rustup target add wasm32-unknown-unknown
     - cd rust
-    - cargo test
+    - cargo test --no-default-features
+    - cargo test --features seaorm
+    - cargo check --target wasm32-unknown-unknown --no-default-features
 
 end_to_end:
   extends: .python
@@ -105,13 +109,17 @@ end_to_end:
         - target/generated
   script:
     # a C linker for Cargo, and Rust with Clippy (the tests run cargo clippy on generated crates)
+    # and the WebAssembly target (a generated crate's plain build is checked for it)
     - apt-get install -y -qq --no-install-recommends curl ca-certificates gcc libc6-dev
-    - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --component clippy --default-toolchain "$RUST_VERSION"
+    - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --component clippy --target wasm32-unknown-unknown --default-toolchain "$RUST_VERSION"
     - export PATH="$CARGO_HOME/bin:$PATH"
+    # the target again, for a toolchain restored from the cache without it
+    - rustup target add wasm32-unknown-unknown
     - uv run pytest -W error -m rust
 
 rust_floor:
-  # the support crate's tests, and a generated crate checked, on the oldest supported Rust
+  # the support crate's tests (both builds and WebAssembly), and a generated crate checked, on the
+  # oldest supported Rust
   extends: .python
   cache:
     - *uv_cache
@@ -125,8 +133,11 @@ rust_floor:
         - target/generated
   script:
     - apt-get install -y -qq --no-install-recommends curl ca-certificates gcc libc6-dev
-    - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "$RUST_FLOOR"
+    - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --target wasm32-unknown-unknown --default-toolchain "$RUST_FLOOR"
     - export PATH="$CARGO_HOME/bin:$PATH"
-    - (cd ../rust && cargo test)
-    # generates the example crate, writes its native members, and runs cargo check --all-targets
+    - rustup target add wasm32-unknown-unknown
+    # the support crate as the rust job runs it
+    - (cd ../rust && cargo test --no-default-features && cargo test --features seaorm && cargo check --target wasm32-unknown-unknown --no-default-features)
+    # generates the example crate, writes its native members, and runs cargo check --all-targets,
+    # plain and with the seaorm feature
     - uv run pytest -W error -m rust -k test_the_crate_compiles_once_native_members_are_written

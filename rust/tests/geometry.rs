@@ -3,6 +3,8 @@
 //! Needs the PostGIS container from `docker-compose.yml` (`docker compose up -d db`)
 //! or another database named by `BRIDGE_DATABASE_URL`.
 
+#![cfg(feature = "seaorm")]
+
 use django_orm_bridge::Geometry;
 use sea_orm::entity::prelude::*;
 use sea_orm::{ActiveValue::Set, ConnectionTrait, Database};
@@ -166,9 +168,16 @@ fn wkt_builds_every_kind() -> Result<(), Box<dyn std::error::Error>> {
     ] {
         let geometry = Geometry::from_wkt(wkt, 4326)?;
         assert_eq!(geometry.srid, Some(4326), "{wkt}");
-        assert_eq!(Geometry::from_ewkb(&geometry.to_ewkb()?)?, geometry, "{wkt}");
+        assert_eq!(
+            Geometry::from_ewkb(&geometry.to_ewkb()?)?,
+            geometry,
+            "{wkt}"
+        );
     }
-    assert_eq!(Geometry::from_wkt("POINT(1 2)", 4326)?, Geometry::point(1.0, 2.0, 4326));
+    assert_eq!(
+        Geometry::from_wkt("POINT(1 2)", 4326)?,
+        Geometry::point(1.0, 2.0, 4326)
+    );
     assert!(matches!(
         Geometry::from_wkt("POLYGON((", 4326),
         Err(django_orm_bridge::BridgeError::InvalidWkt(_))

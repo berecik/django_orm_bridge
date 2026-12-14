@@ -5,6 +5,8 @@
 //! database named by `BRIDGE_DATABASE_URL`. The test makes its own pair of tables, whose foreign
 //! key is immediate (Django's are deferred to the commit and would hide a wrong order).
 
+#![cfg(feature = "seaorm")]
+
 use django_orm_bridge::Deletion;
 use sea_orm::{ConnectionTrait, Database, DbErr, TransactionTrait};
 

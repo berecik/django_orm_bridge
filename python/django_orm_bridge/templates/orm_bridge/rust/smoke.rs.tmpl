@@ -1,0 +1,30 @@
+{{ header }}
+
+#![cfg(feature = "seaorm")]
+
+//! Every model takes a row, gives it back, changes it and deletes it, against the database of
+//! `DATABASE_URL`, which Django migrated from the same models (`ensure_schema` checks that first).
+//! One row per model, parents first; the test then deletes its own rows, children first, through
+//! the generated `delete_cascade`, and leaves every other row alone. It runs in a transaction that
+//! it rolls back, so a failing run leaves no rows behind either.
+
+{% if inserts %}use {{ crate }} as models;
+{% endif %}use sea_orm::entity::prelude::*;
+use sea_orm::{{% if inserts %}ActiveValue::Set, {% endif %}Database, TransactionTrait};
+
+#[tokio::test]
+async fn every_model_inserts_reads_updates_and_deletes() -> Result<(), Box<dyn std::error::Error>> {
+    let connection = Database::connect(std::env::var("DATABASE_URL")?).await?;
+    django_orm_bridge::ensure_schema(&connection, &{{ crate }}::SCHEMA_VERSION).await?;
+    let db = connection.begin().await?;
+    // Django's foreign keys are deferred to the commit, which never comes: check them at once
+    db.execute_unprepared("SET CONSTRAINTS ALL IMMEDIATE").await?;
+{% for comment in comments %}{{ comment }}
+{% endfor %}{% for insert in inserts %}
+{{ insert }}
+{% endfor %}
+    // Delete in reverse order: each row's children are gone by then, so each delete removes one row.
+{% for delete in deletes %}{{ delete }}
+{% endfor %}    db.rollback().await?;
+    Ok(())
+}

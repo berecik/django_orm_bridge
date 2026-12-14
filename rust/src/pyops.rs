@@ -53,7 +53,11 @@ impl PyDivMod for f64 {
             return 0.0_f64.copysign(self / rhs);
         }
         let floor = div.floor();
-        if div - floor > 0.5 { floor + 1.0 } else { floor }
+        if div - floor > 0.5 {
+            floor + 1.0
+        } else {
+            floor
+        }
     }
 
     fn py_mod(self, rhs: f64) -> f64 {

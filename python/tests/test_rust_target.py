@@ -1,0 +1,479 @@
+import re
+import tomllib
+
+import pytest
+from django.core.management import CommandError, call_command
+from django.db import models
+
+from django_orm_bridge.export import describe
+from django_orm_bridge.targets import TargetError, get_target
+from django_orm_bridge.targets.rust.types import UnmappedField
+from tests.helpers import BRIDGE, REPO, cargo, field, render
+
+
+class MyDuration(models.DurationField):
+    """A project field class: mapped through the MRO when its base is mapped."""
+
+
+@pytest.fixture
+def desc():
+    return describe()
+
+
+@pytest.fixture
+def t():
+    return get_target("rust")
+
+
+def test_types(desc, t):
+    assert t.rust_type(field(desc, "shop.Shop", "logo_url")) == "Option<String>"
+    assert t.rust_type(field(desc, "shop.Shop", "location")) == "django_orm_bridge::Geometry"
+    assert 'select_as = "bytea"' in " ".join(t.column_attrs(field(desc, "shop.Shop", "location")))
+    assert t.rust_type(field(desc, "shop.Product", "shop_id")) == "i64"
+    assert t.rust_type(field(desc, "shop.Shop", "last_ip")) == "Option<django_orm_bridge::types::IpNetwork>"
+    assert t.rust_type(field(desc, "shop.Shop", "opened")) == "django_orm_bridge::types::DateTime"
+    assert 'column_name = "logoUrl"' in t.column_attrs(field(desc, "shop.Shop", "logo_url"))
+
+
+def test_unmapped_class_stops(settings):
+    with pytest.raises(UnmappedField, match=r"no rust type for django.db.models.DurationField; add it to ORM_BRIDGE\['TYPES'\]\['rust'\]"):
+        get_target("rust").rust_type({"class": "django.db.models.DurationField", "null": False, "model": "x.Y", "name": "d"})
+
+
+def test_project_type_entries_win(settings):
+    settings.ORM_BRIDGE = {"TYPES": {"rust": {"django.db.models.DurationField": {"rust": "i64", "attrs": [], "sample": "1"}}}}
+    assert get_target("rust").rust_type({"class": "django.db.models.DurationField", "null": False}) == "i64"
+
+
+def test_unknown_target(tmp_path):
+    # library code raises TargetError; the command turns it into a CommandError with the same text
+    with pytest.raises(TargetError, match=r"^unknown target 'x'; available: rust$"):
+        get_target("x")
+    with pytest.raises(CommandError, match=r"^unknown target 'x'; available: rust$"):
+        call_command("orm_bridge", "generate", "--target", "x", "--out", str(tmp_path))
+
+
+def test_unmapped_message_names_the_field(t):
+    f = {"class": "django.db.models.JSONField", "null": False, "model": "shop.Shop", "name": "meta"}
+    error = UnmappedField(f["model"], f["name"], f["class"])
+    assert str(error) == ("shop.Shop.meta: no rust type for django.db.models.JSONField; "
+                          "add it to ORM_BRIDGE['TYPES']['rust']")
+    assert isinstance(error, TargetError)
+
+
+def test_the_whole_type_map(desc, t):
+    def rust(cls, **extra):
+        return t.rust_type({"class": cls, "null": False, "model": "x.Y", "name": "f", **extra})
+
+    expected = {
+        "AutoField": "i32", "IntegerField": "i32", "PositiveIntegerField": "i32",
+        "BigAutoField": "i64", "BigIntegerField": "i64", "PositiveBigIntegerField": "i64",
+        "SmallAutoField": "i16", "SmallIntegerField": "i16", "PositiveSmallIntegerField": "i16",
+        "CharField": "String", "TextField": "String", "FileField": "String", "ImageField": "String",
+        "EmailField": "String", "URLField": "String", "SlugField": "String",
+        "BooleanField": "bool", "FloatField": "f64", "BinaryField": "Vec<u8>",
+        # the plain crates' types, through the support crate
+        **{name: f"django_orm_bridge::types::{rust}" for name, rust in (
+            ("DecimalField", "Decimal"), ("DateTimeField", "DateTime"), ("DateField", "Date"),
+            ("TimeField", "Time"), ("UUIDField", "Uuid"), ("JSONField", "Json"),
+            ("GenericIPAddressField", "IpNetwork"))},
+    }
+    for name, rust_type in expected.items():
+        assert rust(f"django.db.models.{name}") == rust_type, name
+    for name in ("GeometryField", "PointField", "PolygonField", "MultiPolygonField"):
+        assert rust(f"django.contrib.gis.db.models.{name}", db_type="geometry(POINT,4326)") == \
+            "django_orm_bridge::Geometry"
+    assert t.rust_type(field(desc, "shop.Shop", "meta")) == "django_orm_bridge::types::Json"
+
+
+def test_relations_take_the_type_of_the_column_they_point_to(desc, t):
+    assert t.rust_type(field(desc, "shop.Category", "parent_id")) == "Option<String>"   # CharField pk
+    assert t.rust_type(field(desc, "shop.Shop", "owner_id")) == "Option<i32>"          # one-to-one, auth AutoField
+    assert t.rust_type(field(desc, "shop.Tagged", "content_type_id")) == "i32"
+
+
+def test_unmapped_relation_target_names_the_target_class(t):
+    f = {"class": "django.db.models.ForeignKey", "target_class": "django.db.models.DurationField",
+         "null": False, "model": "x.Y", "name": "other_id"}
+    with pytest.raises(UnmappedField, match=r"^x\.Y\.other_id: no rust type for django.db.models.DurationField;"):
+        t.rust_type(f)
+
+
+def test_project_entries_follow_the_mro(settings, t):
+    settings.ORM_BRIDGE = {"TYPES": {"rust": {
+        "django.db.models.DurationField": {"rust": "i64", "attrs": ['column_type = "BigInteger"'], "sample": "7"},
+    }}}
+    f = {"class": f"{__name__}.MyDuration", "null": True, "model": "x.Y", "name": "d", "column": "d", "pk": False}
+    assert t.rust_type(f) == "Option<i64>"
+    assert t.column_attrs(f) == ['column_type = "BigInteger"']
+    assert t.sample(f, 3) == "Some(7)"
+
+
+def test_project_entries_win_over_built_in_ones(settings, t):
+    settings.ORM_BRIDGE = {"TYPES": {"rust": {
+        "django.db.models.CharField": {"rust": "MyText", "attrs": [], "sample": "MyText::default()"},
+    }}}
+    # URLField's own class has no entry; its base CharField has a project one
+    assert t.rust_type({"class": "django.db.models.URLField", "null": False}) == "MyText"
+
+
+def test_incomplete_project_entry_stops(settings, t):
+    settings.ORM_BRIDGE = {"TYPES": {"rust": {"django.db.models.DurationField": {"rust": "i64"}}}}
+    with pytest.raises(TargetError, match=r"ORM_BRIDGE\['TYPES'\]\['rust'\]\['django.db.models.DurationField'\] "
+                                          r"needs the keys 'rust', 'attrs' and 'sample'"):
+        t.rust_type({"class": "django.db.models.DurationField", "null": False})
+
+
+def test_geography_columns_take_the_geometry_type_cast_as_geography(t):
+    f = {"class": "django.contrib.gis.db.models.PointField", "db_type": "geography(POINT,4326)",
+         "null": False, "model": "x.Y", "name": "where", "column": "where", "pk": False}
+    assert t.rust_type(f) == "django_orm_bridge::Geometry"
+    assert t.column_attrs(f) == ['column_type = "custom(\\"geography\\")"', 'select_as = "bytea"',
+                                 'save_as = "geography"']
+
+
+@pytest.mark.parametrize("db_type", ["geometry(POINTZ,4326)", "geography(POLYGONM,4326)", "geometry(POINTZM,4326)"])
+def test_columns_with_more_than_two_dimensions_stop(t, db_type):
+    f = {"class": "django.contrib.gis.db.models.PointField", "db_type": db_type, "null": False, "model": "x.Y",
+         "name": "where"}
+    with pytest.raises(TargetError, match=rf"^x\.Y\.where: {re.escape(db_type)} columns are not supported; "
+                                          r"django_orm_bridge::Geometry holds 2D geometries only$"):
+        t.rust_type(f)
+
+
+def test_other_spatial_columns_stop(t):
+    f = {"class": "django.contrib.gis.db.models.GeometryField", "db_type": "raster", "null": False, "model": "x.Y",
+         "name": "r"}
+    with pytest.raises(TargetError, match=r"^x\.Y\.r: raster columns are not supported; only geometry\(<type>,<srid>\) "
+                                          r"and geography\(<type>,<srid>\)$"):
+        t.rust_type(f)
+
+
+def test_column_attrs(desc, t):
+    assert t.column_attrs(field(desc, "shop.Shop", "id")) == ["primary_key"]
+    assert t.column_attrs(field(desc, "shop.Category", "slug")) == ["primary_key", "auto_increment = false"]
+    assert t.column_attrs(field(desc, "shop.Shop", "name")) == []
+    assert t.column_attrs(field(desc, "shop.Shop", "logo_url")) == ['column_name = "logoUrl"']
+    assert t.column_attrs(field(desc, "shop.Shop", "location")) == [
+        'column_type = "custom(\\"geometry\\")"', 'select_as = "bytea"', 'save_as = "geometry"']
+
+
+# The Rust reference's keyword table (2024 edition): strict, then reserved.
+STRICT = """as break const continue crate else enum extern false fn for if impl in let loop match mod move
+            mut pub ref return self Self static struct super trait true type unsafe use where while
+            async await dyn""".split()
+RESERVED = "abstract become box do final macro override priv typeof unsized virtual yield try gen".split()
+
+
+def test_a_key_whose_class_cannot_be_imported_stops(settings, t):
+    settings.ORM_BRIDGE = {"TYPES": {"rust": {"nowhere.Key": {"rust": "i64", "attrs": [], "sample": "1"}}}}
+    f = {"class": "nowhere.Key", "null": False, "model": "x.Y", "name": "id", "column": "id", "pk": True}
+    with pytest.raises(TargetError, match=r"^x\.Y\.id: cannot import nowhere\.Key to tell whether the key is generated"):
+        t.column_attrs(f)
+
+
+def test_rust_names(t):
+    assert t.rust_name("title") == "title"
+    assert t.rust_name("mod") == "r#mod"
+    for keyword in STRICT + RESERVED:
+        if keyword not in ("self", "Self", "super", "crate"):
+            assert t.rust_name(keyword) == f"r#{keyword}", keyword
+    assert t.rust_name("union") == "union"    # a weak keyword is an identifier
+    for name in ("self", "Self", "super", "crate"):
+        with pytest.raises(TargetError, match=rf"^shop\.Shop\.{name}: no rust name for '{name}'; rename the field"):
+            t.rust_name(name, "shop.Shop")
+
+
+def test_samples(desc, t):
+    def sample(label, name, n=1):
+        return t.sample(field(desc, label, name), n)
+
+    assert sample("shop.Shop", "name") == '"1".to_string()'
+    assert sample("shop.Shop", "type", 2) == 'Some("2".to_string())'
+    assert sample("shop.Shop", "location", 2) == "django_orm_bridge::Geometry::point(2.0, 2.5, 4326)"
+    assert sample("shop.Shop", "last_ip", 1) == 'Some("10.0.0.2".parse::<IpNetwork>().unwrap())'
+    assert sample("shop.Shop", "meta") == "serde_json::json!({})"
+    assert sample("shop.Shop", "opened", 3) == \
+        'django_orm_bridge::types::DateTime::parse_from_rfc3339("2000-01-04T00:00:00+00:00").unwrap()'
+    assert sample("shop.Product", "price_cents", 4) == "4"
+    assert sample("shop.Product", "shop_id", 4) == "4"
+    assert sample("shop.Category", "parent_id", 4) == 'Some("4".to_string())'
+    assert sample("shop.Category", "slug", 4) == '"4".to_string()'
+
+
+def test_samples_of_every_built_in_type(t):
+    def sample(cls, n, **extra):
+        return t.sample({"class": cls, "null": False, "model": "x.Y", "name": "f", "max_length": None, **extra}, n)
+
+    assert sample("django.db.models.BooleanField", 0) == "false"
+    assert sample("django.db.models.BooleanField", 1) == "true"
+    assert sample("django.db.models.FloatField", 2) == "2.5"
+    assert sample("django.db.models.DecimalField", 7, db_type="numeric(5, 2)") == "Decimal::new(7, 2)"
+    assert sample("django.db.models.DateField", 31) == "Date::from_ymd_opt(2000, 2, 1).unwrap()"
+    assert sample("django.db.models.TimeField", 3661) == "Time::from_hms_opt(1, 1, 1).unwrap()"
+    assert sample("django.db.models.UUIDField", 5) == "Uuid::from_u128(5)"
+    assert sample("django.db.models.BinaryField", 5) == "5u64.to_be_bytes().to_vec()"
+    assert sample("django.db.models.SmallIntegerField", 5) == "5"
+
+
+def test_samples_are_distinct_and_respect_max_length(t):
+    def sample(n, max_length):
+        return t.sample({"class": "django.db.models.CharField", "null": False, "model": "x.Y", "name": "code",
+                         "max_length": max_length}, n)
+
+    assert sample(5, 2) == '"5".to_string()'
+    assert sample(35, 1) == '"z".to_string()'           # base 36: one character holds 36 values
+    assert len({sample(n, 2) for n in range(200)}) == 200
+    with pytest.raises(TargetError, match=r"^x\.Y\.code: no sample 36 fits max_length 1"):
+        sample(36, 1)
+
+
+def test_samples_that_stop(t):
+    assert t.sample({"class": "django.contrib.gis.db.models.PolygonField", "db_type": "geometry(POLYGON,4326)",
+                     "null": False, "model": "x.Y", "name": "area"}, 1) == \
+        'django_orm_bridge::Geometry::from_wkt("POLYGON((1 1, 2 1, 2 2, 1 1))", 4326).unwrap()'
+    with pytest.raises(TargetError, match=r"^x\.Y\.t: no sample 86400 fits a time of day"):
+        t.sample({"class": "django.db.models.TimeField", "null": False, "model": "x.Y", "name": "t"}, 86400)
+    with pytest.raises(TargetError, match=r"^x\.Y\.amount: cannot read the precision of numeric"):
+        t.sample({"class": "django.db.models.DecimalField", "db_type": "numeric",
+                  "null": False, "model": "x.Y", "name": "amount"}, 1)
+
+
+def test_the_base_target_does_not_render(t):
+    from django_orm_bridge.targets import Target
+
+    with pytest.raises(NotImplementedError):
+        Target().render({}, crate_name="x", bridge_crate="{}")
+
+
+# --- one struct: serde always, SeaORM by feature --------------------------------------------------
+
+
+@pytest.fixture
+def rendered(desc):
+    files = render(desc)
+    return {**files.once, **files.always}
+
+
+def test_model_derives_serde_always_and_seaorm_by_feature(rendered):
+    text = rendered["src/generated/shop/product.rs"]
+    assert "#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]" in text
+    assert '#[cfg_attr(feature = "seaorm", derive(sea_orm::DeriveEntityModel))]' in text
+    assert "use sea_orm::entity::prelude::*;" not in text.split("#[cfg(feature")[0]
+
+
+def test_keyword_field_keeps_its_django_name_in_json(rendered):
+    assert '#[serde(rename = "type")]\n    pub r#type' in rendered["src/generated/shapes/place.rs"]
+
+
+def test_no_field_type_comes_from_seaorm(rendered):
+    for path, text in rendered.items():
+        # the app modules (`mod.rs`) hold no model
+        if path.startswith("src/generated/") and path.endswith(".rs") and "pub struct Model" in text:
+            head = text.split("pub struct Model")[1].split("}")[0]
+            assert "DateTimeWithTimeZone" not in head and "sea_orm::prelude" not in head, path
+
+
+def test_cargo_features(rendered):
+    cargo = tomllib.loads(rendered["Cargo.toml"])
+    assert cargo["features"] == {"default": [], "seaorm": ["dep:sea-orm", "django_orm_bridge/seaorm"]}
+    assert cargo["dependencies"]["sea-orm"]["optional"] is True
+
+
+def test_the_only_dev_dependency_is_the_test_runtime(rendered):
+    assert list(tomllib.loads(rendered["Cargo.toml"])["dev-dependencies"]) == ["tokio"]
+
+
+def test_cargo_names_the_support_crate_without_features(rendered):
+    cargo = tomllib.loads(rendered["Cargo.toml"])
+    assert cargo["dependencies"]["django_orm_bridge"] == tomllib.loads(f"x = {BRIDGE}")["x"]
+    assert cargo["dependencies"]["serde"] == {"version": "1", "features": ["derive"]}
+
+
+def test_a_bridge_crate_with_features_is_kept_as_given(desc):
+    bridge = '{ path = "/x", features = ["seaorm"] }'
+    cargo = tomllib.loads(get_target("rust").render(desc, crate_name="x", bridge_crate=bridge).once["Cargo.toml"])
+    assert cargo["dependencies"]["django_orm_bridge"] == {"path": "/x", "features": ["seaorm"]}
+
+
+@pytest.mark.parametrize("bridge", [
+    "{ path = ", "path = 'x'", "1", "[1]", '{ path = "x" }\n[features]', '{ path = "x" }\nseaorm = []',
+    '{ path = "x" } # x\r', '{ path = "x" }\ny = 1', '{ path = "x", features = 5 }',
+    '{ path = "x", features = "seaorm" }',
+])
+def test_a_bridge_crate_that_is_not_one_toml_value_stops(desc, bridge):
+    with pytest.raises(TargetError, match=r"^--bridge-crate must be one line holding a TOML inline table or a "
+                                          r"version string"):
+        get_target("rust").render(desc, crate_name="x", bridge_crate=bridge)
+
+
+def test_a_bridge_crate_that_is_a_version_string(desc):
+    rendered = get_target("rust").render(desc, crate_name="x", bridge_crate='"0.1.0"')
+    assert tomllib.loads(rendered.once["Cargo.toml"])["dependencies"]["django_orm_bridge"] == "0.1.0"
+    assert rendered.warnings == []
+
+
+def test_the_command_rejects_a_bridge_crate_of_two_lines(tmp_path):
+    with pytest.raises(CommandError, match=r"^--bridge-crate must be one line"):
+        call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path),
+                     "--bridge-crate", '{ path = "x" }\n[workspace]')
+    assert not (tmp_path / "Cargo.toml").exists()
+
+
+def test_a_bridge_crate_that_enables_seaorm_warns(tmp_path, capsys):
+    call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path),
+                 "--bridge-crate", '{ path = "x", features = ["seaorm"] }')
+    err = capsys.readouterr().err
+    assert "warning: --bridge-crate enables the support crate's feature seaorm: the crate's default build is " \
+           "then not database-free" in err
+    call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path / "b"), "--bridge-crate", BRIDGE)
+    assert "warning" not in capsys.readouterr().err
+
+
+def test_seaorm_items_are_behind_the_feature(rendered):
+    text = rendered["src/generated/shop/product.rs"]
+    assert '#[cfg(feature = "seaorm")]\nuse sea_orm::entity::prelude::*;' in text
+    assert '#[cfg(feature = "seaorm")]\n#[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]\npub enum Relation' in text
+    for item in ("pub fn apply_write_defaults", "pub async fn insert_many", "pub fn update_many",
+                 "pub async fn delete_cascade", "pub(crate) fn collect", "async fn collect_unvisited",
+                 "impl Related<"):
+        assert f'#[cfg(feature = "seaorm")]\n{item}' in text, item
+    shop = rendered["src/generated/shop/shop.rs"]
+    assert '#[cfg(feature = "seaorm")]\npub fn product_count_expr()' in shop
+    # the shared members are plain
+    assert '#[cfg(feature = "seaorm")]\npub trait' not in shop and "pub trait ShopShared" in shop
+
+
+def test_field_attributes_go_through_cfg_attr(rendered):
+    text = rendered["src/generated/shop/shop.rs"]
+    assert '    #[cfg_attr(feature = "seaorm", sea_orm(primary_key))]\n    pub id: i64,\n' in text
+    assert ('    #[cfg_attr(\n        feature = "seaorm",\n        sea_orm(column_type = "custom(\\"geometry\\")", '
+            'select_as = "bytea", save_as = "geometry")\n    )]\n    pub location: django_orm_bridge::Geometry,\n') in text
+    assert ('    #[serde(with = "django_orm_bridge::serde_ip::option")]\n'
+            '    pub last_ip: Option<django_orm_bridge::types::IpNetwork>,\n') in text
+    assert "    pub opened: django_orm_bridge::types::DateTime,\n" in text
+
+
+def test_schema_version_is_plain(rendered):
+    text = rendered["src/schema_version.rs"]
+    assert "use django_orm_bridge::SchemaVersion;" in text
+    assert "cfg(" not in text
+
+
+def test_generated_tests_that_need_a_database_are_behind_the_feature(rendered):
+    for name in ("smoke", "parity"):
+        lines = rendered[f"tests/{name}.rs"].splitlines()
+        assert lines[0].startswith("// Generated by django_orm_bridge.")
+        assert lines[2] == '#![cfg(feature = "seaorm")]', name
+    assert "cfg(feature" not in rendered["tests/serde.rs"]
+
+
+def test_the_serde_test_reads_every_model(rendered, desc):
+    text = rendered["tests/serde.rs"]
+    assert text.startswith("// Generated by django_orm_bridge.")
+    for m in desc["models"]:
+        assert f'"{m["app"]}.{m["name"]}" => ' in text, m["name"]
+    assert '"shapes.Mod" => round_trip::<models::shapes::mod_::Model>(row, |_| Vec::new()),' in text
+    # the f64 fields' bits, compared with those Python held
+    assert ('"shapes.Reading" => round_trip::<models::shapes::reading::Model>(row, '
+            '|m| vec![("value", Some(m.value.to_bits())), ("maybe", m.maybe.map(f64::to_bits))]),') in text
+
+
+def test_the_custom_file_keeps_seaorm_behind_the_feature(rendered):
+    text = rendered["src/custom/shop/shop.rs"]
+    assert text.split("#[cfg(feature")[0].count("sea_orm") == 0
+
+
+def test_seaorm_is_still_a_target_name(desc):
+    assert get_target("seaorm") is get_target("rust")
+
+
+def test_project_types_under_seaorm_are_still_read(settings, t):
+    settings.ORM_BRIDGE = {"TYPES": {"seaorm": {"django.db.models.DurationField": {"rust": "i64", "attrs": [], "sample": "1"}}}}
+    assert t.rust_type({"class": "django.db.models.DurationField", "null": False}) == "i64"
+
+
+@pytest.mark.rust
+def test_a_crate_without_models_compiles(tmp_path, desc):
+    from django_orm_bridge.generate import write
+
+    rendered = render({**desc, "models": []})
+    assert "// the crate has no model" in rendered.always["tests/serde.rs"]
+    write(rendered, tmp_path)
+    for build in ((), ("--features", "seaorm")):
+        result = cargo(tmp_path, "clippy", "--all-targets", *build, "--", "-D", "warnings", bridge_path=REPO / "rust")
+        assert result.returncode == 0, result.stderr
+        assert "warning" not in result.stderr, result.stderr
+
+
+def test_every_datetime_and_time_field_writes_django_text(desc, rendered):
+    """chrono's own serde writes `Z` for UTC and three-digit fractions; Django writes `+00:00` and six."""
+    seen = 0
+    for m in desc["models"]:
+        text = rendered[f"src/generated/{_module_path(m)}.rs"]
+        for f in m["fields"]:
+            module = {"django.db.models.DateTimeField": "serde_datetime",
+                      "django.db.models.TimeField": "serde_time"}.get(f["class"])
+            if module is None:
+                continue
+            seen += 1
+            with_ = f"django_orm_bridge::{module}" + ("::option" if f["null"] else "")
+            name = get_target("rust").rust_name(f["name"])
+            assert re.search(rf'#\[serde\((rename = "[^"]*", )?with = "{with_}"\)\]\n    pub {re.escape(name)}: ', text), \
+                (m["name"], f["name"])
+    assert seen >= 6
+
+
+def _module_path(m) -> str:
+    from django_orm_bridge.targets.rust.crate import _module
+
+    label = f"{m['app']}.{m['name']}"
+    return f"{_module(m['app'], label).removeprefix('r#')}/{_module(m['name'], label).removeprefix('r#')}"
+
+
+def test_every_decimal_field_writes_text_at_its_scale(desc, rendered):
+    """rust_decimal's own serde follows the features other crates enable (`serde-with-float` writes
+    numbers): every decimal field names the support crate's text form, at the column's scale."""
+    seen = 0
+    for m in desc["models"]:
+        text = rendered[f"src/generated/{_module_path(m)}.rs"]
+        for f in m["fields"]:
+            if get_target("rust").rust_type({**f, "model": f"{m['app']}.{m['name']}"}).removeprefix("Option<") \
+                    .removesuffix(">") != "django_orm_bridge::types::Decimal":
+                continue
+            seen += 1
+            places = re.fullmatch(r"numeric\(\d+, ?(\d+)\)", f["db_type"])[1]
+            module = "django_orm_bridge::serde_decimal" + ("::option" if f["null"] else "")
+            name = get_target("rust").rust_name(f["name"])
+            assert (f'#[serde(serialize_with = "{module}::serialize::<{places}, _>", '
+                    f'deserialize_with = "{module}::deserialize")]\n    pub {name}: ') in text, (m["name"], f["name"])
+    assert seen >= 1
+
+
+def test_a_nullable_decimal_carries_it_too():
+    desc = describe()
+    defaults = next(m for m in desc["models"] if m["name"] == "Defaults")
+    price = next(f for f in defaults["fields"] if f["name"] == "price")
+    defaults["fields"].append({**price, "name": "maybe", "column": "maybe", "null": True,
+                               "db_type": "numeric(12, 3)"})
+    text = render(desc).always["src/generated/shapes/defaults.rs"]
+    assert ('#[serde(serialize_with = "django_orm_bridge::serde_decimal::option::serialize::<3, _>", '
+            'deserialize_with = "django_orm_bridge::serde_decimal::option::deserialize")]\n'
+            '    pub maybe: Option<django_orm_bridge::types::Decimal>,') in text
+
+
+@pytest.mark.parametrize(("serde_with", "expected"), [
+    ("my_crate::money", ['with = "my_crate::money"']),
+    (None, []),
+])
+def test_a_project_decimal_type_takes_its_own_serde_module(settings, t, serde_with, expected):
+    entry = {"rust": "django_orm_bridge::types::Decimal", "attrs": [], "sample": "Default::default()"}
+    if serde_with:
+        entry["serde_with"] = serde_with
+    settings.ORM_BRIDGE = {"TYPES": {"rust": {"django.db.models.DecimalField": entry}}}
+    # a db_type the built-in helper could not read the scale of: not needed here
+    f = {"class": "django.db.models.DecimalField", "null": False, "model": "x.Y", "name": "price",
+         "db_type": "money"}
+    from django_orm_bridge.targets.rust.types import serde_attrs
+
+    assert serde_attrs(f, "price") == expected

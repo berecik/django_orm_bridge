@@ -7,8 +7,8 @@ import pytest
 from django_orm_bridge.export import describe
 from django_orm_bridge.generate import write
 from django_orm_bridge.targets import TargetError, get_target
-from django_orm_bridge.targets.seaorm.writes import _shown, constant
-from tests.helpers import REPO, cargo, field, model, relation, render, write_native_members
+from django_orm_bridge.targets.rust.writes import _shown, constant
+from tests.helpers import REPO, SEAORM, cargo, field, model, relation, render, write_native_members
 
 
 def test_a_string_default_is_one_rust_literal(crate):
@@ -39,10 +39,10 @@ def test_a_model_without_write_defaults():
 
 def test_the_custom_scaffold_applies_the_write_defaults(crate):
     src = (crate / "src/custom/shop/shop.rs").read_text()
-    assert "use super::{ActiveModel, Model, ShopShared, apply_write_defaults};" in src
-    assert ("#[async_trait]\nimpl ActiveModelBehavior for ActiveModel {\n"
-            "    async fn before_save<C: ConnectionTrait>(mut self, _db: &C, insert: bool) -> Result<Self, DbErr> {\n"
-            "        apply_write_defaults(&mut self, insert);\n        Ok(self)\n    }\n}\n") in src
+    assert ("impl sea_orm::ActiveModelBehavior for super::ActiveModel {\n"
+            "    async fn before_save<C: sea_orm::ConnectionTrait>(mut self, _db: &C, insert: bool) "
+            "-> Result<Self, sea_orm::DbErr> {\n"
+            "        super::apply_write_defaults(&mut self, insert);\n        Ok(self)\n    }\n}\n") in src
 
 
 def with_more_defaults():
@@ -102,7 +102,7 @@ def test_defaults_without_a_rust_value_are_comments():
         "// default b'\\x00\\n' has no Rust value: set this column yourself (blob)",
         "// default <a functools.partial> is Python-only: set this column yourself (part)",
         # a naive datetime's instant depends on Django's TIME_ZONE
-        "// default datetime '2000-01-01T00:00:00' has no Rust value of DateTimeWithTimeZone: "
+        "// default datetime '2000-01-01T00:00:00' has no Rust value of django_orm_bridge::types::DateTime: "
         "set this column yourself (naive)",
         # Django would transform a point of another SRID into the column's
         "// default point {'x': 1.0, 'y': 2.0, 'srid': 3857} has no Rust value of django_orm_bridge::Geometry: "
@@ -119,7 +119,7 @@ def test_defaults_without_a_rust_value_are_comments():
 def test_more_defaults_compile(tmp_path):
     write(render(with_more_defaults()), tmp_path)
     write_native_members(tmp_path)
-    result = cargo(tmp_path, "clippy", "--all-targets", "--", "-D", "warnings", bridge_path=REPO / "rust")
+    result = cargo(tmp_path, "clippy", "--all-targets", *SEAORM, "--", "-D", "warnings", bridge_path=REPO / "rust")
     assert result.returncode == 0, result.stderr
     assert "warning" not in result.stderr, result.stderr
 
@@ -148,7 +148,7 @@ def test_a_relation_to_a_model_that_is_not_exported_stops():
     desc = describe()
     relation(desc, "shop.Product", "shop")["to"] = "shop.Gone"
     with pytest.raises(TargetError, match=r"^shop\.Product\.shop points to shop\.Gone, which is not exported$"):
-        get_target("seaorm").render(desc, crate_name="x", bridge_crate="{}")
+        get_target("rust").render(desc, crate_name="x", bridge_crate="{}")
 
 
 def with_other_on_deletes():
@@ -194,7 +194,7 @@ def test_other_on_deletes():
 def test_other_on_deletes_compile(tmp_path):
     write(render(with_other_on_deletes()), tmp_path)
     write_native_members(tmp_path)
-    result = cargo(tmp_path, "clippy", "--all-targets", "--", "-D", "warnings", bridge_path=REPO / "rust")
+    result = cargo(tmp_path, "clippy", "--all-targets", *SEAORM, "--", "-D", "warnings", bridge_path=REPO / "rust")
     assert result.returncode == 0, result.stderr
     assert "warning" not in result.stderr, result.stderr
 
@@ -244,7 +244,7 @@ def test_constant_defaults(cls, null, value, rust):
     ("django.db.models.TimeField", False, "time", "01:02:03", "Time::from_hms_micro_opt(1, 2, 3, 0).unwrap()"),
     ("django.db.models.TimeField", False, "time", "01:02:03+01:00", None),
     ("django.db.models.DateTimeField", False, "datetime", "2000-01-03T04:05:06.000007+02:00",
-     'DateTimeWithTimeZone::parse_from_rfc3339("2000-01-03T04:05:06.000007+02:00").unwrap()'),
+     'django_orm_bridge::types::DateTime::parse_from_rfc3339("2000-01-03T04:05:06.000007+02:00").unwrap()'),
     ("django.db.models.DateTimeField", False, "datetime", "2000-01-03T04:05:06+00:00:30", None),
     ("django.db.models.DateTimeField", False, "datetime", "2000-01-03T04:05:06", None),
     ("django.contrib.gis.db.models.PointField", True, "point", {"x": -0.5, "y": 1e+20, "srid": 4326},

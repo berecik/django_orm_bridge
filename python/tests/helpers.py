@@ -57,11 +57,24 @@ def add_to_impl(path, item):
     path.write_text(found)
 
 
-def cargo(crate, *args, bridge_path, env=None):
-    """Run cargo in a generated crate; all generated crates share one target directory."""
+# Cargo's arguments for the build of a generated crate with SeaORM.
+SEAORM = ("--features", "seaorm")
+
+
+# What the generated tests read from the environment: a Cargo run gets only those it is given, so a
+# developer's own settings never change what a test runs.
+TEST_ENVIRONMENT = ("DATABASE_URL", "BRIDGE_PARITY_FILE", "BRIDGE_ROWS_FILE", "BRIDGE_MEDIA_URL",
+                    "BRIDGE_EXPRESSIONS_FILE")
+
+
+def cargo(crate, *args, bridge_path, env=None, merged=False):
+    """Run cargo in a generated crate; all generated crates share one target directory. With
+    `merged`, stderr goes into stdout, in the order Cargo and the tests write them."""
     assert f'path = "{bridge_path}"' in (crate / "Cargo.toml").read_text(), "the crate must use this support crate"
-    env = {**os.environ, **(env or {}), "CARGO_TARGET_DIR": str(REPO / "target" / "generated")}
-    return subprocess.run(["cargo", *args], cwd=crate, env=env, capture_output=True, text=True)
+    inherited = {k: v for k, v in os.environ.items() if k not in TEST_ENVIRONMENT}
+    env = {**inherited, **(env or {}), "CARGO_TARGET_DIR": str(REPO / "target" / "generated")}
+    return subprocess.run(["cargo", *args], cwd=crate, env=env, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merged else subprocess.PIPE)
 
 
 BRIDGE = f'{{ path = "{REPO / "rust"}" }}'
@@ -69,11 +82,11 @@ BRIDGE = f'{{ path = "{REPO / "rust"}" }}'
 
 def generate(out, *args):
     """Generate the example project's crate into `out`, on this support crate."""
-    call_command("orm_bridge", "generate", "--target", "seaorm", "--out", str(out), "--bridge-crate", BRIDGE, *args)
+    call_command("orm_bridge", "generate", "--target", "rust", "--out", str(out), "--bridge-crate", BRIDGE, *args)
 
 
 def render(desc):
-    return get_target("seaorm").render(desc, crate_name="django_models", bridge_crate=BRIDGE)
+    return get_target("rust").render(desc, crate_name="django_models", bridge_crate=BRIDGE)
 
 
 def write_native_members(crate, shop="fn score(&self) -> f64 { 1.0 }"):
