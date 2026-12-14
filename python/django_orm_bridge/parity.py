@@ -2,7 +2,8 @@
 
 A generated crate's parity test computes the same members in Rust on the same rows and compares;
 this writes what it compares with. Each entry is `{"model", "pk", "member", "value"}`, or
-`{"model", "pk", "member", "error"}` (the exception's class) when the member raised on that row.
+`{"model", "pk", "member", "error"}` (the exception's class) when the member raised one of the
+`ACCEPTED` exceptions on that row; any other exception stops.
 """
 
 import inspect
@@ -13,6 +14,12 @@ import uuid
 from django.apps import apps
 
 from .export import describe
+
+
+# What the translated subset can raise where Rust gives another result instead (see the README's
+# differences from Django): `/`, `//` and `%` by zero, and an integer too large for a float in
+# float arithmetic. Not comparing such a row is an accepted difference; anything else is a bug.
+ACCEPTED = (ZeroDivisionError, OverflowError)
 
 
 class ParityError(Exception):
@@ -29,8 +36,13 @@ def _json(value, where: str):
     raise ParityError(f"{where} is not None, a bool, an int, a float or a str")
 
 
-def _key(pk):
-    return str(pk) if isinstance(pk, uuid.UUID) else pk
+def _key(pk, label: str):
+    """A primary key as JSON: an int, a str, or a UUID as its text, as the parity test reads them."""
+    if isinstance(pk, uuid.UUID):
+        return str(pk)
+    if isinstance(pk, (int, str)) and not isinstance(pk, bool):
+        return pk
+    raise ParityError(f"{label}: the primary key {pk!r} has no JSON form; the parity test cannot compare {label}")
 
 
 def _read(row, name: str):
@@ -49,11 +61,13 @@ def entries(using: str = "default") -> list[dict]:
         model = apps.get_model(label)
         for row in model._base_manager.using(using).order_by("pk"):
             for name in members:
-                entry = {"model": label, "pk": _key(row.pk), "member": name}
+                entry = {"model": label, "pk": _key(row.pk, label), "member": name}
                 try:
                     value = _read(row, name)
-                except Exception as error:   # a member that raises on this row: Rust does not compare it
+                except ACCEPTED as error:   # Rust does not compare this row
                     entry["error"] = type(error).__name__
+                except Exception as error:
+                    raise ParityError(f"{label} pk {row.pk} {name}: raised {type(error).__name__}: {error}") from error
                 else:
                     entry["value"] = _json(value, f"{label}.{name}: the value {value!r} of the row {row.pk}")
                 found.append(entry)

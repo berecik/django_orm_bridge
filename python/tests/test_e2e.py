@@ -55,6 +55,12 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"parity: compared {len(entries) - 1} values, skipped 1 where Python raised" in result.stdout
 
+    # a file whose every entry raised in Python proves nothing: it fails
+    result = parity_run(crate, migrated_database, [{k: v for k, v in e.items() if k != "value"} | {"error": "X"}
+                                                   for e in entries[:2]], tmp_path)
+    assert result.returncode != 0
+    assert "parity: none of the 2 entries was compared" in result.stdout, result.stdout
+
     # a value Rust does not compute fails, naming it
     label = next(e for e in entries if e["member"] == "label")
     wrong = [{**e, "value": e["value"] + "!"} if e is label else e for e in entries]

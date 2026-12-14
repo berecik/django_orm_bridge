@@ -25,7 +25,8 @@ def blocks(entities: dict) -> tuple[list[str], list[str], list[str]]:
         pk = next(f for f in entity.desc["fields"] if f["name"] == entity.desc["pk"])
         rust = types.entry({**pk, "model": label}).rust
         if rust not in _KEYS:
-            comments.append(f"// {label} is not compared: no JSON form of its {rust} primary key.")
+            # `orm_bridge parity` refuses such a key too, so no entry names this model
+            comments.append(f"// {label} is not compared: its {rust} primary key has no JSON form.")
             continue
         names = ", ".join(types.rust_string(m) for m in members)
         table.append(f"    ({types.rust_string(label)}, &[{names}]),")

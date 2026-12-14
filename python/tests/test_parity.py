@@ -1,5 +1,6 @@
 """`manage.py orm_bridge parity`: the Python values of the generated shared members, row by row."""
 
+import datetime
 import json
 import tomllib
 
@@ -8,6 +9,7 @@ from django.core.management import CommandError, call_command
 
 from django_orm_bridge.export import describe
 from django_orm_bridge.generate import write
+from django_orm_bridge.parity import ParityError, _key
 from tests.conftest import make_product, make_shop
 from tests.example.shop.models import Product
 from tests.helpers import REPO, cargo, render, write_native_members
@@ -62,6 +64,31 @@ def test_a_member_that_raises_records_the_exception_class(tmp_path, monkeypatch)
         {"model": "shop.Product", "pk": product.pk, "member": "label", "value": "Thing (0.0)"},
         {"model": "shop.Product", "pk": product.pk, "member": "tier", "error": "ZeroDivisionError"},
     ]
+
+
+def test_an_overflow_is_recorded_too(tmp_path, monkeypatch):
+    product = make_product(make_shop())
+    replace(monkeypatch, "tier", lambda self: 10 ** 400 / 1)
+    assert [e for e in parity(tmp_path) if e["member"] == "tier"] == [
+        {"model": "shop.Product", "pk": product.pk, "member": "tier", "error": "OverflowError"}]
+
+
+def test_any_other_exception_stops(tmp_path, monkeypatch):
+    product = make_product(make_shop())
+
+    def tier(self):
+        raise KeyError("x")
+
+    replace(monkeypatch, "tier", tier)
+    with pytest.raises(CommandError, match=rf"^shop\.Product pk {product.pk} tier: raised KeyError: 'x'$"):
+        parity(tmp_path)
+
+
+@pytest.mark.parametrize("pk", [datetime.date(2020, 1, 1), True, b"k"])
+def test_a_key_without_a_json_form_stops(pk):
+    with pytest.raises(ParityError, match=r"^shop\.X: the primary key .* has no JSON form; "
+                                          r"the parity test cannot compare shop\.X$"):
+        _key(pk, "shop.X")
 
 
 @pytest.mark.parametrize(("value", "written"), [
