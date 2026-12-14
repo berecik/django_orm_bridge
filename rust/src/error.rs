@@ -6,6 +6,9 @@ pub enum BridgeError {
     /// Bytes read from the database are not a valid EWKB geometry.
     #[error("invalid EWKB geometry: {0}")]
     InvalidEwkb(#[from] geozero::error::GeozeroError),
+    /// Text given to `Geometry::from_wkt` is not a valid WKT geometry.
+    #[error("invalid WKT geometry: {0}")]
+    InvalidWkt(geozero::error::GeozeroError),
     /// A delete was refused, as Django refuses it: rows of `by` (`app.Model.field`, whose
     /// `on_delete` is `PROTECT` or `RESTRICT`) still point to the `model` rows being deleted.
     #[error("cannot delete {model}: {by} still points to it")]

@@ -1,3 +1,5 @@
+import re
+
 import pytest
 from django.core.management import CommandError
 from django.db import models
@@ -115,10 +117,28 @@ def test_incomplete_project_entry_stops(settings, t):
         t.rust_type({"class": "django.db.models.DurationField", "null": False})
 
 
-def test_geography_columns_stop(t):
+def test_geography_columns_take_the_geometry_type_cast_as_geography(t):
     f = {"class": "django.contrib.gis.db.models.PointField", "db_type": "geography(POINT,4326)",
-         "null": False, "model": "x.Y", "name": "where"}
-    with pytest.raises(TargetError, match=r"^x\.Y\.where: geography\(POINT,4326\) columns are not supported"):
+         "null": False, "model": "x.Y", "name": "where", "column": "where", "pk": False}
+    assert t.rust_type(f) == "django_orm_bridge::Geometry"
+    assert t.column_attrs(f) == ['column_type = "custom(\\"geography\\")"', 'select_as = "bytea"',
+                                 'save_as = "geography"']
+
+
+@pytest.mark.parametrize("db_type", ["geometry(POINTZ,4326)", "geography(POLYGONM,4326)", "geometry(POINTZM,4326)"])
+def test_columns_with_more_than_two_dimensions_stop(t, db_type):
+    f = {"class": "django.contrib.gis.db.models.PointField", "db_type": db_type, "null": False, "model": "x.Y",
+         "name": "where"}
+    with pytest.raises(TargetError, match=rf"^x\.Y\.where: {re.escape(db_type)} columns are not supported; "
+                                          r"django_orm_bridge::Geometry holds 2D geometries only$"):
+        t.rust_type(f)
+
+
+def test_other_spatial_columns_stop(t):
+    f = {"class": "django.contrib.gis.db.models.GeometryField", "db_type": "raster", "null": False, "model": "x.Y",
+         "name": "r"}
+    with pytest.raises(TargetError, match=r"^x\.Y\.r: raster columns are not supported; only geometry\(<type>,<srid>\) "
+                                          r"and geography\(<type>,<srid>\)$"):
         t.rust_type(f)
 
 
@@ -202,9 +222,9 @@ def test_samples_are_distinct_and_respect_max_length(t):
 
 
 def test_samples_that_stop(t):
-    with pytest.raises(TargetError, match=r"^x\.Y\.area: no sample for geometry\(POLYGON,4326\); only points"):
-        t.sample({"class": "django.contrib.gis.db.models.PolygonField", "db_type": "geometry(POLYGON,4326)",
-                  "null": False, "model": "x.Y", "name": "area"}, 1)
+    assert t.sample({"class": "django.contrib.gis.db.models.PolygonField", "db_type": "geometry(POLYGON,4326)",
+                     "null": False, "model": "x.Y", "name": "area"}, 1) == \
+        'django_orm_bridge::Geometry::from_wkt("POLYGON((1 1, 2 1, 2 2, 1 1))", 4326).unwrap()'
     with pytest.raises(TargetError, match=r"^x\.Y\.t: no sample 86400 fits a time of day"):
         t.sample({"class": "django.db.models.TimeField", "null": False, "model": "x.Y", "name": "t"}, 86400)
     with pytest.raises(TargetError, match=r"^x\.Y\.amount: cannot read the precision of numeric"):

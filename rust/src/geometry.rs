@@ -1,11 +1,13 @@
-//! A PostGIS `geometry` value usable as a SeaORM column type.
+//! A PostGIS `geometry` or `geography` value usable as a SeaORM column type.
 //!
 //! The value travels as EWKB bytes. A column of this type is declared as
-//! `#[sea_orm(column_type = "custom(\"geometry\")", select_as = "bytea", save_as = "geometry")]`:
-//! PostGIS casts the column to `bytea` (EWKB) on read and the bound `bytea` back to
-//! `geometry` on write.
+//! `#[sea_orm(column_type = "custom(\"geometry\")", select_as = "bytea", save_as = "geometry")]`
+//! (`geography` in place of `geometry` for a geography column): PostGIS casts the column to
+//! `bytea` (EWKB) on read and the bound `bytea` back to `geometry` or `geography` on write.
+//! Geometries are 2D: generated code refuses columns with a Z or M coordinate.
 
 use geozero::wkb::Ewkb;
+use geozero::wkt::Wkt;
 use geozero::{CoordDimensions, ToGeo, ToWkb};
 use sea_orm::sea_query::{ArrayType, ColumnType, Nullable, ValueType, ValueTypeErr};
 use sea_orm::{ColIdx, DbErr, QueryResult, TryGetError, TryGetable, Value};
@@ -29,6 +31,14 @@ impl Geometry {
             srid: Some(srid),
             geom: geo_types::Point::new(x, y).into(),
         }
+    }
+
+    /// A 2D geometry of any kind from its WKT, in the given spatial reference system.
+    pub fn from_wkt(wkt: &str, srid: i32) -> Result<Geometry, BridgeError> {
+        Ok(Geometry {
+            srid: Some(srid),
+            geom: Wkt(wkt).to_geo().map_err(BridgeError::InvalidWkt)?,
+        })
     }
 
     /// The x coordinate, when this geometry is a point.

@@ -111,19 +111,39 @@ def _ip(field, n):
     return f'"{ipaddress.IPv4Address("10.0.0.1") + n}".parse::<IpNetwork>().unwrap()'
 
 
-def _geometry_type(field) -> tuple[str, str]:
+def geometry_type(field) -> tuple[str, str, str]:
+    """The base (`geometry` or `geography`), the kind and the SRID of a spatial column. A column with
+    a Z or M coordinate stops: `Geometry` holds two dimensions, and would drop the others."""
     db_type = field.get("db_type") or ""
-    m = re.fullmatch(r"geometry\((\w+),(\d+)\)", db_type)
+    m = re.fullmatch(r"(geometry|geography)\((\w+),(\d+)\)", db_type)
     if m is None:
-        raise TargetError(f"{where(field)}: {db_type} columns are not supported; only geometry(<type>,<srid>)")
-    return m.group(1), m.group(2)
+        raise TargetError(f"{where(field)}: {db_type} columns are not supported; "
+                          "only geometry(<type>,<srid>) and geography(<type>,<srid>)")
+    if m.group(2) not in _GEOMETRY_KINDS:
+        raise TargetError(f"{where(field)}: {db_type} columns are not supported; django_orm_bridge::Geometry "
+                          "holds 2D geometries only")
+    return m.group(1), m.group(2), m.group(3)
+
+
+# A sample WKT per 2D kind, with `{a}` and `{b}` for two coordinates; a point is built directly.
+_GEOMETRY_KINDS = {
+    "POINT": None,
+    "GEOMETRY": None,
+    "LINESTRING": "LINESTRING({a} {a}, {b} {b})",
+    "POLYGON": "POLYGON(({a} {a}, {b} {a}, {b} {b}, {a} {a}))",
+    "MULTIPOINT": "MULTIPOINT(({a} {a}), ({b} {b}))",
+    "MULTILINESTRING": "MULTILINESTRING(({a} {a}, {b} {b}))",
+    "MULTIPOLYGON": "MULTIPOLYGON((({a} {a}, {b} {a}, {b} {b}, {a} {a})))",
+    "GEOMETRYCOLLECTION": "GEOMETRYCOLLECTION(POINT({a} {a}))",
+}
 
 
 def _geometry(field, n):
-    kind, srid = _geometry_type(field)
-    if kind not in ("POINT", "GEOMETRY"):
-        raise TargetError(f"{where(field)}: no sample for {field['db_type']}; only points")
-    return f"django_orm_bridge::Geometry::point({n}.0, {n}.5, {srid})"
+    _, kind, srid = geometry_type(field)
+    wkt = _GEOMETRY_KINDS[kind]
+    if wkt is None:
+        return f"django_orm_bridge::Geometry::point({n}.0, {n}.5, {srid})"
+    return f"django_orm_bridge::Geometry::from_wkt({rust_string(wkt.format(a=n, b=n + 1))}, {srid}).unwrap()"
 
 
 # --- the map ------------------------------------------------------------------------------------
@@ -140,7 +160,10 @@ def _fixed(text):
     return lambda field, n: text
 
 
+GEOMETRY_RUST = "django_orm_bridge::Geometry"
+# PostGIS casts both `geometry` and `geography` to and from EWKB `bytea`.
 GEOMETRY_ATTRS = ('column_type = "custom(\\"geometry\\")"', 'select_as = "bytea"', 'save_as = "geometry"')
+GEOGRAPHY_ATTRS = ('column_type = "custom(\\"geography\\")"', 'select_as = "bytea"', 'save_as = "geography"')
 _RELATION = "relation"
 
 _M = "django.db.models."
@@ -162,7 +185,7 @@ _BUILT_IN = {
     _M + "JSONField": Entry("Json", (), _fixed("serde_json::json!({})")),
     _M + "BinaryField": Entry("Vec<u8>", (), lambda f, n: f"{n}u64.to_be_bytes().to_vec()"),
     _M + "GenericIPAddressField": Entry("IpNetwork", (), _ip),
-    _GEOMETRY: Entry("django_orm_bridge::Geometry", GEOMETRY_ATTRS, _geometry),
+    _GEOMETRY: Entry(GEOMETRY_RUST, GEOMETRY_ATTRS, _geometry),
     _M + "ForeignKey": _RELATION,
 }
 
@@ -200,8 +223,8 @@ def entry(field: dict) -> Entry:
         if not field.get("target_class"):
             raise TargetError(f"{where(field)}: the description does not say what the relation points to")
         return entry({**field, "class": field["target_class"], "target_class": None})
-    if name == _GEOMETRY:
-        _geometry_type(field)   # a geography column stops here
+    if name == _GEOMETRY and geometry_type(field)[0] == "geography":
+        return Entry(found.rust, GEOGRAPHY_ATTRS, found.sample)
     return found
 
 
