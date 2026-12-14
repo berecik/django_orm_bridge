@@ -3,9 +3,9 @@
 Code for other ORMs, generated from Django models. Today there is one target, `rust`: a crate
 with one struct per Django model, in two builds.
 
-- **Plain** (the default): the models as serialisable data (serde, in the JSON form below), their
-  `@shared` members, the SQL of their `@expression` members as constants, and the migrations they
-  were generated from. No database crate: it builds for `wasm32-unknown-unknown`, so the same
+- **Plain** (the default): the models as serialisable data (serde, in the JSON form below), each
+  with its interface trait, metadata and typed field handles, their `@shared` members, the SQL of
+  their `@expression` members as constants, and the migrations they were generated from. No database crate: it builds for `wasm32-unknown-unknown`, so the same
   models serve a browser or any other Rust that only reads and writes JSON.
 - **`seaorm`** (the crate's feature): the same structs are also
   [SeaORM](https://www.sea-ql.org/SeaORM/) entities, with relations, Django's write-time defaults,
@@ -93,7 +93,8 @@ A write reports what it keeps: `kept: src/custom/<app>/<model>.rs (its model is 
 Cargo.toml                    created once, yours
 src/lib.rs                    generated: <app>::<model> re-exports, SCHEMA_VERSION
 src/schema_version.rs         generated: the migrations the crate was made from
-src/generated/<app>/<model>.rs  generated: Model, members; with seaorm relations, writes, deletes
+src/generated/<app>/<model>.rs  generated: Model, its interface, metadata, field handles, members;
+                              with seaorm relations, writes, deletes
 src/custom/mod.rs             created once, yours: declare your own modules here
 src/custom/<app>/<model>.rs   created once, yours: the custom file of each model
 tests/serde.rs                generated: every row's JSON read as its model and written back
@@ -121,7 +122,8 @@ pub struct Model {
 The generated `Cargo.toml` has `[features] default = []` and
 `seaorm = ["dep:sea-orm", "django_orm_bridge/seaorm"]`, with `sea-orm` optional: the default build
 has no SeaORM, SQLx or Tokio. Everything that names SeaORM (the relations, `Related`, the write
-and delete functions, `<name>_expr()`) is behind `#[cfg(feature = "seaorm")]`; the shared members
+and delete functions, `<name>_expr()`) is behind `#[cfg(feature = "seaorm")]`; the interface
+(`<Model>Like`), the metadata (`BridgeModel`) and the handles (`fields`), the shared members
 (`<Model>Shared`, `Generated`), the `<NAME>_SQL` constants and `SCHEMA_VERSION` are plain. Its one
 dev-dependency, `tokio` (the runtime of the smoke and parity tests), is built by a plain
 `cargo test` as well, as Cargo has no optional dev-dependencies; a library build, the WASM one
@@ -206,11 +208,65 @@ impl sea_orm::ActiveModelBehavior for super::ActiveModel {
 
 - **Override a shared member** by writing it in the `impl <Model>Shared for Model` block, e.g.
   `fn tier(&self) -> String { "mine".into() }`. The generated body stays reachable as
-  `super::Generated(self).tier()`.
+  `super::Generated(self).tier()`. The override is `Model`'s only: another implementation of the
+  interface (below) keeps the generated body unless its own impl overrides it.
 - **Write a native member** (`rust="native"`, below) in the same block: the trait requires it.
 - **Add your own write logic** to `before_save` (or other `ActiveModelBehavior` hooks), keeping the
   `super::apply_write_defaults(&mut self, insert);` call, and anything else that names SeaORM under
   `#[cfg(feature = "seaorm")]`, so the plain build still builds.
+
+### The interface of a model, its metadata and field handles
+
+Next to `Model`, each generated file has three plain items (no feature, WASM included).
+
+**The interface trait `<Model>Like`**: one accessor per field, named as the struct's field
+(`r#type` for a keyword), returning a copy of a `Copy` value (integers, floats, bools, decimals,
+datetimes, dates, times, UUIDs, addresses), `&str` for text, `&[u8]` for bytes and a borrow of
+anything else (`&Geometry`, `&Json`), each in an `Option` when the field is nullable. `Model`
+implements it. The generated bodies of the `@shared` members are the default methods of
+`<Model>Shared: <Model>Like`, written against the accessors (`self.title()`, not `self.title`),
+so they run on **any** implementation of the interface: a remote handle, a cached row, a test
+double. There is no blanket implementation; each type opts in with its own impl, where it may
+override members for itself (as the custom file does for `Model`) and must write the native ones:
+
+```rust
+use models::shop::product::{ProductLike, ProductShared};
+
+struct ProductRow(serde_json::Value);    // a row held otherwise
+
+impl ProductLike for ProductRow {
+    fn id(&self) -> i64 { self.0["id"].as_i64().unwrap() }
+    fn shop_id(&self) -> i64 { self.0["shop_id"].as_i64().unwrap() }
+    fn title(&self) -> &str { self.0["title"].as_str().unwrap() }
+    fn price_cents(&self) -> i32 { self.0["price_cents"].as_i64().unwrap() as i32 }
+    fn note(&self) -> Option<&str> { self.0["note"].as_str() }
+}
+
+impl ProductShared for ProductRow {}     // the generated members, as on Model
+
+// ProductRow(json).label() runs the code of model.label(), with another `self`
+```
+
+`Generated(x)` gives the generated body of a member on any implementation `x`, whatever that
+implementation overrides (`Generated(&row).tier()`); it is `Generated<'_, Model>` when not named,
+as in 0.2. A native member written in the custom file may read `Model`'s fields directly or
+through the accessors; one that should run on other implementations too uses the accessors.
+
+**The metadata**: `Model` implements `django_orm_bridge::BridgeModel`: `LABEL`
+(`"shop.Product"`), `TABLE`, `PK` (the key's field name), `FIELDS` (each field's name, column,
+`FieldKind` and nullability, in the struct's order), `RELATIONS` (each forward, reverse and
+many-to-many relation: its kind, target label, the fields and columns it matches, and for a
+many-to-many the through table and its two columns), `type Pk` and `fn pk(&self)`. `FieldKind`
+follows the table of the JSON form above (`Decimal { scale }`, `Geometry { geography, srid }`;
+`Other` for a class the project maps itself).
+
+**The field handles**: the module `fields` has a `Field<Model, T>` per field, `T` the struct
+field's type (`fields::TITLE: Field<Model, String>`, `fields::NOTE: Field<Model, Option<String>>`),
+and a `Rel<Model, Target>` per relation (`product::fields::SHOP: Rel<product::Model,
+shop::Model>`, `shop::fields::PRODUCTS`, `shop::fields::CATEGORIES`). Their names are the Django
+names in upper snake case (`logoUrl` is `LOGO_URL`, `type` is `TYPE`); a name already taken gets
+`_` appended, fields first, so a relation yields to a field. A handle is `Copy`, holds the name
+only and gives its metadata with `.meta()`; queries are built from them.
 
 ## Upgrading from 0.1
 
@@ -390,7 +446,9 @@ An expression that does not compile stops the export:
 `<Model>Shared` requires them and you write them in the custom file. A native shared member is
 `fn <name>(&self) -> <type>`; a native expression is `fn <name>_expr() -> SimpleExpr` (no
 `self`), declared and written under `#[cfg(feature = "seaorm")]`, and the generated file still
-exposes the free function `<name>_expr()`, so callers use one spelling either way. A native expression whose SQL does not compile is accepted.
+exposes the free function `<name>_expr()`, so callers use one spelling either way. Every type
+that implements `<Model>Shared` writes the native members in its own impl (see "The interface of
+a model"). A native expression whose SQL does not compile is accepted.
 
 ## Types and settings
 

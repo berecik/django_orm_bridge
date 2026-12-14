@@ -14,7 +14,7 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
 {{ columns }}
 }
-{% for item in shared %}
+{% for item in plain %}
 {{ item }}
 {% endfor %}
 // With the `seaorm` feature: the entity's relations, and the writes and deletes as Django does them.

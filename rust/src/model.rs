@@ -1,0 +1,226 @@
+//! What a generated model says about itself, with no database: its label, table, key, fields and
+//! relations ([`BridgeModel`]), and typed handles naming one of its fields ([`Field`]) or
+//! relations ([`Rel`]), from which queries are built. Plain: no SQL is assumed, so all of it runs
+//! in WebAssembly and over rows held in memory.
+
+use std::fmt;
+use std::marker::PhantomData;
+
+/// A Django model as the generator writes it: one `Model` struct per model, in its JSON form
+/// (serde), with its metadata as constants.
+pub trait BridgeModel:
+    Clone + Send + Sync + serde::Serialize + serde::de::DeserializeOwned + 'static
+{
+    /// The Rust type of the primary key.
+    type Pk: Clone + Send + Sync + serde::Serialize + serde::de::DeserializeOwned;
+    /// The Django label, `"places.Place"`.
+    const LABEL: &'static str;
+    /// The table, `"places_place"`.
+    const TABLE: &'static str;
+    /// The name of the primary key's field (its `attname`, as in [`Self::FIELDS`]).
+    const PK: &'static str;
+    /// The model's own columns, in the order of the struct (Django's field order).
+    const FIELDS: &'static [FieldMeta];
+    /// Every way the model reaches another one: forward, reverse and many-to-many relations.
+    const RELATIONS: &'static [RelationMeta];
+
+    /// The value of the primary key of this row.
+    fn pk(&self) -> Self::Pk;
+
+    /// The field named `name` (an `attname`: `shop_id`, not `shop`).
+    fn field_meta(name: &str) -> Option<&'static FieldMeta> {
+        Self::FIELDS.iter().find(|f| f.name == name)
+    }
+
+    /// The relation named `name`.
+    fn relation_meta(name: &str) -> Option<&'static RelationMeta> {
+        Self::RELATIONS.iter().find(|r| r.name == name)
+    }
+}
+
+/// What a column holds, as the JSON form of a model writes it (see the README's table).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FieldKind {
+    /// Every integer field and an automatic key: a JSON number.
+    Int,
+    /// `FloatField`: a JSON number.
+    Float,
+    /// `BooleanField`.
+    Bool,
+    /// `CharField`, `TextField` and their subclasses (`SlugField`, `EmailField`, `URLField`...).
+    Text,
+    /// `DecimalField`: a string with `scale` digits after the point.
+    Decimal { scale: u32 },
+    /// `DateTimeField`: ISO 8601 with an offset.
+    DateTime,
+    /// `DateField`.
+    Date,
+    /// `TimeField`.
+    Time,
+    /// `UUIDField`: a string.
+    Uuid,
+    /// `JSONField`: the value itself.
+    Json,
+    /// `BinaryField`: an array of bytes.
+    Bytes,
+    /// A geometry, `{"srid", "wkt"}`: on a `geography` column (distances on the earth) or a
+    /// `geometry` one (distances in the SRID's units).
+    Geometry { geography: bool, srid: i32 },
+    /// `GenericIPAddressField`: the address as text.
+    Ip,
+    /// `FileField`, `ImageField`: the stored name.
+    File,
+    /// A field class mapped by the project (`ORM_BRIDGE['TYPES']`) that is none of the above.
+    Other,
+}
+
+/// One column of a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FieldMeta {
+    /// The field's `attname`: the key of the JSON form and the name of the struct field.
+    pub name: &'static str,
+    /// The database column.
+    pub column: &'static str,
+    /// What it holds; a foreign key's column holds what the field it points to holds.
+    pub kind: FieldKind,
+    /// Whether it may be `null`.
+    pub nullable: bool,
+}
+
+/// How a relation reaches the other model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RelationKind {
+    /// A `ForeignKey` of this model: one row of the target, or none when the column is null.
+    ForeignKey,
+    /// A `OneToOneField` of this model.
+    OneToOne,
+    /// A `ForeignKey` of the target pointing here: any number of the target's rows.
+    Reverse,
+    /// A `OneToOneField` of the target pointing here: one row of the target or none.
+    ReverseOneToOne,
+    /// A `ManyToManyField`, from either side, through [`RelationMeta::through`].
+    ManyToMany,
+}
+
+/// One way a model reaches another. A row of the target is related when its `target_field`
+/// equals this row's `field` (for a many-to-many: through a row of the `through` table).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RelationMeta {
+    /// The name Django gives it on this model: `shop`, `products`, `categories`.
+    pub name: &'static str,
+    pub kind: RelationKind,
+    /// The label of the model it reaches.
+    pub target: &'static str,
+    /// This model's field (and its column) that the relation matches: the foreign key's own
+    /// column for a forward relation, the field pointed to for a reverse or many-to-many one.
+    pub field: &'static str,
+    pub column: &'static str,
+    /// The target's field (and its column) matched against `field`.
+    pub target_field: &'static str,
+    pub target_column: &'static str,
+    /// The through table of a many-to-many relation.
+    pub through: Option<Through>,
+}
+
+/// The table between the two sides of a many-to-many relation: its row links the row whose
+/// `field` equals its `source_field` to the target row whose `target_field` equals its own
+/// `target_field`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Through {
+    /// The label of the through model (`shop.Shop_categories`, or an explicit `through=` model).
+    pub label: &'static str,
+    pub table: &'static str,
+    /// The through model's column pointing to this side.
+    pub source_field: &'static str,
+    pub source_column: &'static str,
+    /// The through model's column pointing to the target.
+    pub target_field: &'static str,
+    pub target_column: &'static str,
+}
+
+/// A typed handle on a field of the model `M` whose Rust value type is `T` (the struct field's
+/// type, `Option<_>` for a nullable one): `place::fields::TITLE`. Free to copy; it holds the
+/// field's name only.
+pub struct Field<M, T> {
+    pub name: &'static str,
+    marker: PhantomData<fn() -> (M, T)>,
+}
+
+impl<M, T> Field<M, T> {
+    pub const fn new(name: &'static str) -> Self {
+        Field {
+            name,
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<M: BridgeModel, T> Field<M, T> {
+    /// The field's metadata. Panics when `M` does not describe a field of that name, which a
+    /// generated handle always does.
+    pub fn meta(&self) -> &'static FieldMeta {
+        M::field_meta(self.name)
+            .unwrap_or_else(|| panic!("{} has no field {}", M::LABEL, self.name))
+    }
+}
+
+/// A typed handle on a relation of the model `M` reaching the model `Target`:
+/// `place::fields::DESCRIPTIONS`.
+pub struct Rel<M, Target> {
+    pub name: &'static str,
+    marker: PhantomData<fn() -> (M, Target)>,
+}
+
+impl<M, Target> Rel<M, Target> {
+    pub const fn new(name: &'static str) -> Self {
+        Rel {
+            name,
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<M: BridgeModel, Target> Rel<M, Target> {
+    /// The relation's metadata. Panics when `M` does not describe a relation of that name,
+    /// which a generated handle always does.
+    pub fn meta(&self) -> &'static RelationMeta {
+        M::relation_meta(self.name)
+            .unwrap_or_else(|| panic!("{} has no relation {}", M::LABEL, self.name))
+    }
+}
+
+// Written by hand: a derive would ask `M` and `T` for the same traits.
+macro_rules! handle_impls {
+    ($handle:ident) => {
+        impl<M, T> Clone for $handle<M, T> {
+            fn clone(&self) -> Self {
+                *self
+            }
+        }
+
+        impl<M, T> Copy for $handle<M, T> {}
+
+        impl<M, T> PartialEq for $handle<M, T> {
+            fn eq(&self, other: &Self) -> bool {
+                self.name == other.name
+            }
+        }
+
+        impl<M, T> Eq for $handle<M, T> {}
+    };
+}
+
+handle_impls!(Field);
+handle_impls!(Rel);
+
+impl<M: BridgeModel, T> fmt::Debug for Field<M, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Field({}.{})", M::LABEL, self.name)
+    }
+}
+
+impl<M: BridgeModel, Target: BridgeModel> fmt::Debug for Rel<M, Target> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Rel({}.{} -> {})", M::LABEL, self.name, Target::LABEL)
+    }
+}

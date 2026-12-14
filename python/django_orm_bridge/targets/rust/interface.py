@@ -1,0 +1,237 @@
+"""The plain items that make a model usable the same way everywhere, with no database: its interface
+trait `<Model>Like` (one accessor per field) implemented for `Model`, `impl BridgeModel for Model`
+(label, table, key, fields, relations) and the module `fields` of typed handles.
+
+The shared members are written against the interface, not the struct, so any type implementing
+it (a remote handle, a cached row, a test double) runs the same members."""
+
+from .. import TargetError
+from . import types, writes
+from .names import snake, upper_camel
+
+SUPPORT = "django_orm_bridge"
+# The longest line of a metadata entry before it is broken over lines.
+_WIDTH = 100
+# Prefixes of a method name for which clippy's `wrong_self_convention` expects another receiver.
+_CONVENTIONS = ("from_", "into_", "to_")
+
+
+def like_trait(entity) -> str:
+    return f"{upper_camel(entity.desc['name'])}Like"
+
+
+def _field_desc(entity, f: dict) -> dict:
+    return {**f, "model": entity.label}
+
+
+def accessor(entity, f: dict) -> tuple[str, str]:
+    """An accessor of the interface: its return type and its body on `Model`. A `Copy` value is
+    returned as it is, text as `&str`, bytes as `&[u8]`, anything else borrowed; `Option` of those
+    for a nullable field."""
+    rust = types.entry(_field_desc(entity, f)).rust
+    place = f"self.{types.rust_name(f['name'], entity.label)}"
+    if rust in types.COPY_TYPES:
+        return (f"Option<{rust}>" if f["null"] else rust), place
+    borrowed = {"String": "str", "Vec<u8>": "[u8]"}.get(rust)
+    if f["null"]:
+        if borrowed:
+            return f"Option<&{borrowed}>", f"{place}.as_deref()"
+        return f"Option<&{rust}>", f"{place}.as_ref()"
+    return f"&{borrowed or rust}", f"&{place}"
+
+
+def _method(name: str, returns: str, body: str) -> str:
+    return f"    fn {name}(&self) -> {returns} {{\n        {body}\n    }}"
+
+
+def interface(entity) -> list[str]:
+    """The trait `<Model>Like` and its implementation for `Model`."""
+    trait = like_trait(entity)
+    declared, methods = [], []
+    for f in entity.desc["fields"]:
+        name = types.rust_name(f["name"], entity.label)
+        returns, body = accessor(entity, f)
+        declared.append(f"    fn {name}(&self) -> {returns};")
+        methods.append(_method(name, returns, body))
+    doc = (f"/// The interface of {entity.label}: one accessor per field, named as the struct's field. `Model`\n"
+           "/// implements it, and so may any other type that offers the same data (a remote handle, a cached\n"
+           f"/// row, a test double): with `impl {entity.trait} for <type> {{}}`, the shared members run on it.\n")
+    if any(f["name"].startswith(_CONVENTIONS) for f in entity.desc["fields"]):
+        doc += "#[allow(clippy::wrong_self_convention)]\n"
+    return [
+        doc + f"pub trait {trait} {{\n" + "\n".join(declared) + "\n}",
+        f"impl {trait} for Model {{\n" + "\n\n".join(methods) + "\n}",
+    ]
+
+
+def generated_delegation(entity) -> str:
+    """`<Model>Like` for the `Generated` wrapper: each accessor asks the wrapped implementation."""
+    trait = like_trait(entity)
+    methods = [_method(types.rust_name(f["name"], entity.label), accessor(entity, f)[0],
+                       f"self.0.{types.rust_name(f['name'], entity.label)}()")
+               for f in entity.desc["fields"]]
+    return f"impl<T: {trait}> {trait} for Generated<'_, T> {{\n" + "\n\n".join(methods) + "\n}"
+
+
+# --- metadata -------------------------------------------------------------------------------------
+
+
+def _field_by_column(entity, column: str) -> dict:
+    return next(f for f in entity.desc["fields"] if f["column"] == column)
+
+
+def _relation_named(entity, name: str) -> dict:
+    found = next((r for r in entity.desc["relations"] if r["name"] == name), None)
+    if found is None:
+        raise TargetError(f"{entity.label}: no relation {name}")
+    return found
+
+
+def _through_fields(entity, m: dict, entities) -> tuple[dict, dict]:
+    """The through model's relation to the model of `m` (`entity`) and the one to its target."""
+    through = entities[m["through"]]
+    names = m.get("through_fields")
+    if names:
+        return _relation_named(through, names[0]), _relation_named(through, names[1])
+    to_here = [r for r in through.desc["relations"] if r["to"] == entity.label]
+    to_target = [r for r in through.desc["relations"] if r["to"] == m["to"]]
+    if entity.label == m["to"] or len(to_here) != 1 or len(to_target) != 1:
+        raise TargetError(f"{entity.label}.{m['name']}: the description does not name the relations of the "
+                          f"through model {m['through']}; export it again")
+    return to_here[0], to_target[0]
+
+
+def _rel(name, kind, target, here: dict, there: dict, through=None) -> dict:
+    return {"name": name, "kind": kind, "target": target, "field": here["name"], "column": here["column"],
+            "target_field": there["name"], "target_column": there["column"], "through": through}
+
+
+def _through(through_entity, source: dict, target: dict) -> dict:
+    source_f = _field_by_column(through_entity, source["column"])
+    target_f = _field_by_column(through_entity, target["column"])
+    return {"label": through_entity.label, "table": through_entity.desc["table"],
+            "source_field": source_f["name"], "source_column": source_f["column"],
+            "target_field": target_f["name"], "target_column": target_f["column"]}
+
+
+def relations(entity, entities) -> list[dict]:
+    """Every relation of the model, as `RelationMeta` will hold it: forward, reverse, many-to-many
+    (its own, then those of other models that reach it by a related name)."""
+    found = []
+    for r in entity.desc["relations"]:
+        target = entities[r["to"]]
+        kind = "OneToOne" if r["kind"] == "one_to_one" else "ForeignKey"
+        found.append(_rel(r["name"], kind, r["to"], _field_by_column(entity, r["column"]),
+                          writes.target_field(target, r["to_field"])))
+    for r in entity.desc["reverse"]:
+        source = entities[r["from"]]
+        via = _relation_named(source, r["via"])
+        kind = "ReverseOneToOne" if r["kind"] == "one_to_one" else "Reverse"
+        found.append(_rel(r["name"], kind, r["from"], writes.target_field(entity, via["to_field"]),
+                          _field_by_column(source, via["column"])))
+    for m in entity.desc["many_to_many"]:
+        to_here, to_target = _through_fields(entity, m, entities)
+        found.append(_rel(m["name"], "ManyToMany", m["to"], writes.target_field(entity, to_here["to_field"]),
+                          writes.target_field(entities[m["to"]], to_target["to_field"]),
+                          _through(entities[m["through"]], to_here, to_target)))
+    for other in entities.values():
+        for m in other.desc["many_to_many"]:
+            if m["to"] != entity.label or not m["related_name"]:
+                continue
+            to_source, to_here = _through_fields(other, m, entities)
+            found.append(_rel(m["related_name"], "ManyToMany", other.label,
+                              writes.target_field(entity, to_here["to_field"]),
+                              writes.target_field(other, to_source["to_field"]),
+                              _through(entities[m["through"]], to_here, to_source)))
+    return found
+
+
+def _struct(name: str, items: list[tuple[str, str]], indent: str) -> str:
+    """A struct literal, on one line when it fits."""
+    one = f"{indent}{name} {{ {', '.join(f'{k}: {v}' for k, v in items)} }},"
+    if len(one) <= _WIDTH:
+        return one
+    inner = "".join(f"{indent}    {k}: {v},\n" for k, v in items)
+    return f"{indent}{name} {{\n{inner}{indent}}},"
+
+
+def _string(text: str) -> str:
+    return types.rust_string(text)
+
+
+def _relation_meta(rel: dict) -> str:
+    through = "None"
+    if rel["through"]:
+        t = rel["through"]
+        inner = "".join(f"                {k}: {_string(t[k])},\n" for k in
+                        ("label", "table", "source_field", "source_column", "target_field", "target_column"))
+        through = f"Some({SUPPORT}::Through {{\n{inner}            }})"
+    items = [("name", _string(rel["name"])), ("kind", f"{SUPPORT}::RelationKind::{rel['kind']}"),
+             ("target", _string(rel["target"])),
+             *((k, _string(rel[k])) for k in ("field", "column", "target_field", "target_column")),
+             ("through", through)]
+    inner = "".join(f"            {k}: {v},\n" for k, v in items)
+    return f"        {SUPPORT}::RelationMeta {{\n{inner}        }},"
+
+
+def _slice(entries: list[str]) -> str:
+    return "&[]" if not entries else "&[\n" + "\n".join(entries) + "\n    ]"
+
+
+def bridge_model(entity, entities) -> str:
+    """`impl BridgeModel for Model`."""
+    desc = entity.desc
+    pk = next((f for f in desc["fields"] if f["name"] == desc["pk"]), None)
+    if pk is None:
+        raise TargetError(f"{entity.label}: the primary key {desc['pk']} is not one of its own fields")
+    pk_type = types.entry(_field_desc(entity, pk)).rust
+    pk_value = f"self.{types.rust_name(pk['name'], entity.label)}"
+    if pk_type not in types.COPY_TYPES:
+        pk_value += ".clone()"
+    fields = [_struct(f"{SUPPORT}::FieldMeta", [
+        ("name", _string(f["name"])), ("column", _string(f["column"])),
+        ("kind", types.field_kind(_field_desc(entity, f))), ("nullable", "true" if f["null"] else "false"),
+    ], "        ") for f in desc["fields"]]
+    return (
+        f"impl {SUPPORT}::BridgeModel for Model {{\n"
+        f"    type Pk = {pk_type};\n"
+        f"    const LABEL: &'static str = {_string(entity.label)};\n"
+        f"    const TABLE: &'static str = {_string(desc['table'])};\n"
+        f"    const PK: &'static str = {_string(pk['name'])};\n"
+        f"    const FIELDS: &'static [{SUPPORT}::FieldMeta] = {_slice(fields)};\n"
+        f"    const RELATIONS: &'static [{SUPPORT}::RelationMeta] = "
+        f"{_slice([_relation_meta(r) for r in relations(entity, entities)])};\n\n"
+        f"    fn pk(&self) -> {pk_type} {{\n        {pk_value}\n    }}\n}}"
+    )
+
+
+# --- handles --------------------------------------------------------------------------------------
+
+
+def handle_names(names: list[str]) -> list[str]:
+    """The constant of each name, in order: its words in upper snake case (`price_cents` ->
+    `PRICE_CENTS`, `logoUrl` -> `LOGO_URL`). A name whose constant an earlier one took gets `_`
+    appended until it is free; the fields come first, so a relation yields to a field."""
+    taken, found = set(), []
+    for name in names:
+        const = snake(name).upper()
+        while const in taken:
+            const += "_"
+        taken.add(const)
+        found.append(const)
+    return found
+
+
+def handles(entity, entities) -> str:
+    """The module `fields`: a `Field<Model, T>` per field, `T` the struct field's type, and a
+    `Rel<Model, Target>` per relation."""
+    rels = relations(entity, entities)
+    fields = entity.desc["fields"]
+    names = handle_names([f["name"] for f in fields] + [r["name"] for r in rels])
+    lines = [f"    pub const {const}: Field<Model, {types.rust_type(_field_desc(entity, f))}> = "
+             f"Field::new({_string(f['name'])});" for const, f in zip(names, fields)]
+    lines += [f"    pub const {const}: Rel<Model, {entities[r['target']].path}::Model> = Rel::new({_string(r['name'])});"
+              for const, r in zip(names[len(fields):], rels)]
+    imports = f"{SUPPORT}::{{Field, Rel}}" if rels else f"{SUPPORT}::Field"
+    return (f"/// Typed handles on the fields and relations of {entity.label}, for queries: `fields::{names[0]}`.\n"
+            f"pub mod fields {{\n    use {imports};\n\n    use super::Model;\n\n" + "\n".join(lines) + "\n}")

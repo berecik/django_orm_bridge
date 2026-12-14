@@ -3,10 +3,14 @@
 The printed Rust computes what the Python computes: `//` and `%` floor like Python, `/` divides
 as floats, a float in an f-string prints as Python's `str(float)`, truthiness is Python's.
 Integers are `i64` (fields of every width are widened, literals carry the suffix), and an IP
-address field is used as the text Python holds. A field that the tree narrowed from `T | None`
-to `T` is still an `Option` in Rust; the printer follows the same narrowing facts as the
-translator and unwraps it there, where it is `Some`. Anything it does not know stops with a
-`TargetError`.
+address field is used as the text Python holds.
+
+A field is read through the model's interface (`<Model>Like`), never the struct: `self.title()`,
+which gives `&str` for text, `&Geometry` for a geometry and a copy of anything `Copy` (an `Option`
+of those when nullable), so the member runs on any implementation of the interface. A field that
+the tree narrowed from `T | None` to `T` is still an `Option` in Rust; the printer follows the
+same narrowing facts as the translator and unwraps it there, where it is `Some`. Anything it does
+not know stops with a `TargetError`.
 """
 
 import math
@@ -24,8 +28,8 @@ _ARITH = {"+": ADD, "-": ADD, "*": MUL, "/": MUL}
 _CMP = ("==", "!=", "<", "<=", ">", ">=")
 _COPY = ("int", "float", "bool")
 _STRINGS = ("str", "file")
-# Python truthiness of a value that is not None, as a predicate on `v: &T`.
-_TRUTHY = {"str": "!v.is_empty()", "file": "!v.is_empty()", "int": "*v != 0", "float": "*v != 0.0", "bool": "*v"}
+# Python truthiness of a value that is not None, as a predicate on `v`, what the accessor gives.
+_TRUTHY = {"str": "!v.is_empty()", "file": "!v.is_empty()", "int": "v != 0", "float": "v != 0.0", "bool": "v"}
 # The Rust types the type map may give a field the tree uses as each type.
 _HELD_AS = {"int": ("i16", "i32", "i64"), "float": ("f64",), "bool": ("bool",), "str": ("String", IP),
             "file": ("String",), "point": ("django_orm_bridge::Geometry",)}
@@ -56,7 +60,8 @@ def _narrowed(node, narrowed) -> bool:
 
 
 def _place(node) -> str:
-    return f"self.{rust_name(node['name'])}"
+    """The field through the interface's accessor."""
+    return f"self.{rust_name(node['name'])}()"
 
 
 def _raw(node, narrowed) -> str:
@@ -108,10 +113,15 @@ def _value(node, narrowed) -> tuple[str, int]:
     return printer(node, narrowed)
 
 
+def _text_field(node) -> bool:
+    """A field the accessor gives as `&str` (an `Option<&str>` before it is narrowed)."""
+    return node["op"] == "field" and node["type"] in _STRINGS and _rust(node) != _IP
+
+
 def _receiver(node, narrowed) -> str:
     """A str (or file path) value to call a `str` method on, without moving or cloning it."""
-    if node["op"] == "field" and node["type"] in _STRINGS and _rust(node) != _IP:
-        return f"{_place(node)}.as_deref().unwrap()" if _narrowed(node, narrowed) else _place(node)
+    if _text_field(node):
+        return _raw(node, narrowed)
     if node["op"] == "lit" and isinstance(node["value"], str):
         return rust_string(node["value"])
     return _wrap(_value(node, narrowed), ATOM)
@@ -120,7 +130,7 @@ def _receiver(node, narrowed) -> str:
 def _as_str(node, narrowed) -> str:
     """A `&str` of a str node, for comparisons and arguments."""
     text = _receiver(node, narrowed)
-    if node["op"] == "lit" or (_narrowed(node, narrowed) and _rust(node) != _IP):
+    if node["op"] == "lit" or _text_field(node):
         return text
     return f"{text}.as_str()"
 
@@ -178,8 +188,9 @@ def _field(node, narrowed):
             return f"{_place(node)}.map(i64::from)", ATOM
         return f"i64::from({_raw(node, narrowed)})", ATOM
     if base == "str":
-        place = f"{_place(node)}.clone()"
-        return (f"{place}.unwrap()" if _narrowed(node, narrowed) else place), ATOM
+        if _optional(t):
+            return f"{_place(node)}.map(str::to_string)", ATOM
+        return f"{_raw(node, narrowed)}.to_string()", ATOM
     return _raw(node, narrowed), ATOM
 
 
@@ -189,13 +200,13 @@ def _attr(node, narrowed):
         _rust(x)
     if fn in ("point_x", "point_y"):
         if x["op"] == "field":
-            point = f"{_place(x)}.as_ref().unwrap()" if _narrowed(x, narrowed) else _place(x)
+            point = _raw(x, narrowed)
         else:
             point = _wrap(_value(x, narrowed), ATOM)
         return f'{point}.{fn[-1]}().expect("point")', ATOM
     if fn == "file_url":
         path = _receiver(x, narrowed)
-        if not _narrowed(x, narrowed):
+        if not _text_field(x):
             path = f"&{path}"
         return f"{SUPPORT}::settings::media_url({path})", ATOM
     raise TargetError(f"unknown attr fn '{fn}'")
@@ -267,7 +278,7 @@ def _truthy(node, narrowed):
     if _rust(x) == _IP:   # the text of an address is never empty
         return (f"{_place(x)}.is_some()" if _optional(t) else "true"), ATOM
     if _optional(t):
-        return f"{_place(x)}.as_ref().is_some_and(|v| {_TRUTHY[base]})", ATOM
+        return f"{_place(x)}.is_some_and(|v| {_TRUTHY[base]})", ATOM
     if base in _STRINGS:
         return f"!{_receiver(x, narrowed)}.is_empty()", UNARY
     if base == "bool":

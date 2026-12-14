@@ -1,11 +1,15 @@
 //! Runtime support for the models `django_orm_bridge` generates from Django models.
 //!
+//! [`BridgeModel`] is what every generated model says about itself (label, table, fields,
+//! relations), with typed handles on its fields ([`Field`], [`Rel`]).
+//!
 //! The default build has no database and builds for `wasm32-unknown-unknown`. The `seaorm`
 //! feature adds everything that names SeaORM: the `Geometry` column conversions, the write and
 //! delete helpers, the schema check (`ensure_schema`) and `BridgeError::Db`.
 
 mod error;
 mod geometry;
+mod model;
 mod pyfmt;
 mod pyops;
 mod schema;
@@ -19,6 +23,9 @@ mod write;
 
 pub use error::BridgeError;
 pub use geometry::Geometry;
+pub use model::{
+    BridgeModel, Field, FieldKind, FieldMeta, Rel, RelationKind, RelationMeta, Through,
+};
 pub use pyfmt::py_float;
 pub use pyops::{PyDivMod, py_floordiv, py_mod, py_strip};
 pub use schema::SchemaVersion;

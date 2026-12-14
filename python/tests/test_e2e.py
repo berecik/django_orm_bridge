@@ -13,7 +13,9 @@ from django.conf import settings
 
 from tests.helpers import PYTHON, REPO, SEAORM, add_to_impl, cargo, write_native_members
 
-E2E = ("writes", "deletes", "members", "values")
+E2E = ("writes", "deletes", "members", "values", "interface")
+# the hand-written tests that need SeaORM; `interface` runs in the plain build too
+E2E_SEAORM = ("writes", "deletes", "members", "values")
 WASM = "wasm32-unknown-unknown"
 
 
@@ -86,14 +88,17 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
         shutil.copy(PYTHON / f"tests/e2e/{name}.rs", crate / f"tests/{name}.rs")
     assert f'path = "{REPO / "rust"}"' in (crate / "Cargo.toml").read_text()
 
-    # 1. plain: no database, no SeaORM; only the serde test has tests
+    # 1. plain: no database, no SeaORM; the serde test, and the models' interface, metadata and
+    # handles, with the shared members run on types that are not `Model`
     result = cargo(crate, "test", "--", "--show-output", bridge_path=REPO / "rust", merged=True,
                    env={"BRIDGE_ROWS_FILE": str(rows_file)})
     assert result.returncode == 0, result.stdout
     assert "warning" not in result.stdout, result.stdout
     ran = ran_tests(result.stdout)
-    assert ran == {"serde": 1, "smoke": 0, "parity": 0, **{name: 0 for name in E2E}}, ran
+    assert ran == {"serde": 1, "smoke": 0, "parity": 0, "interface": 4, **{name: 0 for name in E2E_SEAORM}}, ran
     assert f"serde: compared {len(rows)} rows" in result.stdout, result.stdout
+    found = re.search(r"interface: compared (\d+) products and (\d+) shops", result.stdout)
+    assert found and int(found[1]) > 0 and int(found[2]) > 0, result.stdout
     # the library's dependencies: no database crate. (The dev-dependency tokio, which the smoke and
     # parity tests need, is built by a plain `cargo test` too: Cargo has no optional dev-dependencies.)
     tree = cargo(crate, "tree", "-e", "normal", bridge_path=REPO / "rust")

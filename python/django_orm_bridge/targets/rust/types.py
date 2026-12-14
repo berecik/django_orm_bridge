@@ -262,6 +262,51 @@ def entry(field: dict) -> Entry:
     return found
 
 
+# The `django_orm_bridge::FieldKind` of each built-in class of the map: what its JSON form holds.
+_KINDS = {
+    **{_M + n: "Int" for n in ("AutoField", "IntegerField", "PositiveIntegerField", "BigAutoField",
+                               "BigIntegerField", "PositiveBigIntegerField", "SmallAutoField", "SmallIntegerField",
+                               "PositiveSmallIntegerField")},
+    **{_M + n: "Text" for n in ("CharField", "TextField")},
+    _M + "FileField": "File",
+    _M + "BooleanField": "Bool",
+    _M + "FloatField": "Float",
+    _M + "DecimalField": "Decimal",
+    _M + "DateTimeField": "DateTime",
+    _M + "DateField": "Date",
+    _M + "TimeField": "Time",
+    _M + "UUIDField": "Uuid",
+    _M + "JSONField": "Json",
+    _M + "BinaryField": "Bytes",
+    _M + "GenericIPAddressField": "Ip",
+    _GEOMETRY: "Geometry",
+}
+assert _KINDS.keys() == _BUILT_IN.keys() - {_M + "ForeignKey"}
+FIELD_KIND = "django_orm_bridge::FieldKind::"
+
+
+def field_kind(field: dict) -> str:
+    """The `django_orm_bridge::FieldKind` of a column, as a Rust expression, found as its type is (a
+    relation takes the kind of the column it points to); `Other` for a class the project maps."""
+    name, found = _find(field)
+    if found is _RELATION:
+        return field_kind({**field, "class": field["target_class"], "target_class": None})
+    kind = _KINDS.get(name) if _BUILT_IN.get(name) is found else None
+    if kind is None:
+        return FIELD_KIND + "Other"
+    if kind == "Decimal":
+        return f"{FIELD_KIND}Decimal {{ scale: {decimal_places(field)} }}"
+    if kind == "Geometry":
+        base, _, srid = geometry_type(field)
+        return f"{FIELD_KIND}Geometry {{ geography: {'true' if base == 'geography' else 'false'}, srid: {srid} }}"
+    return FIELD_KIND + kind
+
+
+# The Rust types that are `Copy`: an accessor of the model's interface returns them by value.
+COPY_TYPES = frozenset(["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize",
+                        "f32", "f64", "bool", "char", DATETIME, DATE, TIME, DECIMAL, UUID, IP])
+
+
 def class_rust(cls: str, name: str) -> str | None:
     """The Rust type of a field class; None for a relation, whose type is its target's."""
     found = _find({"class": cls, "model": "self", "name": name})[1]
