@@ -1,9 +1,10 @@
 """Render a whole SeaORM crate from a description.
 
 Every model gets a generated file (rewritten on every run) and a custom file (created once). The
-generated file holds the entity, its relations and `<Model>Shared`, a trait whose default methods
-are the generated bodies of the `@shared` members; the custom file implements that trait and
-`ActiveModelBehavior`, so overriding a member there survives every regeneration.
+generated file holds the entity, its relations, `<Model>Shared`, a trait whose default methods
+are the generated bodies of the `@shared` members, and a `<name>_expr()` function per `@expression`
+member; the custom file implements that trait and `ActiveModelBehavior`, so overriding a member
+there survives every regeneration.
 
 All the decisions are made here; the templates only place ready strings.
 """
@@ -295,12 +296,29 @@ def _tree_type(t, where: str) -> str:
     return _SCALARS[t]
 
 
+def _expression(entity: _Entity, member: dict) -> tuple[str | None, str]:
+    """The trait's declaration of an `@expression` member (native only) and its free function."""
+    name = types.rust_name(f"{member['name']}_expr", entity.label)
+    returns = "sea_orm::sea_query::SimpleExpr"
+    where = f"{entity.label}.{member['name']}"
+    if member["rust"] == "native":
+        function = (f"/// {where}: written natively in the custom file.\n"
+                    f"pub fn {name}() -> {returns} {{\n    <Model as {entity.trait}>::{name}()\n}}")
+        return f"    fn {name}() -> {returns};", function
+    return None, (f"/// {where}: the SQL of the Django expression, on this entity's table.\n"
+                  f"pub fn {name}() -> {returns} {{\n    Expr::cust({types.rust_string(member['sql'])})\n}}")
+
+
 def _shared(entity: _Entity) -> list[str]:
-    """The trait of the shared members and, when some are generated, the struct holding their bodies."""
-    methods, bodies = [], []
+    """The trait of the shared members, the struct holding their generated bodies when there are
+    some, and the functions of the `@expression` members."""
+    methods, bodies, expressions = [], [], []
     for member in entity.desc["members"]:
-        if member["kind"] != "shared":
-            continue   # @expression members are rendered by a later step
+        if member["kind"] == "expression":
+            declared, function = _expression(entity, member)
+            methods += [declared] if declared else []
+            expressions.append(function)
+            continue
         name = types.rust_name(member["name"], entity.label)
         declared, optional = _annotation(member, entity.label)
         if member["rust"] == "native":
@@ -319,7 +337,7 @@ def _shared(entity: _Entity) -> list[str]:
     head = f"pub trait {entity.trait}: std::borrow::Borrow<Model>"
     trait = doc + (f"{head} {{}}" if not methods else f"{head} {{\n" + "\n\n".join(methods) + "\n}")
     if not bodies:
-        return [trait]
+        return [trait, *expressions]
     return [
         "/// The generated bodies of the shared members, which the trait's methods use by default.\n"
         "pub struct Generated<'a>(pub &'a Model);",
@@ -327,6 +345,7 @@ def _shared(entity: _Entity) -> list[str]:
         "    fn deref(&self) -> &Model {\n        self.0\n    }\n}",
         "impl Generated<'_> {\n" + "\n\n".join(bodies) + "\n}",
         trait,
+        *expressions,
     ]
 
 
