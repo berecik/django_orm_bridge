@@ -36,3 +36,72 @@ fn wkt_round_trips_for_every_kind() {
         assert_eq!(g.srid(), 4326);
     }
 }
+
+#[test]
+fn geometry_without_srid_writes_null() {
+    let g = Geometry {
+        srid: None,
+        geom: geo_types::Point::new(1.5, -2.0).into(),
+    };
+    let json = serde_json::to_value(&g).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"srid": null, "wkt": "POINT (1.5 -2)"})
+    );
+    assert_eq!(serde_json::from_value::<Geometry>(json).unwrap(), g);
+    assert_eq!(g.srid(), 0);
+}
+
+#[test]
+fn invalid_wkt_is_a_serde_error() {
+    let json = serde_json::json!({"srid": 4326, "wkt": "POINT (1"});
+    let error = serde_json::from_value::<Geometry>(json).unwrap_err();
+    assert!(error.is_data(), "{error}");
+}
+
+#[test]
+fn empty_geometries_round_trip() {
+    for wkt in [
+        "LINESTRING EMPTY",
+        "POLYGON EMPTY",
+        "MULTIPOINT EMPTY",
+        "MULTILINESTRING EMPTY",
+        "MULTIPOLYGON EMPTY",
+        "GEOMETRYCOLLECTION EMPTY",
+    ] {
+        let g = Geometry::from_wkt(wkt, 4326).unwrap();
+        assert_eq!(g.to_wkt(), wkt);
+        let json = serde_json::to_value(&g).unwrap();
+        assert_eq!(json, serde_json::json!({"srid": 4326, "wkt": wkt}));
+        assert_eq!(serde_json::from_value::<Geometry>(json).unwrap(), g);
+    }
+}
+
+#[test]
+fn empty_members_print_as_empty() {
+    let empty = geo_types::Polygon::new(geo_types::LineString::new(vec![]), vec![]);
+    let square = geo_types::Polygon::new(
+        geo_types::LineString::from(vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)]),
+        vec![],
+    );
+    let g = Geometry {
+        srid: Some(4326),
+        geom: geo_types::MultiPolygon::new(vec![empty, square]).into(),
+    };
+    let wkt = g.to_wkt();
+    assert_eq!(wkt, "MULTIPOLYGON (EMPTY, ((0 0, 1 0, 1 1, 0 0)))");
+    let back = Geometry::from_wkt(&wkt, 4326).unwrap();
+    assert_eq!(back.to_wkt(), wkt);
+
+    let lines = geo_types::MultiLineString::new(vec![
+        geo_types::LineString::new(vec![]),
+        geo_types::LineString::from(vec![(0.0, 0.0), (1.0, 1.0)]),
+    ]);
+    let g = Geometry {
+        srid: Some(4326),
+        geom: lines.into(),
+    };
+    assert_eq!(g.to_wkt(), "MULTILINESTRING (EMPTY, (0 0, 1 1))");
+    let back = Geometry::from_wkt(&g.to_wkt(), 4326).unwrap();
+    assert_eq!(back.to_wkt(), g.to_wkt());
+}

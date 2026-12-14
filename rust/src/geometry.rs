@@ -49,7 +49,8 @@ impl Geometry {
         out
     }
 
-    /// The spatial reference system id; 0 (PostGIS's "unknown") when there is none.
+    /// The spatial reference system id; 0 (PostGIS's "unknown") when there is none, while the JSON
+    /// form writes `"srid": null`.
     pub fn srid(&self) -> i32 {
         self.srid.unwrap_or(0)
     }
@@ -101,11 +102,23 @@ fn coord(c: &geo_types::Coord<f64>) -> String {
     format!("{} {}", c.x, c.y)
 }
 
+/// A member of a multi-geometry: `EMPTY` when it has no coordinates, as WKT writes an empty member.
+fn member(c: &[geo_types::Coord<f64>]) -> String {
+    if c.is_empty() {
+        "EMPTY".to_owned()
+    } else {
+        format!("({})", coords(c))
+    }
+}
+
 fn coords<'a>(cs: impl IntoIterator<Item = &'a geo_types::Coord<f64>>) -> String {
     cs.into_iter().map(coord).collect::<Vec<_>>().join(", ")
 }
 
 fn polygon(p: &geo_types::Polygon<f64>) -> String {
+    if p.exterior().0.is_empty() {
+        return "EMPTY".to_owned();
+    }
     let rings = std::iter::once(p.exterior()).chain(p.interiors());
     let rings: Vec<_> = rings.map(|r| format!("({})", coords(&r.0))).collect();
     format!("({})", rings.join(", "))
@@ -135,7 +148,7 @@ fn write_wkt(geom: &geo_types::Geometry<f64>, out: &mut String) {
             )
         }
         G::MultiLineString(m) => {
-            let lines: Vec<_> = m.0.iter().map(|l| format!("({})", coords(&l.0))).collect();
+            let lines: Vec<_> = m.0.iter().map(|l| member(&l.0)).collect();
             (
                 "MULTILINESTRING",
                 (!lines.is_empty()).then(|| format!("({})", lines.join(", "))),
