@@ -364,7 +364,7 @@ def _lib(apps: dict[str, list[_Entity]]) -> str:
 
 def _schema_version(schema: dict) -> str:
     migrations = "".join(
-        f"    ({types.rust_string(app)}, &[{', '.join(types.rust_string(n) for n in names)}]),\n"
+        f"        ({types.rust_string(app)}, &[{', '.join(types.rust_string(n) for n in names)}]),\n"
         for app, names in sorted(schema["migrations"].items())
     )
     return _render("schema_version.rs", {
