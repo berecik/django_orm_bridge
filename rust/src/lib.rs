@@ -9,6 +9,7 @@ mod geometry;
 mod pyfmt;
 mod pyops;
 mod schema;
+pub mod serde_decimal;
 pub mod serde_ip;
 mod serde_temporal;
 pub mod settings;

@@ -82,3 +82,43 @@ fn an_offset_with_seconds_round_trips() {
     let value = json!({"at": "1880-01-01T00:00:00-05:50:36", "maybe": null, "time": "10:00:00", "maybe_time": null});
     assert_eq!(round_trip(value.clone()), value);
 }
+
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Prices {
+    #[serde(
+        serialize_with = "django_orm_bridge::serde_decimal::serialize::<2, _>",
+        deserialize_with = "django_orm_bridge::serde_decimal::deserialize"
+    )]
+    price: django_orm_bridge::types::Decimal,
+    #[serde(
+        serialize_with = "django_orm_bridge::serde_decimal::option::serialize::<3, _>",
+        deserialize_with = "django_orm_bridge::serde_decimal::option::deserialize"
+    )]
+    maybe: Option<django_orm_bridge::types::Decimal>,
+}
+
+#[test]
+fn decimals_write_django_text_at_the_columns_scale() {
+    for (price, maybe) in [
+        ("0.00", json!(null)),
+        ("10.50", json!("1.500")),
+        ("-5.25", json!("-0.001")),
+        (
+            "123456789012345678901234.56",
+            json!("99999999999999999999999.999"),
+        ),
+    ] {
+        let value = json!({"price": price, "maybe": maybe});
+        assert_eq!(
+            serde_json::to_value(serde_json::from_value::<Prices>(value.clone()).unwrap()).unwrap(),
+            value
+        );
+    }
+    // what the database gives back for a zero (`0`, scale lost) is written at the column's scale,
+    // as Django writes it; a number is read too, but written as text
+    let read: Prices = serde_json::from_value(json!({"price": "0", "maybe": 1.5})).unwrap();
+    assert_eq!(
+        serde_json::to_value(&read).unwrap(),
+        json!({"price": "0.00", "maybe": "1.500"})
+    );
+}

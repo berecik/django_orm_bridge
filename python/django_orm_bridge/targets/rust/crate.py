@@ -364,7 +364,8 @@ def _expression(entity: _Entity, member: dict) -> tuple[str | None, str | None, 
         return f"    {CFG_SEAORM}\n    fn {name}() -> {returns};", None, function
     const = sql_constant(member["name"])
     constant = (f"/// {where}: the SQL of the Django expression, a subquery correlated to this model's table\n"
-                f"/// by its own name ({entity.desc['table']}): select it from that table, not aliased.\n"
+                f"/// by its own name ({types.rust_string(entity.desc['table'])}): select it from that table, not "
+                f"aliased.\n"
                 f"pub const {const}: &str = {types.rust_string(member['sql'])};")
     function = (f"/// {where}: [`{const}`] as a SeaORM expression, on this entity's table.\n"
                 f"pub fn {name}() -> {returns} {{\n    Expr::cust({const})\n}}")

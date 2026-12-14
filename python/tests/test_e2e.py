@@ -13,7 +13,7 @@ from django.conf import settings
 
 from tests.helpers import PYTHON, REPO, SEAORM, add_to_impl, cargo, write_native_members
 
-E2E = ("writes", "deletes", "members")
+E2E = ("writes", "deletes", "members", "values")
 WASM = "wasm32-unknown-unknown"
 
 
@@ -104,18 +104,23 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     # 2. with SeaORM, against the database
     result = cargo(crate, "test", *SEAORM, "--", "--show-output", bridge_path=REPO / "rust", merged=True,
                    env={"DATABASE_URL": migrated_database.url, "BRIDGE_PARITY_FILE": str(parity),
-                        "BRIDGE_MEDIA_URL": settings.MEDIA_URL, "BRIDGE_EXPRESSIONS_FILE": str(expressions)})
+                        "BRIDGE_MEDIA_URL": settings.MEDIA_URL, "BRIDGE_EXPRESSIONS_FILE": str(expressions),
+                        "BRIDGE_ROWS_FILE": str(rows_file)})
     assert result.returncode == 0, result.stdout
     assert "warning" not in result.stdout, result.stdout
     ran = ran_tests(result.stdout)
     for name in ("smoke", "parity", *E2E):
         assert ran.get(name, 0) > 0, (name, ran)
     # writes.rs, and deletes.rs (as tests/test_delete_rules.py); members.rs
-    assert (ran["writes"], ran["deletes"], ran["members"]) == (9, 9, 4), ran
+    assert (ran["writes"], ran["deletes"], ran["members"], ran["values"]) == (9, 9, 4, 1), ran
+    # rows read through SeaORM equal Django's as values; their datetimes come back at UTC, so the
+    # rows written in the example's time zone differ in the offset's text only
+    found = re.search(r"values: compared (\d+) rows, (\d+) datetimes differ only in their offset", result.stdout)
+    assert found and int(found[1]) > 0 and int(found[2]) > 0, result.stdout
     assert "expressions: compared 5 rows" in result.stdout, result.stdout   # the @expression SQL, SQLx and SeaORM
     assert result.stdout.count("test result: ok. 9 passed") == 2, result.stdout
     assert f"parity: compared {len(entries)} values, skipped 0 where Python raised" in result.stdout, result.stdout
-    assert "serde: skipped (BRIDGE_ROWS_FILE is not set)" in result.stdout, result.stdout
+    assert f"serde: compared {len(rows)} rows" in result.stdout, result.stdout
 
     # 3. WebAssembly: the library builds for the browser
     installed = subprocess.run(["rustup", "target", "list", "--installed"], capture_output=True, text=True,

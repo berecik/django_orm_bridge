@@ -131,13 +131,14 @@ included, never builds it. A crate that uses the models with a database asks for
 django_models = { path = "../models_rs", features = ["seaorm"] }
 ```
 
-**The JSON form of a model** (serde, in both builds) is the description's field names (`type`,
-not `r#type`; a relation as its column, `shop_id`) and:
+**The JSON form of a model** (serde, in both builds): its keys are the struct's field names, which
+are Django's `attname`s, as `Model.objects.values()` has them: a foreign key is `shop_id`, a keyword
+is itself (`type`, not `r#type`). Its values:
 
 | Field kind | JSON |
 |---|---|
 | integers, `FloatField`, `BooleanField`, text | a number, a boolean, a string |
-| `DecimalField` | a string, its scale kept (`"0.00"`) |
+| `DecimalField` | a string at the column's `decimal_places` (`"0.00"`, `"10.50"`), never a number or an exponent |
 | `DateTimeField` | ISO 8601 with a numeric offset, `+00:00` for UTC (`"2026-12-14T10:00:00.120000+01:00"`, `"2026-12-14T20:23:07+00:00"`) |
 | `DateField` / `TimeField` | `"2026-12-14"` / `"10:00:00.000005"` |
 | `UUIDField` | a string |
@@ -153,7 +154,15 @@ digits when there are some, none when there are not, and a datetime's offset as 
 `Z` (chrono's own serde would write `Z` and three-digit fractions, so the generated fields use
 `django_orm_bridge::serde_datetime` and `serde_time`; reading accepts `Z` and any fraction).
 `parity --rows` writes the same text, so a row of Django's JSON reads into the struct and writes
-back unchanged (`tests/serde.rs`).
+back unchanged (`tests/serde.rs`). Decimals go through `django_orm_bridge::serde_decimal` at the
+column's scale, so they stay strings whatever features other crates enable in `rust_decimal`.
+
+What is guaranteed: **JSON text** is identical for Django-written JSON read into a model and
+written back. A row **read from the database through SeaORM** equals Django's row **as a value**:
+the structs compare equal, decimals are written at the column's scale as Django writes them (a
+zero, which the database returns as `0`, too), and a datetime is the same instant but comes back
+from `timestamptz` at UTC, so its text has `+00:00` where Django's has the current time zone's
+offset. Compare datetimes as instants, not as text.
 
 ### Building for WebAssembly
 
@@ -234,10 +243,12 @@ yours: the generator never edits them. In order:
    they are. The `seaorm` build works at once (`cargo test --features seaorm`): 0.1's custom
    files only name what that build has.
 4. **Gate the custom files** for the plain build. After a write, `generate` warns, listing every
-   custom file that names SeaORM outside `#[cfg(feature = "seaorm")]`. Put that line on each item
-   that names SeaORM: the `use sea_orm...` lines, the `use super::{ActiveModel, ...,
-   apply_write_defaults}` line (split off what the plain build has, `use super::{Model,
-   <Model>Shared};`) and the `impl ActiveModelBehavior` block with its `#[async_trait]`:
+   custom file that names SeaORM, or what the generated module has only with the feature
+   (`ActiveModel`, `Entity`, `apply_write_defaults`, ...), outside `#[cfg(feature = "seaorm")]`.
+   Put that line on each item that names SeaORM: the `use sea_orm...` lines, the `use
+   super::{ActiveModel, ..., apply_write_defaults}` line (split off what the plain build has, `use
+   super::{Model, <Model>Shared};`) and the `impl ActiveModelBehavior` block with its
+   `#[async_trait]`:
 
    ```rust
    #[cfg(feature = "seaorm")]

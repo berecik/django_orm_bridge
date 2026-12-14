@@ -717,3 +717,38 @@ def test_a_template_under_the_former_folder_is_still_read(tmp_path, settings, ca
     generate(tmp_path / "b")
     assert (tmp_path / "b/src/custom/shop/shop.rs").read_text() == "// shop.Shop: the new folder\n"
     assert "orm_bridge/seaorm" not in capsys.readouterr().err
+
+
+def test_the_gate_detector_knows_every_name_the_feature_adds():
+    from django_orm_bridge.targets.rust.upgrade import SEAORM_ONLY
+
+    text = render(describe()).always["src/generated/shop/shop.rs"]
+    gated = re.findall(r'#\[cfg\(feature = "seaorm"\)\]\n(?:#\[[^\n]*\]\n)*pub(?:\(crate\))? (?:async )?(?:fn|enum|struct) (\w+)',
+                       text)
+    names = {n for n in gated if not n.endswith("_expr")} - {"collect"}   # pub(crate), and Iterator's name
+    assert names and names <= set(SEAORM_ONLY), names - set(SEAORM_ONLY)
+    # DeriveEntityModel's own output
+    assert {"Entity", "Column", "PrimaryKey", "ActiveModel"} <= set(SEAORM_ONLY)
+
+
+@pytest.mark.parametrize("line", [
+    "use super::{ActiveModel, Model, ProductShared, apply_write_defaults};",
+    "fn f() { let _ = super::Entity; }",
+    "fn f() { let _ = super::product_count_expr(); }",
+])
+def test_a_custom_file_naming_only_what_the_feature_adds_is_reported(line):
+    from django_orm_bridge.targets.rust.upgrade import names_seaorm_ungated
+
+    assert names_seaorm_ungated(line + "\n")
+    assert not names_seaorm_ungated('#[cfg(feature = "seaorm")]\n' + line + "\n")
+
+
+def test_a_description_string_cannot_leave_a_comment():
+    desc = describe()
+    shop = model(desc, "shop.Shop")
+    shop["table"] = 'shop_shop\npub fn injected() {}\r// x'
+    text = render(desc).always["src/generated/shop/shop.rs"]
+    assert "\npub fn injected" not in text and "\r" not in text
+    for line in text.splitlines():
+        if "injected" in line:
+            assert line.lstrip().startswith(("//", "#[")), line

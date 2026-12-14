@@ -85,11 +85,22 @@ def _string(field, n):
     return f"{rust_string(text)}.to_string()"
 
 
-def _decimal(field, n):
+def _numeric(field) -> re.Match:
     db_type = field.get("db_type") or ""
     m = re.fullmatch(r"numeric\((\d+), ?(\d+)\)", db_type)
     if m is None:
         raise TargetError(f"{where(field)}: cannot read the precision of {db_type}")
+    return m
+
+
+def decimal_places(field) -> int:
+    """The digits after the point of a decimal column, from its `numeric(<digits>, <places>)`."""
+    return int(_numeric(field).group(2))
+
+
+def _decimal(field, n):
+    db_type = field.get("db_type") or ""
+    m = _numeric(field)
     if len(str(n)) > int(m.group(1)):
         raise TargetError(f"{where(field)}: no sample {n} fits {db_type}")
     return f"Decimal::new({n}, {m.group(2)})"
@@ -187,7 +198,8 @@ _BUILT_IN = {
     **{_M + n: Entry("String", (), _string) for n in ("CharField", "TextField", "FileField")},
     _M + "BooleanField": Entry("bool", (), lambda f, n: "true" if n % 2 else "false"),
     _M + "FloatField": Entry("f64", (), lambda f, n: f"{n}.5"),
-    _M + "DecimalField": Entry(DECIMAL, (), _decimal),
+    # a string at the column's scale, whatever features other crates enable in rust_decimal
+    _M + "DecimalField": Entry(DECIMAL, (), _decimal, "django_orm_bridge::serde_decimal"),
     # Django writes a datetime with `+00:00` (chrono's serde: `Z`) and six-digit fractions
     _M + "DateTimeField": Entry(DATETIME, (), _datetime, "django_orm_bridge::serde_datetime"),
     _M + "DateField": Entry(DATE, (), _date),
@@ -277,9 +289,16 @@ def serde_attrs(field: dict, rust_name_: str) -> list[str]:
     """The items of the field's `#[serde(...)]` attribute: the Django name of a keyword field, and
     the module that writes the JSON form when the type's own impl does not."""
     attrs = [f"rename = {rust_string(field['name'])}"] if rust_name_ != field["name"] else []
-    with_ = entry(field).serde_with
-    if with_:
-        attrs.append(f"with = {rust_string(with_ + '::option' if field['null'] else with_)}")
+    found = entry(field)
+    with_ = found.serde_with
+    if not with_:
+        return attrs
+    with_ += "::option" if field["null"] else ""
+    if found.rust == DECIMAL:   # written at the column's scale: `0.00`, as Django writes it
+        attrs += [f"serialize_with = {rust_string(f'{with_}::serialize::<{decimal_places(field)}, _>')}",
+                  f"deserialize_with = {rust_string(with_ + '::deserialize')}"]
+    else:
+        attrs.append(f"with = {rust_string(with_)}")
     return attrs
 
 

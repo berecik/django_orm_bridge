@@ -429,3 +429,34 @@ def _module_path(m) -> str:
 
     label = f"{m['app']}.{m['name']}"
     return f"{_module(m['app'], label).removeprefix('r#')}/{_module(m['name'], label).removeprefix('r#')}"
+
+
+def test_every_decimal_field_writes_text_at_its_scale(desc, rendered):
+    """rust_decimal's own serde follows the features other crates enable (`serde-with-float` writes
+    numbers): every decimal field names the support crate's text form, at the column's scale."""
+    seen = 0
+    for m in desc["models"]:
+        text = rendered[f"src/generated/{_module_path(m)}.rs"]
+        for f in m["fields"]:
+            if get_target("rust").rust_type({**f, "model": f"{m['app']}.{m['name']}"}).removeprefix("Option<") \
+                    .removesuffix(">") != "django_orm_bridge::types::Decimal":
+                continue
+            seen += 1
+            places = re.fullmatch(r"numeric\(\d+, ?(\d+)\)", f["db_type"])[1]
+            module = "django_orm_bridge::serde_decimal" + ("::option" if f["null"] else "")
+            name = get_target("rust").rust_name(f["name"])
+            assert (f'#[serde(serialize_with = "{module}::serialize::<{places}, _>", '
+                    f'deserialize_with = "{module}::deserialize")]\n    pub {name}: ') in text, (m["name"], f["name"])
+    assert seen >= 1
+
+
+def test_a_nullable_decimal_carries_it_too():
+    desc = describe()
+    defaults = next(m for m in desc["models"] if m["name"] == "Defaults")
+    price = next(f for f in defaults["fields"] if f["name"] == "price")
+    defaults["fields"].append({**price, "name": "maybe", "column": "maybe", "null": True,
+                               "db_type": "numeric(12, 3)"})
+    text = render(desc).always["src/generated/shapes/defaults.rs"]
+    assert ('#[serde(serialize_with = "django_orm_bridge::serde_decimal::option::serialize::<3, _>", '
+            'deserialize_with = "django_orm_bridge::serde_decimal::option::deserialize")]\n'
+            '    pub maybe: Option<django_orm_bridge::types::Decimal>,') in text

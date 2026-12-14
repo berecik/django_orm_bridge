@@ -16,7 +16,12 @@ NO_FEATURE = ('Cargo.toml has no feature "seaorm": add the [features] block and 
               "(see README, Upgrading from 0.1)")
 _GATE = re.compile(r'#\[cfg\(\s*feature\s*=\s*"seaorm"\s*\)\]')
 _FILE_GATE = re.compile(r'#!\[cfg\(\s*feature\s*=\s*"seaorm"\s*\)\]')
-_NAMES_SEAORM = re.compile(r"\bsea_orm\b|\bActiveModelBehavior\b")
+# What a generated model module has only with the feature: SeaORM's derive output, the Relation
+# enum, and the write, delete and expression functions (`tests/test_generate.py` checks this list
+# against a rendered model file). Not `collect`, crate-internal and a common iterator method.
+SEAORM_ONLY = ("Entity", "Column", "PrimaryKey", "ActiveModel", "Relation", "apply_write_defaults", "insert_many",
+               "update_many", "delete_cascade")
+_NAMES_SEAORM = re.compile(r"\bsea_orm\b|\bActiveModelBehavior\b|\b(?:" + "|".join(SEAORM_ONLY) + r")\b|\w+_expr\b")
 
 
 def refusals(out: Path) -> list[str]:
