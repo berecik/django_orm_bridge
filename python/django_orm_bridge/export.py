@@ -25,10 +25,12 @@ def describe(using: str = "default") -> dict:
     connection = connections[using]
     exported = _exported_models()
     labels = {m._meta.label for m in exported}
+    loader = MigrationLoader(None)
+    migrated = loader.project_state().apps
     return {
         "format": FORMAT,
-        "schema": _schema([m._meta.app_label for m in exported]),
-        "models": [_model(m, connection, labels) for m in exported],
+        "schema": _schema(loader, [m._meta.app_label for m in exported]),
+        "models": [_model(m, connection, labels, migrated) for m in exported],
     }
 
 
@@ -65,8 +67,7 @@ def _exported_models() -> list:
     return sorted(found, key=lambda m: (m._meta.app_label, m._meta.model_name))
 
 
-def _schema(app_labels) -> dict:
-    loader = MigrationLoader(None)
+def _schema(loader, app_labels) -> dict:
     graph = loader.graph
     migrations, replaced = {}, {}
     for app in sorted(set(app_labels)):
@@ -205,9 +206,25 @@ def _returns(annotation) -> str:
     return str(annotation)
 
 
-def _model(model, connection, labels) -> dict:
+def _migrated_pk(model, migrated):
+    """The primary key of an automatic many-to-many table as its migration created it.
+
+    Django gives the model the key of its app's `default_auto_field`, but a migration builds the
+    table from a historical model, which takes `DEFAULT_AUTO_FIELD`: `auth_user_groups.id` is a
+    bigint when the project's default is `BigAutoField`, though `User.groups.through` says
+    `AutoField`. The database is what the generated code reads, so its key wins."""
+    if not model._meta.auto_created:
+        return None
+    try:
+        return migrated.get_model(model._meta.label)._meta.pk
+    except LookupError:   # an app without migrations: its tables are made from the models
+        return None
+
+
+def _model(model, connection, labels, migrated) -> dict:
     meta = model._meta
-    own = meta.local_fields
+    pk = _migrated_pk(model, migrated)
+    own = [pk if pk is not None and f.primary_key else f for f in meta.local_fields]
     return {
         "app": meta.app_label,
         "name": meta.object_name,

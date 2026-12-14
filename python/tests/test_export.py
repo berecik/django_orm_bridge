@@ -183,3 +183,13 @@ def test_unknown_entries_stop(settings, key, entry):
     settings.ORM_BRIDGE = {key: [entry]}
     with pytest.raises(ExportError, match=rf"ORM_BRIDGE\['{key}'\] names '{re.escape(entry)}', which is not an installed app or model"):
         describe()
+
+
+def test_an_automatic_many_to_many_table_has_the_key_its_migration_made():
+    # auth's models take AutoField (its app's default), but the migration built the automatic
+    # through tables from historical models, which take the project's DEFAULT_AUTO_FIELD
+    desc = describe()
+    for label in ("auth.User_groups", "auth.Group_permissions", "auth.User_user_permissions"):
+        pk = field(desc, label, "id")
+        assert (pk["class"], pk["db_type"]) == ("django.db.models.BigAutoField", "bigint"), label
+    assert field(desc, "auth.User", "id")["class"] == "django.db.models.AutoField"
