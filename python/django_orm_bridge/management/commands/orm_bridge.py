@@ -53,7 +53,10 @@ class Command(BaseCommand):
             return
         gone = [rel for rel in generate.orphans(rendered, out) if rel.startswith(generate.CUSTOM_DIR + "/")]
         foreign = generate.foreign(rendered, out)
-        generate.write(rendered, out)
+        try:
+            generate.write(rendered, out)
+        except generate.NotGenerated as error:
+            raise CommandError(str(error)) from error
         for rel in gone:
             self.stdout.write(f"kept: {rel} (its model is gone)")
         for rel in foreign:

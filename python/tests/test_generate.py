@@ -51,21 +51,21 @@ def test_keyword_and_column_name(crate):
 def test_custom_file_survives_regeneration_and_check_ignores_it(crate):
     custom = crate / "src/custom/shop/product.rs"
     custom.write_text(custom.read_text() + "\n// mine\n")
-    (crate / "src/generated/shop/product.rs").write_text("stale")
+    (crate / "src/generated/shop/product.rs").write_text(GENERATED + "\nstale\n")
     generate(crate)
     assert custom.read_text().endswith("// mine\n")
-    assert (crate / "src/generated/shop/product.rs").read_text() != "stale"
+    assert (crate / "src/generated/shop/product.rs").read_text() != GENERATED + "\nstale\n"
     generate(crate, "--check")   # no SystemExit
 
 
 def test_check_reports_and_writes_nothing(crate, capsys):
     target = crate / "src/generated/shop/product.rs"
-    target.write_text("stale")
+    target.write_text(GENERATED + "\nstale\n")
     (crate / "src/custom/shop/tagged.rs").unlink()
     capsys.readouterr()
     with pytest.raises(SystemExit) as e:
         generate(crate, "--check")
-    assert e.value.code == 1 and target.read_text() == "stale"
+    assert e.value.code == 1 and target.read_text() == GENERATED + "\nstale\n"
     assert not (crate / "src/custom/shop/tagged.rs").exists()
     assert capsys.readouterr().out.splitlines() == [
         "differs: src/generated/shop/product.rs",
@@ -130,6 +130,22 @@ def test_a_changed_generated_test_file_is_reported_and_rewritten(crate, capsys):
     assert capsys.readouterr().out.splitlines() == ["differs: tests/smoke.rs"]
     generate(crate)
     assert smoke.read_text() == text
+
+
+@pytest.mark.parametrize("rel", ["tests/smoke.rs", "src/generated/shop/product.rs"])
+def test_a_file_without_the_header_where_a_generated_one_goes_stops(crate, capsys, rel):
+    mine = crate / rel
+    mine.write_text("// mine\n")
+    (crate / "src/generated/shop/tagged.rs").unlink()
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        generate(crate, "--check")
+    assert capsys.readouterr().out.splitlines() == [f"not generated: {rel}", "missing: src/generated/shop/tagged.rs"]
+    with pytest.raises(CommandError, match=rf"^{re.escape(rel)} exists and is not a generated file; "
+                                           r"move it away or delete it$"):
+        generate(crate)
+    assert mine.read_text() == "// mine\n"
+    assert not (crate / "src/generated/shop/tagged.rs").exists()   # nothing is written
 
 
 def add_helpers(crate):
