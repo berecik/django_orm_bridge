@@ -12,6 +12,7 @@ INSTALLED_APPS = [
     "django_orm_bridge",
     "tests.example.shop",
     "tests.example.rules",
+    "tests.example.shapes",
 ]
 
 DATABASES = {

@@ -6,10 +6,11 @@
 //! parallel: each one makes the rows it needs and reads back only those.
 
 use django_models::auth::user;
+use django_models::shapes::{defaults, place};
 use django_models::shop::{category, product, shop, shop_categories};
 use django_orm_bridge::{BridgeError, Geometry};
 use sea_orm::entity::prelude::*;
-use sea_orm::{ActiveValue::Set, Database, DatabaseConnection};
+use sea_orm::{ActiveValue::Set, Database, DatabaseConnection, QueryOrder};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -105,8 +106,29 @@ async fn values_the_caller_set_are_kept() -> TestResult {
     let stored = shop_in_db(&db, s.id).await?;
     assert_eq!(stored.name, "Mine");
     assert_eq!(stored.meta, serde_json::json!({"k": 1}));
-    assert_eq!(stored.opened, opened);
+    assert!(stored.opened > opened); // auto_now_add: Django overwrites it on insert
     assert!(stored.changed > opened); // auto_now: Django overwrites it on every save
+    Ok(())
+}
+
+#[tokio::test]
+async fn constant_defaults_are_what_django_writes() -> TestResult {
+    // `tests/e2e/rows.py` saved a `Defaults` and a `Place` through Django with every default left
+    // alone: those are the first rows; a row inserted from Rust the same way must hold the same values
+    let db = connect().await?;
+    let django = defaults::Entity::find().order_by_asc(defaults::Column::Id).one(&db).await?.expect("rows.py");
+    let rust = defaults::ActiveModel::default().insert(&db).await?;
+    assert_eq!(defaults::Model { id: django.id, ..rust.clone() }, django);
+    assert_eq!(rust.price.to_string(), "0.00");
+    assert_eq!(rust.spot, Geometry::point(1.5, -2.25, 4326));
+
+    let django = place::Entity::find().order_by_asc(place::Column::Id).one(&db).await?.expect("rows.py");
+    assert_eq!(django.title, "django defaults");
+    let rust = place::ActiveModel { title: Set("rust defaults".into()), ..Default::default() }.insert(&db).await?;
+    assert_eq!(rust.location, Geometry::point(0.0, 0.0, 4326)); // the real model's default
+    assert_eq!(rust.location, django.location);
+    assert_eq!((rust.r#type, rust.image_file), (None, None));
+    assert!(rust.created_date > django.created_date);
     Ok(())
 }
 

@@ -2,11 +2,15 @@
 
 They make the translated members interesting: file URLs joined to `MEDIA_URL` (with a space),
 an empty file name, URLs and NULLs; prices that divide to exact and inexact floats, zero and below
-zero, on both sides of the premium tier; titles with unicode, quotes and braces.
+zero, on both sides of the premium tier; titles with unicode, quotes and braces. The unusual
+shapes of `tests/example/shapes`: a parent row on its own and under children, a user-like row with
+and without an email, rows keyed by UUIDs, places on a geography column (one at the real model's
+default point), and a row of every constant default left as Django writes it.
 """
 
-from django.contrib.gis.geos import Point
+from django.contrib.gis.geos import Point, Polygon
 
+from tests.example.shapes.models import Account, Area, Base, Child, Defaults, Place, Token
 from tests.example.shop.models import Product, Shop
 
 SHOPS = [
@@ -32,3 +36,15 @@ def load():
     shops = [Shop.objects.create(**values) for values in SHOPS]
     for i, (title, price) in enumerate(PRODUCTS):
         Product.objects.create(shop=shops[i % 2], title=title, price_cents=price)
+    # the first rows of Defaults and Place: tests/e2e/writes.rs compares rows Rust inserts with them
+    Defaults.objects.create()
+    Place.objects.create(title="django defaults")
+    Place.objects.create(title="Warsaw", location=Point(21.0122, 52.2297, srid=4326), type="city")
+    Area.objects.create(shape=Polygon(((0, 0), (1, 0), (1, 1), (0, 0)), srid=4326))
+    Base.objects.create(name="Plain")
+    Child.objects.create(name="Kid", extra="EXTRA")
+    Child.objects.create(name="ünïcode", extra="Mixed Case")
+    owner = Account.objects.create(username="ann", email="Ann@Example.com")
+    Account.objects.create(username="bob", email="")
+    Token.objects.create(code="a", order=-3, match="b", owner=owner)
+    Token.objects.create(code="b")

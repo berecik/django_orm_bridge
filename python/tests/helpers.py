@@ -78,3 +78,4 @@ def render(desc):
 
 def write_native_members(crate):
     add_to_impl(crate / "src/custom/shop/shop.rs", "fn score(&self) -> f64 { 1.0 }")
+    add_to_impl(crate / "src/custom/shapes/child.rs", 'fn shout(&self) -> String { "CHILD".into() }')

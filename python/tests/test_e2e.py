@@ -30,7 +30,9 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     written = migrated_database.django("orm_bridge", "parity", "--out", str(parity))
     assert written.returncode == 0, written.stderr
     entries = json.loads(parity.read_text(encoding="utf-8"))
-    assert len(entries) == 5 * 3 + 8 * 2   # shops: lon, lat, picture; products: label, tier
+    # shops: lon, lat, picture; products: label, tier; shapes: 3 Base rows (two of them under a Child)
+    # shout, 2 Child whisper, 2 Account handle, 2 Token label, 2 Place longitude and latitude
+    assert len(entries) == 5 * 3 + 8 * 2 + 3 + 2 + 2 + 2 + 2 * 2
 
     write_native_members(crate)
     add_to_impl(crate / "src/custom/shop/product.rs", 'fn tier(&self) -> String { "mine".into() }')
@@ -44,8 +46,8 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert "warning" not in result.stderr, result.stderr
     for name in ("smoke", "parity", *E2E):
         assert f"Running tests/{name}.rs" in result.stderr, result.stderr
-    assert "test result: ok. 8 passed" in result.stdout, result.stdout   # writes.rs
-    assert "test result: ok. 9 passed" in result.stdout, result.stdout   # deletes.rs, as tests/test_delete_rules.py
+    # writes.rs, and deletes.rs (as tests/test_delete_rules.py)
+    assert result.stdout.count("test result: ok. 9 passed") == 2, result.stdout
     assert "test result: ok. 3 passed" in result.stdout, result.stdout   # members.rs
     assert f"parity: compared {len(entries)} values, skipped 0 where Python raised" in result.stdout, result.stdout
 
