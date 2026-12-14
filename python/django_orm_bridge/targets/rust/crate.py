@@ -330,27 +330,39 @@ def _tree_type(t, where: str) -> str:
     return _SCALARS[t]
 
 
-def _expression(entity: _Entity, member: dict) -> tuple[str | None, str]:
-    """The trait's declaration of an `@expression` member (native only) and its free function."""
+def sql_constant(member_name: str) -> str:
+    """The name of the constant holding an `@expression` member's SQL: `PRODUCT_COUNT_SQL`."""
+    return f"{member_name.upper()}_SQL"
+
+
+def _expression(entity: _Entity, member: dict) -> tuple[str | None, str | None, str]:
+    """The trait's declaration of an `@expression` member (native only), the constant of its SQL
+    (not native; plain), and its free function (SeaORM)."""
     name = types.rust_name(f"{member['name']}_expr", entity.label)
     returns = "sea_orm::sea_query::SimpleExpr"
     where = f"{entity.label}.{member['name']}"
     if member["rust"] == "native":
         function = (f"/// {where}: written natively in the custom file.\n"
                     f"pub fn {name}() -> {returns} {{\n    <Model as {entity.trait}>::{name}()\n}}")
-        return f"    {CFG_SEAORM}\n    fn {name}() -> {returns};", function
-    return None, (f"/// {where}: the SQL of the Django expression, on this entity's table.\n"
-                  f"pub fn {name}() -> {returns} {{\n    Expr::cust({types.rust_string(member['sql'])})\n}}")
+        return f"    {CFG_SEAORM}\n    fn {name}() -> {returns};", None, function
+    const = sql_constant(member["name"])
+    constant = (f"/// {where}: the SQL of the Django expression, a subquery correlated to this model's table\n"
+                f"/// by its own name ({entity.desc['table']}): select it from that table, not aliased.\n"
+                f"pub const {const}: &str = {types.rust_string(member['sql'])};")
+    function = (f"/// {where}: [`{const}`] as a SeaORM expression, on this entity's table.\n"
+                f"pub fn {name}() -> {returns} {{\n    Expr::cust({const})\n}}")
+    return None, constant, function
 
 
 def _shared(entity: _Entity) -> tuple[list[str], list[str]]:
     """The trait of the shared members and the struct holding their generated bodies when there are
-    some; and the functions of the `@expression` members, which name SeaORM."""
-    methods, bodies, expressions = [], [], []
+    some, and the SQL constants of the `@expression` members; and their functions, which name SeaORM."""
+    methods, bodies, constants, expressions = [], [], [], []
     for member in entity.desc["members"]:
         if member["kind"] == "expression":
-            declared, function = _expression(entity, member)
+            declared, constant, function = _expression(entity, member)
             methods += [declared] if declared else []
+            constants += [constant] if constant else []
             expressions.append(function)
             continue
         name = types.rust_name(member["name"], entity.label)
@@ -371,7 +383,7 @@ def _shared(entity: _Entity) -> tuple[list[str], list[str]]:
     head = f"pub trait {entity.trait}: std::borrow::Borrow<Model>"
     trait = doc + (f"{head} {{}}" if not methods else f"{head} {{\n" + "\n\n".join(methods) + "\n}")
     if not bodies:
-        return [trait], expressions
+        return [trait, *constants], expressions
     return [
         "/// The generated bodies of the shared members, which the trait's methods use by default.\n"
         "pub struct Generated<'a>(pub &'a Model);",
@@ -379,6 +391,7 @@ def _shared(entity: _Entity) -> tuple[list[str], list[str]]:
         "    fn deref(&self) -> &Model {\n        self.0\n    }\n}",
         "impl Generated<'_> {\n" + "\n\n".join(bodies) + "\n}",
         trait,
+        *constants,
     ], expressions
 
 

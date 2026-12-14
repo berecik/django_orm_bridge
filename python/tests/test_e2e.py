@@ -47,6 +47,13 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     rows = migrated_database.django("shell", "-c", "from tests.e2e.rows import load; load()")
     assert rows.returncode == 0, rows.stderr
     parity = tmp_path / "parity.json"
+    expressions = tmp_path / "expressions.json"
+    dumped = migrated_database.django("shell", "-c", (
+        "import json; from tests.example.shop.models import Shop; "
+        f"open({str(expressions)!r}, 'w').write(json.dumps([{{'pk': s.pk, 'product_count': s.product_count, "
+        "'cheap_count': s.cheap_count} for s in Shop.objects.order_by('pk')]))"))
+    assert dumped.returncode == 0, dumped.stderr
+    assert any(e["product_count"] > 0 for e in json.loads(expressions.read_text(encoding="utf-8")))
     rows_file = tmp_path / "rows.json"
     written = migrated_database.django("orm_bridge", "parity", "--out", str(parity), "--rows", str(rows_file))
     assert written.returncode == 0, written.stderr
@@ -92,14 +99,15 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     # 2. with SeaORM, against the database
     result = cargo_merged(crate, "test", *SEAORM, "--", "--show-output",
                           env={"DATABASE_URL": migrated_database.url, "BRIDGE_PARITY_FILE": str(parity),
-                               "BRIDGE_MEDIA_URL": settings.MEDIA_URL})
+                               "BRIDGE_MEDIA_URL": settings.MEDIA_URL, "BRIDGE_EXPRESSIONS_FILE": str(expressions)})
     assert result.returncode == 0, result.stdout
     assert "warning" not in result.stdout, result.stdout
     ran = ran_tests(result.stdout)
     for name in ("smoke", "parity", *E2E):
         assert ran.get(name, 0) > 0, (name, ran)
     # writes.rs, and deletes.rs (as tests/test_delete_rules.py); members.rs
-    assert (ran["writes"], ran["deletes"], ran["members"]) == (9, 9, 3), ran
+    assert (ran["writes"], ran["deletes"], ran["members"]) == (9, 9, 4), ran
+    assert "expressions: compared 5 rows" in result.stdout, result.stdout   # the @expression SQL, SQLx and SeaORM
     assert result.stdout.count("test result: ok. 9 passed") == 2, result.stdout
     assert f"parity: compared {len(entries)} values, skipped 0 where Python raised" in result.stdout, result.stdout
     assert "serde: skipped (BRIDGE_ROWS_FILE is not set)" in result.stdout, result.stdout

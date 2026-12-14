@@ -1,4 +1,5 @@
 import copy
+import json
 import re
 import tomllib
 
@@ -415,11 +416,26 @@ def test_expression_members(crate):
     src = (crate / "src/generated/shop/shop.rs").read_text()
     for name in ("product_count", "cheap_count"):
         sql = member_desc(describe(), "shop.Shop", name)["sql"]
-        assert (f"/// shop.Shop.{name}: the SQL of the Django expression, on this entity's table.\n"
+        const = f"{name.upper()}_SQL"
+        # the SQL as a plain constant, exactly the description's text
+        match = re.search(rf'\n(.*)\npub const {const}: &str = (".*");\n', src)
+        assert match and match[2] == rust_string(sql), name
+        assert match[1].startswith("///"), match[1]   # no cfg: the plain build has it
+        assert (f"/// shop.Shop.{name}: [`{const}`] as a SeaORM expression, on this entity's table.\n"
                 f'#[cfg(feature = "seaorm")]\n'
                 f"pub fn {name}_expr() -> sea_orm::sea_query::SimpleExpr {{\n"
-                f"    Expr::cust({rust_string(sql)})\n}}\n") in src
+                f"    Expr::cust({const})\n}}\n") in src
     assert "_expr" not in src.split("pub trait ShopShared")[1].split("\n}\n")[0]
+
+
+def test_the_sql_constant_reads_back_as_the_description_holds_it():
+    desc = describe()
+    member = member_desc(desc, "shop.Shop", "cheap_count")
+    member["sql"] = 'SELECT "a" \\ {braces} \n\'it\'s\''
+    src = render(desc).always["src/generated/shop/shop.rs"]
+    literal = re.search(r'\npub const CHEAP_COUNT_SQL: &str = (".*");\n', src)[1]
+    # a Rust string literal with these escapes reads as JSON does
+    assert json.loads(literal) == member["sql"]
 
 
 def native_expression():
@@ -436,6 +452,7 @@ NATIVE_EXPRESSION = ('#[cfg(feature = "seaorm")]\n    '
 
 def test_a_native_expression_is_written_in_the_custom_file():
     src = render(native_expression()).always["src/generated/shop/shop.rs"]
+    assert "PRODUCT_COUNT_SQL" not in src and "CHEAP_COUNT_SQL" in src
     trait = src.split("pub trait ShopShared")[1].split("\n}\n")[0]
     assert trait.endswith("\n    fn score(&self) -> f64;\n\n"
                           '    #[cfg(feature = "seaorm")]\n    fn product_count_expr() -> sea_orm::sea_query::SimpleExpr;')

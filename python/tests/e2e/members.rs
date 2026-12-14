@@ -85,6 +85,50 @@ async fn an_expression_with_a_filter_and_a_quote() -> TestResult {
     Ok(())
 }
 
+/// `BRIDGE_EXPRESSIONS_FILE`: what Django computed for the `@expression` members of every
+/// `shop.Shop` row that `tests/e2e/rows.py` wrote, `[{"pk", "product_count", "cheap_count"}]`.
+#[tokio::test]
+async fn the_sql_constants_compute_what_django_computes() -> TestResult {
+    let Ok(path) = std::env::var("BRIDGE_EXPRESSIONS_FILE") else {
+        println!("expressions: skipped (BRIDGE_EXPRESSIONS_FILE is not set)");
+        return Ok(());
+    };
+    let django: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+    let pks: Vec<i64> = django.iter().map(|row| row["pk"].as_i64().expect("a pk")).collect();
+    assert!(!pks.is_empty(), "no shop.Shop rows to compare");
+    let db = connect().await?;
+    for (name, sql, expr) in [
+        ("product_count", shop::PRODUCT_COUNT_SQL, shop::product_count_expr()),
+        ("cheap_count", shop::CHEAP_COUNT_SQL, shop::cheap_count_expr()),
+    ] {
+        let expected: Vec<(i64, i64)> = django
+            .iter()
+            .map(|row| (row["pk"].as_i64().unwrap(), row[name].as_i64().expect("a count")))
+            .collect();
+        // SQLx with the constant: the outer query names the table as it is, not aliased
+        let mut by_sqlx: Vec<(i64, i64)> =
+            sea_orm::sqlx::query_as(&format!("SELECT id, {sql} FROM shop_shop WHERE id = ANY($1)"))
+                .bind(&pks)
+                .fetch_all(db.get_postgres_connection_pool())
+                .await?;
+        by_sqlx.sort();
+        assert_eq!(by_sqlx, expected, "{name} through SQLx");
+        // SeaORM with the expression
+        let by_seaorm: Vec<(i64, i64)> = shop::Entity::find()
+            .select_only()
+            .column(shop::Column::Id)
+            .expr_as(expr, name)
+            .filter(shop::Column::Id.is_in(pks.clone()))
+            .order_by_asc(shop::Column::Id)
+            .into_tuple()
+            .all(&db)
+            .await?;
+        assert_eq!(by_seaorm, expected, "{name} through SeaORM");
+    }
+    println!("expressions: compared {} rows", pks.len());
+    Ok(())
+}
+
 #[tokio::test]
 async fn custom_file_overrides_a_generated_member() -> TestResult {
     let db = connect().await?;
