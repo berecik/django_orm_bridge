@@ -1,0 +1,18 @@
+{{ header }}
+
+//! The Django models as SeaORM entities: `<app>::<model>` re-exports the generated module, and
+//! `custom` holds the files that are yours.
+
+// The modules mirror Django's apps and models, so an app may hold a model of its own name.
+#![allow(clippy::module_inception)]
+// The printed members cast every integer operand of float arithmetic alike, literals included.
+#![allow(clippy::unnecessary_cast)]
+
+pub mod custom;
+pub mod generated;
+mod schema_version;
+
+pub use schema_version::SCHEMA_VERSION;
+{% for app in apps %}
+{{ app }}
+{% endfor %}

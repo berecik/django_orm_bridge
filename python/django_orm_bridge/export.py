@@ -1,0 +1,322 @@
+"""Describe every installed Django model as one JSON-able dict: the only input of the generators."""
+
+import datetime
+import decimal
+import hashlib
+import json
+import types
+import typing
+import uuid
+
+from django.apps import apps
+from django.conf import settings
+from django.db import connections, models
+from django.db.models import OuterRef, Subquery
+from django.db.migrations.loader import MigrationLoader
+from django.db.models.fields import NOT_PROVIDED
+
+from .decorators import members_of
+from .fields import class_path
+from .translate import TranslationError, returns_of, translate
+
+FORMAT = 1
+
+
+class ExportError(Exception):
+    pass
+
+
+def describe(using: str = "default") -> dict:
+    connection = connections[using]
+    exported = _exported_models()
+    labels = {m._meta.label for m in exported}
+    loader = MigrationLoader(None)
+    migrated = loader.project_state().apps
+    return {
+        "format": FORMAT,
+        "schema": _schema(loader, [m._meta.app_label for m in exported]),
+        "models": [_model(m, connection, labels, migrated) for m in exported],
+    }
+
+
+def dumps(description: dict) -> str:
+    return json.dumps(description, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+
+
+def _matches(model, entries) -> bool:
+    meta = model._meta
+    return meta.app_label.lower() in entries or meta.label_lower in entries
+
+
+def _entries(config, key) -> set:
+    known = {m._meta.app_label.lower() for m in apps.get_models(include_auto_created=True)}
+    known |= {m._meta.label_lower for m in apps.get_models(include_auto_created=True)}
+    known |= {c.label.lower() for c in apps.get_app_configs()}
+    entries = set()
+    for entry in config.get(key, []):
+        if entry.lower() not in known:
+            raise ExportError(f"ORM_BRIDGE['{key}'] names '{entry}', which is not an installed app or model")
+        entries.add(entry.lower())
+    return entries
+
+
+def _exported_models() -> list:
+    config = getattr(settings, "ORM_BRIDGE", {})
+    include = _entries(config, "INCLUDE")
+    exclude = _entries(config, "EXCLUDE")
+    found = [
+        m
+        for m in apps.get_models(include_auto_created=True)
+        if not m._meta.proxy and (not include or _matches(m, include)) and not _matches(m, exclude)
+    ]
+    return sorted(found, key=lambda m: (m._meta.app_label, m._meta.model_name))
+
+
+def _schema(loader, app_labels) -> dict:
+    graph = loader.graph
+    migrations, replaced = {}, {}
+    for app in sorted(set(app_labels)):
+        names = []
+        for leaf in graph.leaf_nodes(app):
+            names += [n for a, n in graph.forwards_plan(leaf) if a == app and n not in names]
+        if names:
+            migrations[app] = names
+        # the loader keeps a squash and drops what it replaces (nothing counts as applied);
+        # Django records both, so the generated crate must know which names a squash stands for,
+        # and, for a squash that replaces a squash, what the inner one stands for too
+        squashes = [(app, name) for name in names if (app, name) in loader.replacements]
+        while squashes:
+            squash_app, squash = squashes.pop(0)
+            migration = loader.replacements[(squash_app, squash)]
+            replaced.setdefault(squash_app, {})[squash] = [
+                name if a == squash_app else f"{a}.{name}" for a, name in migration.replaces
+            ]
+            squashes += [key for key in migration.replaces if key in loader.replacements]
+    lines = "".join(f"{app}.{name}\n" for app, names in migrations.items() for name in names)
+    return {"hash": hashlib.sha256(lines.encode()).hexdigest(), "migrations": migrations, "replaced": replaced}
+
+
+def _column_class(field) -> str | None:
+    """For a relation, the class of the column it points to (followed through relations)."""
+    if not field.is_relation:
+        return None
+    target = field.target_field
+    while target.is_relation:
+        target = target.target_field
+    return class_path(type(target))
+
+
+def _geometry_default(field, value) -> dict:
+    """A GEOS constant: a 2D point as its coordinates and SRID (Django saves a point without an
+    SRID in the field's); any other geometry as opaque, by its EWKT."""
+    from django.contrib.gis.geos import Point
+
+    if isinstance(value, Point) and not value.hasz:
+        srid = value.srid if value.srid is not None else getattr(field, "srid", None)
+        return {"kind": "constant", "type": "point", "value": {"x": value.x, "y": value.y, "srid": srid}}
+    return {"kind": "opaque", "repr": f"GEOSGeometry({value.ewkt!r})"}
+
+
+def _typed(field, value) -> dict | None:
+    """A constant JSON has no value for, as text with its type; None for an unknown one."""
+    if isinstance(value, decimal.Decimal):
+        return {"kind": "constant", "type": "decimal", "value": str(value)}
+    if isinstance(value, uuid.UUID):
+        return {"kind": "constant", "type": "uuid", "value": str(value)}
+    for kind in (datetime.datetime, datetime.date, datetime.time):   # a datetime is a date too
+        if isinstance(value, kind):
+            return {"kind": "constant", "type": kind.__name__, "value": value.isoformat()}
+    if type(value).__module__.startswith("django.contrib.gis.geos."):
+        return _geometry_default(field, value)
+    return None
+
+
+def _default(field, where: str) -> dict:
+    """A field's default: none, a constant (JSON, or text with a type tag), a callable by its dotted
+    path (`path` None when it has none, e.g. a `functools.partial`), or opaque (by its repr)."""
+    if not field.has_default():
+        return {"kind": "none"}
+    value = field.default
+    if callable(value):
+        qualname, module = getattr(value, "__qualname__", None), getattr(value, "__module__", None)
+        if not (isinstance(qualname, str) and isinstance(module, str)):
+            kind = type(value)
+            return {"kind": "callable", "path": None, "of": f"{kind.__module__}.{kind.__qualname__}"}
+        if "<" in qualname:
+            raise ExportError(f"{where} has a default that is a lambda or local function; use a named function")
+        return {"kind": "callable", "path": f"{module}.{qualname}"}
+    typed = _typed(field, value)
+    if typed is not None:
+        return typed
+    try:
+        json.dumps(value)
+    except (TypeError, ValueError):
+        return {"kind": "opaque", "repr": repr(value)}
+    return {"kind": "constant", "value": value}
+
+
+def _field(field, connection, where: str) -> dict:
+    return {
+        "name": field.attname,
+        "column": field.column,
+        "class": class_path(type(field)),
+        "target_class": _column_class(field),
+        "db_type": field.db_type(connection),
+        "null": field.null,
+        "pk": field.primary_key,
+        "unique": field.unique,
+        "max_length": field.max_length,
+        "auto_now": getattr(field, "auto_now", False),
+        "auto_now_add": getattr(field, "auto_now_add", False),
+        "default": _default(field, where),
+    }
+
+
+def _accessor(rel) -> str | None:
+    """The reverse accessor name; None when the relation is hidden (`related_name="+"`)."""
+    return None if rel.hidden else rel.get_accessor_name()
+
+
+def _on_delete_table() -> dict:
+    """Known `on_delete` objects -> (name, database level); `DB_*` exist from Django 6.1 on."""
+    table = {}
+    for name in ("CASCADE", "PROTECT", "RESTRICT", "SET_NULL", "SET_DEFAULT", "DO_NOTHING"):
+        table[getattr(models, name)] = (name, False)
+        if db_variant := getattr(models, f"DB_{name}", None):
+            table[db_variant] = (name, True)
+    return table
+
+
+def _on_delete(field, where: str) -> tuple[str, bool]:
+    try:
+        return _on_delete_table()[field.remote_field.on_delete]
+    except KeyError:
+        name = getattr(field.remote_field.on_delete, "__name__", repr(field.remote_field.on_delete))
+        raise ExportError(
+            f"{where}: on_delete {name} cannot be exported; only CASCADE, PROTECT, RESTRICT, "
+            "SET_NULL, SET_DEFAULT, DO_NOTHING and their database-level forms are supported"
+        ) from None
+
+
+def _target(model, field, labels, to=None) -> str:
+    """The label of the model a relation points to; a proxy's rows are those of its concrete model."""
+    target = (to or field.remote_field.model)._meta.concrete_model._meta.label
+    if target not in labels:
+        raise ExportError(f"{model._meta.label}.{field.name} points to {target}, which is excluded")
+    return target
+
+
+def _relation(model, field, labels) -> dict:
+    on_delete, db_on_delete = _on_delete(field, f"{model._meta.label}.{field.name}")
+    return {
+        "name": field.name,
+        "kind": "one_to_one" if field.one_to_one else "foreign_key",
+        "column": field.column,
+        "to": _target(model, field, labels),
+        "to_field": field.target_field.name,
+        "null": field.null,
+        "on_delete": on_delete,
+        "db_on_delete": db_on_delete,
+        "related_name": _accessor(field.remote_field),
+    }
+
+
+def _many_to_many(model, field, labels) -> dict:
+    return {
+        "name": field.name,
+        "to": _target(model, field, labels),
+        "through": _target(model, field, labels, to=field.remote_field.through),
+        "related_name": _accessor(field.remote_field),
+    }
+
+
+def _reverse(model, labels) -> list:
+    found = [
+        {
+            "name": rel.get_accessor_name(),
+            "from": rel.related_model._meta.label,
+            "via": rel.field.name,
+            "kind": "one_to_one" if rel.one_to_one else "foreign_key",
+        }
+        for rel in model._meta.related_objects
+        if (rel.one_to_many or rel.one_to_one) and rel.related_model._meta.label in labels
+    ]
+    return sorted(found, key=lambda r: r["name"])
+
+
+def _returns(annotation) -> str:
+    """An annotation as text, the same on every Python version: a union is written `X | Y`
+    (`Optional[str]` is `str | None`), which Python's own text of it is only from 3.14 on."""
+    if annotation is None or annotation is type(None):
+        return "None"
+    if typing.get_origin(annotation) in (types.UnionType, typing.Union):
+        return " | ".join(_returns(a) for a in typing.get_args(annotation))
+    if isinstance(annotation, type):
+        return annotation.__qualname__
+    return str(annotation)
+
+
+def _migrated_pk(model, migrated):
+    """The primary key of an automatic many-to-many table as the migration state builds it.
+
+    Django gives the model the key of its app's `default_auto_field`, but a migration builds the
+    table from a historical model, which takes `DEFAULT_AUTO_FIELD`: `auth_user_groups.id` is a
+    bigint when the project's default is `BigAutoField`, though `User.groups.through` says
+    `AutoField`. This is the key a migration creates under the current `DEFAULT_AUTO_FIELD`; a
+    table created before that setting changed keeps its older type, which only the database
+    shows (the generated smoke test fails on it), not the export."""
+    if not model._meta.auto_created:
+        return None
+    try:
+        return migrated.get_model(model._meta.label)._meta.pk
+    except LookupError:   # an app without migrations: its tables are made from the models
+        return None
+
+
+def _model(model, connection, labels, migrated) -> dict:
+    meta = model._meta
+    pk = _migrated_pk(model, migrated)
+    own = [pk if pk is not None and f.primary_key else f for f in meta.local_fields]
+    return {
+        "app": meta.app_label,
+        "name": meta.object_name,
+        "table": meta.db_table,
+        "managed": meta.managed,
+        "pk": meta.pk.attname,
+        "fields": [_field(f, connection, f"{meta.label}.{f.name}") for f in own],
+        "relations": [_relation(model, f, labels) for f in own if f.is_relation and f.remote_field],
+        "many_to_many": [_many_to_many(model, f, labels) for f in meta.local_many_to_many],
+        "reverse": _reverse(model, labels),
+        "members": [_member(model, m, connection) for m in members_of(model)],
+    }
+
+
+def _expression_sql(model, member, connection) -> str:
+    """The expression as one scalar SQL text, correlated to the model's own unaliased table."""
+    manager = model._base_manager.using(connection.alias)
+    inner = manager.filter(pk=OuterRef("pk")).annotate(_v=member.expr).values("_v")
+    query = manager.annotate(_v=Subquery(inner)).query
+    sql, params = query.get_compiler(connection=connection).compile(query.annotations["_v"])
+    return connection.ops.compose_sql(sql, params)
+
+
+def _member(model, member, connection) -> dict:
+    try:
+        returns = returns_of(member)
+    except TranslationError as error:
+        raise ExportError(str(error)) from error
+    found = {"name": member.name, "kind": member.kind, "rust": member.rust, "returns": _returns(returns)}
+    if member.kind == "shared" and member.rust == "generated":
+        try:
+            found["tree"] = translate(member, model)
+        except TranslationError as error:
+            raise ExportError(str(error)) from error
+    if member.kind == "expression":
+        try:
+            found["sql"] = _expression_sql(model, member, connection)
+        except Exception as error:
+            if member.rust == "generated":
+                raise ExportError(
+                    f"{model._meta.label}.{member.name}: cannot compile the expression to SQL: {error}"
+                ) from error
+    return found

@@ -1,0 +1,24 @@
+{{ header }}
+
+//! {{ label }}, the table {{ table }}.
+{% if allow %}
+// The model has a field whose Django name is not snake case; Rust keeps that name.
+{{ allow }}
+{% endif %}
+use sea_orm::entity::prelude::*;
+
+#[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+#[sea_orm(table_name = {{ table }})]
+pub struct Model {
+{{ columns }}
+}
+{% for comment in comments %}
+{{ comment }}{% endfor %}
+#[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+{{ relation_enum }}
+{% for item in items %}
+{{ item }}
+{% endfor %}
+// The custom file: yours, created once, never overwritten.
+#[path = "{{ custom }}"]
+pub mod custom;
