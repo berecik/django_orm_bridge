@@ -13,6 +13,19 @@ pub enum BridgeError {
         model: &'static str,
         by: &'static str,
     },
+    /// The applied migrations are not those the models were generated from. Entries are `app.name`.
+    #[error(
+        "database schema differs from the generated models: missing [{}], unexpected [{}]",
+        .missing.join(", "),
+        .unexpected.join(", ")
+    )]
+    Schema {
+        missing: Vec<String>,
+        unexpected: Vec<String>,
+    },
+    /// The database has no `django_migrations` table: Django never migrated it.
+    #[error("the database has no django_migrations table")]
+    NoMigrationsTable,
     /// The database failed.
     #[error(transparent)]
     Db(#[from] DbErr),

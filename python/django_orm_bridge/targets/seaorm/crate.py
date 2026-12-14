@@ -362,6 +362,16 @@ def _lib(apps: dict[str, list[_Entity]]) -> str:
     return _render("lib.rs", {"header": HEADER_GENERATED, "apps": blocks})
 
 
+def _schema_version(schema: dict) -> str:
+    migrations = "".join(
+        f"    ({types.rust_string(app)}, &[{', '.join(types.rust_string(n) for n in names)}]),\n"
+        for app, names in sorted(schema["migrations"].items())
+    )
+    return _render("schema_version.rs", {
+        "header": HEADER_GENERATED, "hash": types.rust_string(schema["hash"]), "migrations": migrations,
+    })
+
+
 def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
     entities = _entities(description)
     relations = _Relations(entities)
@@ -380,6 +390,7 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
         "sea_orm_features": json.dumps(SEA_ORM_FEATURES, separators=(", ", ": ")),
     })
     rendered.always["src/lib.rs"] = _lib(apps)
+    rendered.always["src/schema_version.rs"] = _schema_version(description["schema"])
     rendered.always[f"{GENERATED_DIR}/mod.rs"] = _mod(apps)
     rendered.once[f"{CUSTOM_DIR}/mod.rs"] = _render("custom_mod.rs", {"header": HEADER_ONCE})
     for app, models in apps.items():

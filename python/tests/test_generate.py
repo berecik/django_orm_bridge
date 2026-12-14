@@ -23,6 +23,14 @@ def test_layout(crate):
         assert (crate / p).is_file(), p
 
 
+def test_schema_version_lists_the_migrations_and_the_hash(crate):
+    text = (crate / "src/schema_version.rs").read_text()
+    assert text.startswith(GENERATED)
+    assert '("shop", &["0001_initial"])' in text
+    assert f'hash: "{describe()["schema"]["hash"]}"' in text
+    assert "pub use schema_version::SCHEMA_VERSION;" in (crate / "src/lib.rs").read_text()
+
+
 def test_keyword_and_column_name(crate):
     src = (crate / "src/generated/shop/shop.rs").read_text()
     assert "pub r#type: Option<String>" in src

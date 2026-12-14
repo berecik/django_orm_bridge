@@ -10,6 +10,9 @@
 
 pub mod custom;
 pub mod generated;
+mod schema_version;
+
+pub use schema_version::SCHEMA_VERSION;
 {% for app in apps %}
 {{ app }}
 {% endfor %}
