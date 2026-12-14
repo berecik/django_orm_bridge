@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 
 SECRET_KEY = "example"
 USE_TZ = True
@@ -22,3 +23,9 @@ DATABASES = {
         "PASSWORD": os.environ.get("BRIDGE_DB_PASSWORD", "postgres"),
     }
 }
+
+# GeoDjango does not find Homebrew's libraries by itself; elsewhere it does.
+for _name, _lib in (("GDAL", "libgdal.dylib"), ("GEOS", "libgeos_c.dylib")):
+    _path = os.environ.get(f"{_name}_LIBRARY_PATH") or str(Path("/opt/homebrew/lib") / _lib)
+    if Path(_path).exists():
+        globals()[f"{_name}_LIBRARY_PATH"] = _path
