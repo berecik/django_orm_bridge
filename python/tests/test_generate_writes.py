@@ -1,25 +1,14 @@
 """Django's write-time behaviour in the generated crate: defaults, auto_now, bulk writes, on_delete."""
 
-import os
-import shutil
-import subprocess
-import sys
-import uuid
-from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import quote
 
-import psycopg
 import pytest
-from django.conf import settings
 
 from django_orm_bridge.export import describe
 from django_orm_bridge.generate import write
 from django_orm_bridge.targets import TargetError, get_target
 from django_orm_bridge.targets.seaorm.writes import constant
 from tests.helpers import REPO, cargo, field, model, relation, render, write_native_members
-
-PYTHON = Path(__file__).resolve().parents[1]
 
 
 def test_a_string_default_is_one_rust_literal(crate):
@@ -179,44 +168,6 @@ def test_set_default_without_a_constant_default_stops():
     relation(desc, "shop.Product", "shop")["on_delete"] = "SET_DEFAULT"
     with pytest.raises(TargetError, match=r"^shop\.Product\.shop: on_delete SET_DEFAULT needs a constant default"):
         render(desc)
-
-
-# --- against a database ---------------------------------------------------------------------------
-
-
-@pytest.fixture
-def migrated_database():
-    """A fresh database on the test server, migrated for the example project; its URL. The Rust
-    process cannot see the rows of pytest-django's test transaction, so it gets a database of its own."""
-    server = settings.DATABASES["default"]
-    name = f"bridge_writes_{uuid.uuid4().hex[:12]}"
-    connect = {"host": server["HOST"], "port": server["PORT"], "user": server["USER"], "password": server["PASSWORD"]}
-    with psycopg.connect(dbname="postgres", autocommit=True, **connect) as admin:
-        admin.execute(f'CREATE DATABASE "{name}"')
-        try:
-            env = {**os.environ, "BRIDGE_DB_NAME": name, "DJANGO_SETTINGS_MODULE": "tests.example.settings",
-                   "PYTHONPATH": str(PYTHON)}
-            migrate = subprocess.run([sys.executable, "-m", "django", "migrate", "--no-input"],
-                                     cwd=PYTHON, env=env, capture_output=True, text=True, check=False)
-            assert migrate.returncode == 0, migrate.stderr
-            yield (f"postgres://{quote(server['USER'], safe='')}:{quote(server['PASSWORD'], safe='')}"
-                   f"@{server['HOST']}:{server['PORT']}/{name}")
-        finally:
-            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
-
-
-@pytest.mark.rust
-def test_writes_against_the_database(crate, migrated_database):
-    write_native_members(crate)
-    (crate / "tests").mkdir()
-    for name in ("writes", "deletes"):
-        shutil.copy(PYTHON / f"tests/e2e/{name}.rs", crate / f"tests/{name}.rs")
-    result = cargo(crate, "test", "--test", "writes", "--test", "deletes", bridge_path=REPO / "rust",
-                   env={"DATABASE_URL": migrated_database})
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "warning" not in result.stderr, result.stderr
-    assert "test result: ok. 8 passed" in result.stdout, result.stdout   # writes.rs
-    assert "test result: ok. 9 passed" in result.stdout, result.stdout   # deletes.rs, as tests/test_delete_rules.py
 
 
 @pytest.mark.parametrize(("cls", "null", "value", "rust"), [

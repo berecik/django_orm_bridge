@@ -5,7 +5,7 @@ from pathlib import Path
 from django.core.management.base import BaseCommand, CommandError
 
 from django_orm_bridge.export import ExportError, describe, dumps
-from django_orm_bridge import generate
+from django_orm_bridge import generate, parity
 from django_orm_bridge.targets import TargetError, get_target
 
 BRIDGE_CRATE = '{ git = "ssh://git@gitlab.com/marysia-app/cityexplorer/django_orm_bridge.git", tag = "v0.1.0" }'
@@ -29,6 +29,10 @@ class Command(BaseCommand):
         gen.add_argument("--check", action="store_true",
                               help="Write nothing; exit 1 listing the files that differ, are missing or are stale.")
         gen.add_argument("--database", default="default")
+        par = sub.add_parser("parity", help="Write the Python values of the generated shared members on every row, "
+                                            "for the generated crate's parity test.")
+        par.add_argument("--out", required=True, help="The JSON file to write.")
+        par.add_argument("--database", default="default", help="The database whose rows are read.")
 
     def handle(self, *args, action, **options):
         getattr(self, f"_{action}")(**options)
@@ -54,6 +58,15 @@ class Command(BaseCommand):
             self.stdout.write(f"kept: {rel} (its model is gone)")
         for rel in foreign:
             self.stdout.write(f"kept: {rel} (not a generated file)")
+
+    def _parity(self, out, database, **_):
+        try:
+            text = parity.dumps(parity.entries(database))
+        except (ExportError, parity.ParityError) as error:
+            raise CommandError(str(error)) from error
+        path = Path(out)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
 
     def _export(self, output, check, database, **_):
         try:

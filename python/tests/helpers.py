@@ -45,7 +45,8 @@ def tree(func, src_model=Product):
     return translate(shared(func).__orm_bridge__, src_model)
 
 
-REPO = Path(__file__).resolve().parents[2]
+PYTHON = Path(__file__).resolve().parents[1]
+REPO = PYTHON.parent
 
 
 def add_to_impl(path, item):

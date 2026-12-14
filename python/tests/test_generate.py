@@ -98,6 +98,40 @@ def test_check_reports_a_stale_generated_file(crate, capsys):
     assert (crate / "src/generated/shop/ghost.rs").exists()
 
 
+def test_generated_test_files(crate):
+    for name in ("smoke", "parity"):
+        assert (crate / f"tests/{name}.rs").read_text().startswith(GENERATED + "\n"), name
+
+
+def test_a_stale_generated_test_file_goes_and_the_developers_tests_stay(crate, capsys):
+    (crate / "tests/old.rs").write_text(GENERATED + "\nx\n")
+    (crate / "tests/mine.rs").write_text("// mine\n")
+    (crate / "tests/data").mkdir()
+    (crate / "tests/data/rows.json").write_text("[]")
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        generate(crate, "--check")
+    assert capsys.readouterr().out.splitlines() == ["stale: tests/old.rs"]
+    generate(crate)
+    assert not (crate / "tests/old.rs").exists()
+    assert (crate / "tests/mine.rs").read_text() == "// mine\n"
+    assert (crate / "tests/data/rows.json").read_text() == "[]"
+    assert capsys.readouterr().out == ""   # the developer's own tests are not reported
+    generate(crate, "--check")
+
+
+def test_a_changed_generated_test_file_is_reported_and_rewritten(crate, capsys):
+    smoke = crate / "tests/smoke.rs"
+    text = smoke.read_text()
+    smoke.write_text(GENERATED + "\nchanged\n")
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        generate(crate, "--check")
+    assert capsys.readouterr().out.splitlines() == ["differs: tests/smoke.rs"]
+    generate(crate)
+    assert smoke.read_text() == text
+
+
 def add_helpers(crate):
     mod = crate / "src/custom/mod.rs"
     mod.write_text(mod.read_text() + "pub mod helpers;\n")

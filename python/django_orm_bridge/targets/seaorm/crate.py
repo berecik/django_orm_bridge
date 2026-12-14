@@ -4,7 +4,7 @@ Every model gets a generated file (rewritten on every run) and a custom file (cr
 generated file holds the entity, its relations, `<Model>Shared`, a trait whose default methods
 are the generated bodies of the `@shared` members, and a `<name>_expr()` function per `@expression`
 member; the custom file implements that trait and `ActiveModelBehavior`, so overriding a member
-there survives every regeneration.
+there survives every regeneration. The crate's `tests/` gets a smoke test and a parity test.
 
 All the decisions are made here; the templates only place ready strings.
 """
@@ -18,9 +18,9 @@ from functools import cache
 from django.template import Context, Engine, engines
 from django.template.backends.django import DjangoTemplates
 
-from ...generate import CUSTOM_DIR, GENERATED_DIR, GENERATED_HEADER, Rendered
+from ...generate import CUSTOM_DIR, GENERATED_DIR, GENERATED_HEADER, TESTS_DIR, Rendered
 from .. import TargetError
-from . import types, writes
+from . import parity, smoke, types, writes
 from .names import snake, upper_camel
 from .printer import print_expr
 
@@ -431,4 +431,13 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
             rendered.once[f"{CUSTOM_DIR}/{file}"] = _render("custom_model.rs", {
                 "header": HEADER_ONCE, "model": entity.label, "trait": entity.trait,
             })
+    crate = crate_name.replace("-", "_")   # the name Rust code uses for the package
+    comments, inserts, deletes = smoke.blocks(entities)
+    rendered.always[f"{TESTS_DIR}/smoke.rs"] = _render("smoke.rs", {
+        "header": HEADER_GENERATED, "crate": crate, "comments": comments, "inserts": inserts, "deletes": deletes,
+    })
+    table, arms, comments = parity.blocks(entities)
+    rendered.always[f"{TESTS_DIR}/parity.rs"] = _render("parity.rs", {
+        "header": HEADER_GENERATED, "crate": crate, "table": table, "arms": arms, "comments": comments,
+    })
     return rendered

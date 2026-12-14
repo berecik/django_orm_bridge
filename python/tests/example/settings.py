@@ -30,3 +30,6 @@ for _name, _lib in (("GDAL", "libgdal.dylib"), ("GEOS", "libgeos_c.dylib")):
     _path = os.environ.get(f"{_name}_LIBRARY_PATH") or str(Path("/opt/homebrew/lib") / _lib)
     if Path(_path).exists():
         globals()[f"{_name}_LIBRARY_PATH"] = _path
+
+# The parity test sets the same base in Rust (`BRIDGE_MEDIA_URL`), so file URLs compare equal.
+MEDIA_URL = "https://cdn.example/media/"
