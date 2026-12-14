@@ -2,6 +2,10 @@
 
 mod error;
 mod geometry;
+mod pyfmt;
+mod pyops;
 
 pub use error::BridgeError;
 pub use geometry::Geometry;
+pub use pyfmt::py_float;
+pub use pyops::{PyDivMod, py_floordiv, py_mod, py_strip};

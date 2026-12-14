@@ -48,6 +48,13 @@ def test_foreign_key_columns_are_fields(desc):
     assert (f["column"], f["db_type"]) == ("shop_id", "bigint")
 
 
+def test_relation_columns_name_the_class_of_the_column_they_point_to(desc):
+    assert field(desc, "shop.Product", "shop_id")["target_class"] == "django.db.models.BigAutoField"
+    assert field(desc, "shop.Category", "parent_id")["target_class"] == "django.db.models.CharField"
+    assert field(desc, "shop.Shop", "owner_id")["target_class"] == "django.db.models.AutoField"
+    assert field(desc, "shop.Product", "title")["target_class"] is None
+
+
 def test_relations(desc):
     r = relation(desc, "shop.Product", "shop")
     assert (r["to"], r["on_delete"], r["related_name"], r["db_on_delete"]) == ("shop.Shop", "CASCADE", "products", False)

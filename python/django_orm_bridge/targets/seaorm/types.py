@@ -1,0 +1,222 @@
+"""Django field classes -> SeaORM column types, column attributes and sample values."""
+
+import datetime
+import ipaddress
+import re
+from dataclasses import dataclass
+from typing import Callable
+
+from django.conf import settings
+from django.db.models.fields import AutoFieldMixin
+from django.utils.module_loading import import_string
+
+from ...export import class_path
+from .. import TargetError
+
+
+class UnmappedField(TargetError):
+    def __init__(self, model, field, cls):
+        super().__init__(f"{model}.{field}: no seaorm type for {cls}; add it to ORM_BRIDGE['TYPES']['seaorm']")
+
+
+# Strict and reserved keywords: a field with one of these names is printed as a raw identifier.
+KEYWORDS = frozenset("""
+    as async await break const continue dyn else enum extern false fn for gen if impl in let loop match
+    move mut pub ref return static struct trait true type unsafe use where while
+    abstract become box do final macro override priv try typeof unsized virtual yield
+""".split())
+# Keywords that cannot be raw identifiers either.
+NOT_RAW = frozenset(["self", "Self", "super", "crate"])
+
+
+def where(field: dict) -> str:
+    return f"{field.get('model')}.{field.get('name')}"
+
+
+def rust_name(name: str, model: str | None = None) -> str:
+    """The Rust identifier of a field name: raw (`r#type`) for a keyword."""
+    if name in NOT_RAW:
+        raise TargetError(f"{f'{model}.' if model else ''}{name}: no seaorm name for '{name}'; rename the field "
+                          "(self, Self, super and crate cannot be Rust identifiers)")
+    return f"r#{name}" if name in KEYWORDS else name
+
+
+def rust_string(text: str, braces: bool = False) -> str:
+    """`text` as a Rust string literal; `braces` doubles `{` and `}` for a `format!` string."""
+    out = []
+    for c in text:
+        if c in '\\"':
+            out.append("\\" + c)
+        elif c in "\n\t\r":
+            out.append({"\n": "\\n", "\t": "\\t", "\r": "\\r"}[c])
+        elif not c.isprintable():
+            out.append(f"\\u{{{ord(c):x}}}")
+        elif braces and c in "{}":
+            out.append(c * 2)
+        else:
+            out.append(c)
+    return '"' + "".join(out) + '"'
+
+
+# --- samples ------------------------------------------------------------------------------------
+
+_BASE36 = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def _base36(n: int) -> str:
+    digits = _BASE36[n % 36]
+    while n >= 36:
+        n //= 36
+        digits = _BASE36[n % 36] + digits
+    return digits
+
+
+def _string(field, n):
+    limit = field.get("max_length")
+    if limit is None and (m := re.fullmatch(r"(?:var)?char\((\d+)\)", field.get("db_type") or "")):
+        limit = int(m.group(1))
+    text = _base36(n)
+    if limit is not None and len(text) > limit:
+        raise TargetError(f"{where(field)}: no sample {n} fits max_length {limit}")
+    return f"{rust_string(text)}.to_string()"
+
+
+def _decimal(field, n):
+    db_type = field.get("db_type") or ""
+    m = re.fullmatch(r"numeric\((\d+), ?(\d+)\)", db_type)
+    if m is None:
+        raise TargetError(f"{where(field)}: cannot read the precision of {db_type}")
+    if len(str(n)) > int(m.group(1)):
+        raise TargetError(f"{where(field)}: no sample {n} fits {db_type}")
+    return f"Decimal::new({n}, {m.group(2)})"
+
+
+def _time(field, n):
+    if n >= 86400:
+        raise TargetError(f"{where(field)}: no sample {n} fits a time of day")
+    return f"Time::from_hms_opt({n // 3600}, {n // 60 % 60}, {n % 60}).unwrap()"
+
+
+def _date(field, n):
+    d = datetime.date(2000, 1, 1) + datetime.timedelta(days=n)
+    return f"Date::from_ymd_opt({d.year}, {d.month}, {d.day}).unwrap()"
+
+
+def _datetime(field, n):
+    moment = datetime.datetime(2000, 1, 1, tzinfo=datetime.UTC) + datetime.timedelta(days=n)
+    return f'DateTimeWithTimeZone::parse_from_rfc3339("{moment.isoformat()}").unwrap()'
+
+
+def _ip(field, n):
+    return f'"{ipaddress.IPv4Address("10.0.0.1") + n}".parse::<IpNetwork>().unwrap()'
+
+
+def _geometry_type(field) -> tuple[str, str]:
+    db_type = field.get("db_type") or ""
+    m = re.fullmatch(r"geometry\((\w+),(\d+)\)", db_type)
+    if m is None:
+        raise TargetError(f"{where(field)}: {db_type} columns are not supported; only geometry(<type>,<srid>)")
+    return m.group(1), m.group(2)
+
+
+def _geometry(field, n):
+    kind, srid = _geometry_type(field)
+    if kind not in ("POINT", "GEOMETRY"):
+        raise TargetError(f"{where(field)}: no sample for {field['db_type']}; only points")
+    return f"django_orm_bridge::Geometry::point({n}.0, {n}.5, {srid})"
+
+
+# --- the map ------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Entry:
+    rust: str
+    attrs: tuple[str, ...]
+    sample: Callable[[dict, int], str]
+
+
+def _fixed(text):
+    return lambda field, n: text
+
+
+GEOMETRY_ATTRS = ('column_type = "custom(\\"geometry\\")"', 'select_as = "bytea"', 'save_as = "geometry"')
+_RELATION = "relation"
+
+_M = "django.db.models."
+_GEOMETRY = "django.contrib.gis.db.models.GeometryField"
+_BUILT_IN = {
+    **{_M + n: Entry("i32", (), lambda f, n: str(n)) for n in ("AutoField", "IntegerField", "PositiveIntegerField")},
+    **{_M + n: Entry("i64", (), lambda f, n: str(n))
+       for n in ("BigAutoField", "BigIntegerField", "PositiveBigIntegerField")},
+    **{_M + n: Entry("i16", (), lambda f, n: str(n))
+       for n in ("SmallAutoField", "SmallIntegerField", "PositiveSmallIntegerField")},
+    **{_M + n: Entry("String", (), _string) for n in ("CharField", "TextField", "FileField")},
+    _M + "BooleanField": Entry("bool", (), lambda f, n: "true" if n % 2 else "false"),
+    _M + "FloatField": Entry("f64", (), lambda f, n: f"{n}.5"),
+    _M + "DecimalField": Entry("Decimal", (), _decimal),
+    _M + "DateTimeField": Entry("DateTimeWithTimeZone", (), _datetime),
+    _M + "DateField": Entry("Date", (), _date),
+    _M + "TimeField": Entry("Time", (), _time),
+    _M + "UUIDField": Entry("Uuid", (), lambda f, n: f"Uuid::from_u128({n})"),
+    _M + "JSONField": Entry("Json", (), _fixed("serde_json::json!({})")),
+    _M + "BinaryField": Entry("Vec<u8>", (), lambda f, n: f"{n}u64.to_be_bytes().to_vec()"),
+    _M + "GenericIPAddressField": Entry("IpNetwork", (), _ip),
+    _GEOMETRY: Entry("django_orm_bridge::Geometry", GEOMETRY_ATTRS, _geometry),
+    _M + "ForeignKey": _RELATION,
+}
+
+
+def _mro(path: str) -> tuple[list[str], type | None]:
+    """The dotted names of a field class and its bases, most specific first, and the class."""
+    try:
+        cls = import_string(path)
+    except ImportError:
+        return [path], None
+    return [class_path(c) for c in cls.__mro__], cls
+
+
+def _project_entry(name: str, entry) -> Entry:
+    if not isinstance(entry, dict) or not {"rust", "attrs", "sample"} <= entry.keys():
+        raise TargetError(f"ORM_BRIDGE['TYPES']['seaorm']['{name}'] needs the keys 'rust', 'attrs' and 'sample'")
+    return Entry(entry["rust"], tuple(entry["attrs"]), _fixed(entry["sample"]))
+
+
+def entry(field: dict) -> Entry:
+    """The map entry of a column: project entries first, the most specific class first."""
+    project = getattr(settings, "ORM_BRIDGE", {}).get("TYPES", {}).get("seaorm", {})
+    for name in _mro(field["class"])[0]:
+        if name in project:
+            return _project_entry(name, project[name])
+        found = _BUILT_IN.get(name)
+        if found is _RELATION:
+            if not field.get("target_class"):
+                raise TargetError(f"{where(field)}: the description does not say what the relation points to")
+            return entry({**field, "class": field["target_class"], "target_class": None})
+        if found is not None:
+            if name == _GEOMETRY:
+                _geometry_type(field)   # a geography column stops here
+            return found
+    raise UnmappedField(field.get("model"), field.get("name"), field["class"])
+
+
+def rust_type(field: dict) -> str:
+    t = entry(field).rust
+    return f"Option<{t}>" if field["null"] else t
+
+
+def column_attrs(field: dict) -> list[str]:
+    attrs = []
+    if field["column"] != field["name"]:
+        attrs.append(f"column_name = {rust_string(field['column'])}")
+    if field["pk"]:
+        attrs.append("primary_key")
+        cls = _mro(field["class"])[1]
+        if not (cls is not None and issubclass(cls, AutoFieldMixin)):
+            attrs.append("auto_increment = false")
+    return attrs + list(entry(field).attrs)
+
+
+def sample(field: dict, n: int) -> str:
+    value = entry(field).sample(field, n)
+    return f"Some({value})" if field["null"] else value

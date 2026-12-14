@@ -77,8 +77,8 @@ def _schema(app_labels) -> dict:
     return {"hash": hashlib.sha256(lines.encode()).hexdigest(), "migrations": migrations}
 
 
-def _class_path(field) -> str:
-    cls = type(field)
+def class_path(cls) -> str:
+    """The dotted name of a field class: its public `models` name when it has one."""
     modules = [models]
     if apps.is_installed("django.contrib.gis"):
         from django.contrib.gis.db import models as gis_models
@@ -88,6 +88,16 @@ def _class_path(field) -> str:
         if getattr(module, cls.__name__, None) is cls:
             return f"{module.__name__}.{cls.__name__}"
     return f"{cls.__module__}.{cls.__qualname__}"
+
+
+def _column_class(field) -> str | None:
+    """For a relation, the class of the column it points to (followed through relations)."""
+    if not field.is_relation:
+        return None
+    target = field.target_field
+    while target.is_relation:
+        target = target.target_field
+    return class_path(type(target))
 
 
 def _default(field, where: str) -> dict:
@@ -109,7 +119,8 @@ def _field(field, connection, where: str) -> dict:
     return {
         "name": field.attname,
         "column": field.column,
-        "class": _class_path(field),
+        "class": class_path(type(field)),
+        "target_class": _column_class(field),
         "db_type": field.db_type(connection),
         "null": field.null,
         "pk": field.primary_key,

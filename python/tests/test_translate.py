@@ -4,21 +4,11 @@ from pathlib import Path
 import pytest
 from django.core.management import CommandError, call_command
 
-from django_orm_bridge import shared
 from django_orm_bridge.export import describe
-from django_orm_bridge.translate import TranslationError, translate
+from django_orm_bridge.translate import TranslationError
 from tests.example.bad.bad_models import BadProduct
 from tests.example.shop.models import Product, Shop
-from tests.helpers import member, member_desc
-
-
-def tree_of(src_model, name):
-    return translate(member(src_model, name), src_model)
-
-
-def tree(func, src_model=Product):
-    """The tree of a function written in a test, read as a shared member of `src_model`."""
-    return translate(shared(func).__orm_bridge__, src_model)
+from tests.helpers import member_desc, tree, tree_of
 
 
 def refusal(func, src_model=Product):
