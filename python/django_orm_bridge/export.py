@@ -39,10 +39,22 @@ def _matches(model, entries) -> bool:
     return meta.app_label.lower() in entries or meta.label_lower in entries
 
 
+def _entries(config, key) -> set:
+    known = {m._meta.app_label.lower() for m in apps.get_models(include_auto_created=True)}
+    known |= {m._meta.label_lower for m in apps.get_models(include_auto_created=True)}
+    known |= {c.label.lower() for c in apps.get_app_configs()}
+    entries = set()
+    for entry in config.get(key, []):
+        if entry.lower() not in known:
+            raise ExportError(f"ORM_BRIDGE['{key}'] names '{entry}', which is not an installed app or model")
+        entries.add(entry.lower())
+    return entries
+
+
 def _exported_models() -> list:
     config = getattr(settings, "ORM_BRIDGE", {})
-    include = {e.lower() for e in config.get("INCLUDE", [])}
-    exclude = {e.lower() for e in config.get("EXCLUDE", [])}
+    include = _entries(config, "INCLUDE")
+    exclude = _entries(config, "EXCLUDE")
     found = [
         m
         for m in apps.get_models(include_auto_created=True)
@@ -113,9 +125,25 @@ def _accessor(rel) -> str | None:
     return None if rel.hidden else rel.get_accessor_name()
 
 
-def _on_delete(field) -> tuple[str, bool]:
-    name = field.remote_field.on_delete.__name__
-    return name.removeprefix("DB_"), name.startswith("DB_")
+def _on_delete_table() -> dict:
+    """Known `on_delete` objects -> (name, database level); `DB_*` exist from Django 6.1 on."""
+    table = {}
+    for name in ("CASCADE", "PROTECT", "RESTRICT", "SET_NULL", "SET_DEFAULT", "DO_NOTHING"):
+        table[getattr(models, name)] = (name, False)
+        if db_variant := getattr(models, f"DB_{name}", None):
+            table[db_variant] = (name, True)
+    return table
+
+
+def _on_delete(field, where: str) -> tuple[str, bool]:
+    try:
+        return _on_delete_table()[field.remote_field.on_delete]
+    except KeyError:
+        name = getattr(field.remote_field.on_delete, "__name__", repr(field.remote_field.on_delete))
+        raise ExportError(
+            f"{where}: on_delete {name} cannot be exported; only CASCADE, PROTECT, RESTRICT, "
+            "SET_NULL, SET_DEFAULT, DO_NOTHING and their database-level forms are supported"
+        ) from None
 
 
 def _target(model, field, labels, to=None) -> str:
@@ -126,7 +154,7 @@ def _target(model, field, labels, to=None) -> str:
 
 
 def _relation(model, field, labels) -> dict:
-    on_delete, db_on_delete = _on_delete(field)
+    on_delete, db_on_delete = _on_delete(field, f"{model._meta.label}.{field.name}")
     return {
         "name": field.name,
         "kind": "one_to_one" if field.one_to_one else "foreign_key",

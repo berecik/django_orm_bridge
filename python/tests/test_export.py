@@ -1,6 +1,9 @@
 import json
+from types import SimpleNamespace
 
 import pytest
+from django.apps import apps
+from django.db import models
 from django.core.management import call_command
 
 from django_orm_bridge.export import ExportError, describe, dumps
@@ -122,3 +125,40 @@ def test_check_fails_on_a_stale_file(tmp_path, capsys):
         call_command("orm_bridge", "export", "--output", str(out), "--check")
     assert e.value.code == 1 and out.read_text() == "{}\n"
     assert "+++" in capsys.readouterr().out
+
+
+def test_on_delete_variants_are_named_with_their_level():
+    from django_orm_bridge.export import _on_delete
+
+    def rel(on_delete):
+        return SimpleNamespace(remote_field=SimpleNamespace(on_delete=on_delete))
+
+    assert _on_delete(rel(models.RESTRICT), "x") == ("RESTRICT", False)
+    assert _on_delete(rel(models.DO_NOTHING), "x") == ("DO_NOTHING", False)
+    if hasattr(models, "DB_CASCADE"):
+        assert _on_delete(rel(models.DB_CASCADE), "x") == ("CASCADE", True)
+        assert _on_delete(rel(models.DB_SET_NULL), "x") == ("SET_NULL", True)
+
+
+@pytest.mark.parametrize("on_delete", [lambda: models.SET(1), lambda: (lambda *a: None)])
+def test_unsupported_on_delete_stops(on_delete):
+    class Odd(models.Model):
+        other = models.ForeignKey("shop.Shop", on_delete=on_delete())
+
+        class Meta:
+            app_label = "shop"
+
+    try:
+        with pytest.raises(ExportError, match=r"shop\.Odd\.other: on_delete \S+ cannot be exported; only CASCADE"):
+            describe()
+    finally:
+        apps.all_models["shop"].pop("odd", None)
+        apps.clear_cache()
+
+
+@pytest.mark.parametrize("key", ["INCLUDE", "EXCLUDE"])
+@pytest.mark.parametrize("entry", ["nope", "shop.Nope"])
+def test_unknown_entries_stop(settings, key, entry):
+    settings.ORM_BRIDGE = {key: [entry]}
+    with pytest.raises(ExportError, match=rf"ORM_BRIDGE\['{key}'\] names '{entry}', which is not an installed app or model"):
+        describe()
