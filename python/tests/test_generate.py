@@ -289,8 +289,7 @@ def test_crate_name_and_default_bridge_crate(tmp_path):
     call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path), "--crate-name", "shop_db")
     ours = tomllib.loads((tmp_path / "Cargo.toml").read_text())
     assert ours["package"]["name"] == "shop_db"
-    assert ours["dependencies"]["django_orm_bridge"] == {
-        "git": "https://github.com/berecik/django_orm_bridge.git", "tag": "v0.2.0"}
+    assert ours["dependencies"]["django_orm_bridge"] == "0.2"   # the support crate, from crates.io
 
 
 def test_orphans_and_check_api(tmp_path):

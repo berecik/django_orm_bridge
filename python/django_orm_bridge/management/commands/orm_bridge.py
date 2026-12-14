@@ -10,7 +10,7 @@ from django_orm_bridge import generate, parity
 from django_orm_bridge.targets import ALIAS_NOTICES, TargetError, get_target
 
 DEFAULT_CRATE_NAME = "django_models"
-BRIDGE_CRATE = '{ git = "https://github.com/berecik/django_orm_bridge.git", tag = "v0.2.0" }'
+BRIDGE_CRATE = '"0.2"'
 
 
 def _crate_name(out: Path) -> str:
