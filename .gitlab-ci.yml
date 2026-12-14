@@ -1,0 +1,95 @@
+# The Python package, the support crate, and crates generated from the example project run
+# against a database migrated by Django. The jobs run the commands the README gives for a local run.
+
+stages:
+  - test
+
+variables:
+  # The PostGIS service below. Not a real credential.
+  POSTGRES_DB: bridge
+  POSTGRES_USER: postgres
+  POSTGRES_PASSWORD: postgres
+  # Where the example settings (python/tests/example/settings.py) find it...
+  BRIDGE_DB_HOST: postgres
+  BRIDGE_DB_PORT: "5432"
+  BRIDGE_DB_NAME: bridge
+  BRIDGE_DB_USER: postgres
+  BRIDGE_DB_PASSWORD: postgres
+  # ...and the support crate's tests (rust/tests/*.rs).
+  BRIDGE_DATABASE_URL: postgres://postgres:postgres@postgres:5432/bridge
+  # Caches inside the project directory, which is all GitLab caches.
+  UV_CACHE_DIR: $CI_PROJECT_DIR/.cache/uv
+  CARGO_HOME: $CI_PROJECT_DIR/.cache/cargo
+  RUSTUP_HOME: $CI_PROJECT_DIR/.cache/rustup
+  # Rust for the end-to-end job, which needs both toolchains: the release the crates are tested with.
+  RUST_VERSION: "1.96.0"
+
+default:
+  interruptible: true
+  services:
+    - name: postgis/postgis:18-3.6
+      alias: postgres
+
+.python:
+  stage: test
+  image: ghcr.io/astral-sh/uv:0.13.8-python3.15-trixie-slim
+  before_script:
+    # GDAL and GEOS for GeoDjango
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends gdal-bin
+    - cd python
+    # the versions pinned in uv.lock, with the dev group; fails when uv.lock is stale
+    - uv sync --locked
+
+.uv_cache: &uv_cache
+  key:
+    prefix: uv
+    files:
+      - python/uv.lock
+  paths:
+    - .cache/uv
+
+python:
+  extends: .python
+  cache:
+    - *uv_cache
+  script:
+    - uv run pytest -W error -m "not rust"
+
+rust:
+  stage: test
+  # the support crate's tests; edition 2024 needs Rust 1.85 or newer
+  image: rust:latest
+  variables:
+    # the image's own toolchain, not one under .cache
+    RUSTUP_HOME: /usr/local/rustup
+  cache:
+    key:
+      prefix: cargo-rust
+      files:
+        - rust/Cargo.lock
+    paths:
+      - .cache/cargo/registry
+      - rust/target
+  script:
+    - cd rust
+    - cargo test
+
+end_to_end:
+  extends: .python
+  cache:
+    - *uv_cache
+    - key:
+        prefix: cargo-generated
+        files:
+          - rust/Cargo.lock
+      paths:
+        - .cache/cargo
+        - .cache/rustup
+        - target/generated
+  script:
+    # a C linker for Cargo, and Rust with Clippy (the tests run cargo clippy on generated crates)
+    - apt-get install -y -qq --no-install-recommends curl ca-certificates gcc libc6-dev
+    - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --component clippy --default-toolchain "$RUST_VERSION"
+    - export PATH="$CARGO_HOME/bin:$PATH"
+    - uv run pytest -W error -m rust
