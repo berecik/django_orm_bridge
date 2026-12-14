@@ -1,10 +1,11 @@
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
 from django.apps import apps
-from django.db import models
 from django.core.management import call_command
+from django.db import models
 
 from django_orm_bridge.export import ExportError, describe, dumps
 from tests.helpers import field, member_desc, model, relation
@@ -127,7 +128,7 @@ def test_check_fails_on_a_stale_file(tmp_path, capsys):
     assert "+++" in capsys.readouterr().out
 
 
-def test_on_delete_variants_are_named_with_their_level():
+def test_on_delete_variants_are_named_with_their_level(monkeypatch):
     from django_orm_bridge.export import _on_delete
 
     def rel(on_delete):
@@ -135,9 +136,12 @@ def test_on_delete_variants_are_named_with_their_level():
 
     assert _on_delete(rel(models.RESTRICT), "x") == ("RESTRICT", False)
     assert _on_delete(rel(models.DO_NOTHING), "x") == ("DO_NOTHING", False)
-    if hasattr(models, "DB_CASCADE"):
-        assert _on_delete(rel(models.DB_CASCADE), "x") == ("CASCADE", True)
-        assert _on_delete(rel(models.DB_SET_NULL), "x") == ("SET_NULL", True)
+    # Django 5.2 has no DB_* objects; stand-ins keep the database-level path covered everywhere.
+    db_cascade, db_set_null = object(), object()
+    monkeypatch.setattr(models, "DB_CASCADE", db_cascade, raising=False)
+    monkeypatch.setattr(models, "DB_SET_NULL", db_set_null, raising=False)
+    assert _on_delete(rel(db_cascade), "x") == ("CASCADE", True)
+    assert _on_delete(rel(db_set_null), "x") == ("SET_NULL", True)
 
 
 @pytest.mark.parametrize("on_delete", [lambda: models.SET(1), lambda: (lambda *a: None)])
@@ -160,5 +164,5 @@ def test_unsupported_on_delete_stops(on_delete):
 @pytest.mark.parametrize("entry", ["nope", "shop.Nope"])
 def test_unknown_entries_stop(settings, key, entry):
     settings.ORM_BRIDGE = {key: [entry]}
-    with pytest.raises(ExportError, match=rf"ORM_BRIDGE\['{key}'\] names '{entry}', which is not an installed app or model"):
+    with pytest.raises(ExportError, match=rf"ORM_BRIDGE\['{key}'\] names '{re.escape(entry)}', which is not an installed app or model"):
         describe()
