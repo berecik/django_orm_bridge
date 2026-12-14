@@ -181,8 +181,9 @@ def test_native_member_has_no_body(crate):
 
 @pytest.mark.rust
 def test_the_crate_compiles_once_native_members_are_written(crate):
+    # CI's rust_floor job runs this on the oldest supported Rust (RUSTUP_TOOLCHAIN)
     write_native_members(crate)
-    result = cargo(crate, "check", bridge_path=REPO / "rust")
+    result = cargo(crate, "check", "--all-targets", bridge_path=REPO / "rust")
     assert result.returncode == 0, result.stderr
     assert "warning" not in result.stderr, result.stderr
 
@@ -255,6 +256,9 @@ def test_cargo_toml_is_created_once_and_pins_the_support_crates_sea_orm(crate):
     support = tomllib.loads((REPO / "rust/Cargo.toml").read_text())["dependencies"]["sea-orm"]
     assert ours["package"]["name"] == "django_models"
     assert ours["dependencies"]["django_orm_bridge"] == {"path": str(REPO / "rust")}
+    support_package = tomllib.loads((REPO / "rust/Cargo.toml").read_text())["package"]
+    assert ours["package"]["rust-version"] == support_package["rust-version"] == "1.94"
+    assert ours["package"]["edition"] == support_package["edition"]
     sea = ours["dependencies"]["sea-orm"]
     assert sea["version"] == support["version"]
     assert sea["default-features"] is False

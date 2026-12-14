@@ -27,6 +27,9 @@ from .printer import print_expr
 HEADER_GENERATED = GENERATED_HEADER
 HEADER_ONCE = "// Created once by django_orm_bridge. This file is yours; it is never overwritten."
 
+# The oldest Rust release the generated crate builds on, as the support crate's `rust-version`:
+# two releases before the newest one in use (see the README's supported versions).
+RUST_VERSION = "1.94"
 # The SeaORM line and features of the support crate (`rust/Cargo.toml`), plus decimals.
 SEA_ORM_VERSION = "1.1.20"
 SEA_ORM_FEATURES = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-chrono", "with-json", "with-uuid",
@@ -436,6 +439,7 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
     rendered.once["Cargo.toml"] = _render("Cargo.toml", {
         "header": "#" + HEADER_ONCE.removeprefix("//"),
         "name": json.dumps(crate_name),
+        "rust_version": json.dumps(RUST_VERSION),
         "bridge_crate": bridge_crate,
         "sea_orm_version": json.dumps(SEA_ORM_VERSION),
         "sea_orm_features": json.dumps(SEA_ORM_FEATURES, separators=(", ", ": ")),

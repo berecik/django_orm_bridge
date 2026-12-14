@@ -3,6 +3,7 @@ import re
 import typing
 from types import SimpleNamespace
 
+import django
 import pytest
 from django.apps import apps
 from django.core.management import call_command
@@ -196,6 +197,7 @@ def test_an_automatic_many_to_many_table_has_the_key_its_migration_made():
     assert field(desc, "auth.User", "id")["class"] == "django.db.models.AutoField"
 
 
+@pytest.mark.skipif(django.VERSION < (6, 0), reason="Django 6.0 is the first that squashes a squashed migration")
 def test_a_squash_of_a_squash_reports_both(settings):
     # B replaces the squash A and 0003; a database that applied A before B holds 0001, 0002 and A
     settings.INSTALLED_APPS = [*settings.INSTALLED_APPS, "tests.example.nested"]
