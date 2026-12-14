@@ -11,6 +11,7 @@ INSTALLED_APPS = [
     "django.contrib.gis",
     "django_orm_bridge",
     "tests.example.shop",
+    "tests.example.rules",
 ]
 
 DATABASES = {

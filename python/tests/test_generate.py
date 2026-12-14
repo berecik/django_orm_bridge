@@ -165,11 +165,14 @@ def test_module_names(crate):
         "contenttypes/content_type.rs", "contenttypes/mod.rs",
         "gis/mod.rs", "gis/post_gis_geometry_columns.rs", "gis/post_gis_spatial_ref_sys.rs",
         "mod.rs",
+        "rules/album.rs", "rules/artist.rs", "rules/city.rs", "rules/country.rs", "rules/holder.rs",
+        "rules/keeper.rs", "rules/mod.rs", "rules/node.rs", "rules/passport.rs", "rules/person.rs", "rules/pet.rs",
+        "rules/region.rs", "rules/song.rs", "rules/x.rs",
         "shop/category.rs", "shop/mod.rs", "shop/product.rs", "shop/shop.rs", "shop/shop_categories.rs",
         "shop/tagged.rs",
     ]
     assert (crate / "src/generated/mod.rs").read_text() == \
-        f"{GENERATED}\n\npub mod auth;\npub mod contenttypes;\npub mod gis;\npub mod shop;\n"
+        f"{GENERATED}\n\npub mod auth;\npub mod contenttypes;\npub mod gis;\npub mod rules;\npub mod shop;\n"
 
 
 def test_lib_re_exports_every_model(crate):

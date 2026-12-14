@@ -15,7 +15,7 @@ from django.conf import settings
 
 from django_orm_bridge.export import describe
 from django_orm_bridge.generate import write
-from django_orm_bridge.targets import TargetError
+from django_orm_bridge.targets import TargetError, get_target
 from django_orm_bridge.targets.seaorm.writes import constant
 from tests.helpers import REPO, cargo, field, model, relation, render, write_native_members
 
@@ -70,6 +70,8 @@ def with_more_defaults():
         {**title, "name": "items", "column": "items", "class": "django.db.models.JSONField",
          "default": {"kind": "callable", "path": "builtins.list"}},
         {**title, "name": "since", "column": "since", "class": "django.db.models.DateField", "auto_now_add": True},
+        {**title, "name": "big", "column": "big", "class": "django.db.models.IntegerField",
+         "default": {"kind": "constant", "value": 2 ** 40}},
     ]
     return desc
 
@@ -79,6 +81,8 @@ def test_supported_and_python_only_defaults():
     assert "        model.code = sea_orm::ActiveValue::Set(django_orm_bridge::uuid4());\n" in src
     assert "    // default tests.example.make_slug is Python-only: set this column yourself (slug)\n" in src
     assert "model.slug =" not in src
+    assert "    // default 1099511627776 has no Rust value of i32: set this column yourself (big)\n" in src
+    assert "model.big =" not in src
     assert "        model.ratio = sea_orm::ActiveValue::Set(Some(1e+20));\n" in src
     assert ('        model.tags = sea_orm::ActiveValue::Set(serde_json::json!({"a\\"b": ["\\\\", null, true, 1.5]}));\n'
             ) in src
@@ -107,6 +111,19 @@ def test_delete_cascade(crate):
     assert "pub async fn delete_cascade<C: sea_orm::TransactionTrait>(db: &C, pk: String)" in category
     assert "// shop.Category.parent: SET_NULL\n" in category
     assert "// shop.Shop_categories.category: CASCADE\n" in category
+
+
+def test_protect_is_checked_before_anything_else(crate):
+    src = (crate / "src/generated/rules/holder.rs").read_text()
+    assert src.index("// rules.X.b: PROTECT") < src.index("// rules.X.a: CASCADE")
+    assert "state.delete(move |db| {" in src   # nothing is written while collecting
+
+
+def test_a_relation_to_a_model_that_is_not_exported_stops():
+    desc = describe()
+    relation(desc, "shop.Product", "shop")["to"] = "shop.Gone"
+    with pytest.raises(TargetError, match=r"^shop\.Product\.shop points to shop\.Gone, which is not exported$"):
+        get_target("seaorm").render(desc, crate_name="x", bridge_crate="{}")
 
 
 def with_other_on_deletes():
@@ -192,17 +209,23 @@ def migrated_database():
 def test_writes_against_the_database(crate, migrated_database):
     write_native_members(crate)
     (crate / "tests").mkdir()
-    shutil.copy(PYTHON / "tests/e2e/writes.rs", crate / "tests/writes.rs")
-    result = cargo(crate, "test", "--test", "writes", bridge_path=REPO / "rust",
+    for name in ("writes", "deletes"):
+        shutil.copy(PYTHON / f"tests/e2e/{name}.rs", crate / f"tests/{name}.rs")
+    result = cargo(crate, "test", "--test", "writes", "--test", "deletes", bridge_path=REPO / "rust",
                    env={"DATABASE_URL": migrated_database})
     assert result.returncode == 0, result.stdout + result.stderr
     assert "warning" not in result.stderr, result.stderr
-    assert "test result: ok. 8 passed" in result.stdout, result.stdout
+    assert "test result: ok. 8 passed" in result.stdout, result.stdout   # writes.rs
+    assert "test result: ok. 9 passed" in result.stdout, result.stdout   # deletes.rs, as tests/test_delete_rules.py
 
 
 @pytest.mark.parametrize(("cls", "null", "value", "rust"), [
     ("django.db.models.IntegerField", False, 3, "3i32"),
     ("django.db.models.BigIntegerField", True, -1, "Some(-1i64)"),
+    ("django.db.models.SmallIntegerField", False, -32768, "-32768i16"),
+    ("django.db.models.SmallIntegerField", False, 32768, None),
+    ("django.db.models.IntegerField", False, 2 ** 31, None),
+    ("django.db.models.BigIntegerField", False, -(2 ** 63) - 1, None),
     ("django.db.models.BooleanField", False, True, "true"),
     ("django.db.models.FloatField", False, 2, "2.0"),
     ("django.db.models.FloatField", False, float("nan"), None),

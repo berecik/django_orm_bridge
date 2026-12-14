@@ -1,10 +1,12 @@
 //! What generated code needs to write and delete rows as Django does: the values of Django's
-//! callable defaults and `auto_now` fields, and the bookkeeping of a delete that follows `on_delete`.
+//! callable defaults and `auto_now` fields, and the bookkeeping of a delete that follows `on_delete`
+//! the way Django's `Collector` does: collect first, write after.
 
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 
+use sea_orm::{DatabaseTransaction, DbErr};
 use sea_orm::prelude::{Date, DateTimeWithTimeZone, Time, Uuid};
 
 use crate::BridgeError;
@@ -30,19 +32,28 @@ pub fn uuid4() -> Uuid {
     Uuid::new_v4()
 }
 
-/// The future of a generated `delete_rows`, which calls the `delete_rows` of other models.
-pub type DeleteFuture<'a> = Pin<Box<dyn Future<Output = Result<u64, BridgeError>> + Send + 'a>>;
+/// The future of a generated `collect`, which calls the `collect` of other models.
+pub type CollectFuture<'a> = Pin<Box<dyn Future<Output = Result<(), BridgeError>> + Send + 'a>>;
 
-/// The state of one delete across models: the rows already visited, so a cycle of `CASCADE`
-/// relations ends, and the rows that `RESTRICT` a delete, which are allowed only when the same
-/// delete removes them too (as Django allows them).
-#[derive(Debug, Default)]
+/// The future of one write a delete performs: the number of rows it deleted.
+pub type WriteFuture<'a> = Pin<Box<dyn Future<Output = Result<u64, DbErr>> + Send + 'a>>;
+
+type Write = Box<dyn for<'a> FnOnce(&'a DatabaseTransaction) -> WriteFuture<'a> + Send>;
+
+/// One delete across models, as Django's `Collector`: generated `collect` functions read which
+/// rows the delete reaches and record the writes; nothing is written until `finish`.
+///
+/// It holds the rows already visited, so a cycle of `CASCADE` relations ends; the rows that
+/// `RESTRICT` the delete, allowed only when the same delete removes them too (as Django allows
+/// them); the `SET_NULL` / `SET_DEFAULT` updates; and the deletes, in the order collected.
+#[derive(Default)]
 pub struct Deletion {
     seen: HashSet<(&'static str, String)>,
     restricted: Vec<Restricted>,
+    updates: Vec<Write>,
+    deletes: Vec<Write>,
 }
 
-#[derive(Debug)]
 struct Restricted {
     model: &'static str,
     by: &'static str,
@@ -74,19 +85,44 @@ impl Deletion {
             }));
     }
 
-    /// Once every row is visited: refused when a restricting row is not deleted as well.
-    pub fn finish(&self) -> Result<(), BridgeError> {
-        match self
+    /// An update to run before the deletes (`SET_NULL`, `SET_DEFAULT`).
+    pub fn update<F>(&mut self, write: F)
+    where
+        F: for<'a> FnOnce(&'a DatabaseTransaction) -> WriteFuture<'a> + Send + 'static,
+    {
+        self.updates.push(Box::new(write));
+    }
+
+    /// A delete of collected rows; the deletes run in the reverse order of collecting, so the
+    /// rows that point to others go first.
+    pub fn delete<F>(&mut self, write: F)
+    where
+        F: for<'a> FnOnce(&'a DatabaseTransaction) -> WriteFuture<'a> + Send + 'static,
+    {
+        self.deletes.push(Box::new(write));
+    }
+
+    /// Refused when a restricting row is not deleted as well; otherwise the updates, then the
+    /// deletes. The number of rows deleted.
+    pub async fn finish(self, db: &DatabaseTransaction) -> Result<u64, BridgeError> {
+        if let Some(r) = self
             .restricted
             .iter()
             .find(|r| !self.seen.contains(&(r.from, r.key.clone())))
         {
-            Some(r) => Err(BridgeError::Protected {
+            return Err(BridgeError::Protected {
                 model: r.model,
                 by: r.by,
-            }),
-            None => Ok(()),
+            });
         }
+        for update in self.updates {
+            update(db).await?;
+        }
+        let mut deleted = 0;
+        for delete in self.deletes.into_iter().rev() {
+            deleted += delete(db).await?;
+        }
+        Ok(deleted)
     }
 }
 
@@ -100,38 +136,6 @@ mod tests {
         assert!(deletion.visit("shop.Category", "a".into()));
         assert!(!deletion.visit("shop.Category", "a".into()));
         assert!(deletion.visit("shop.Shop", "a".into()));
-    }
-
-    #[test]
-    fn a_restricting_row_that_is_deleted_too_is_allowed() {
-        let mut deletion = Deletion::default();
-        deletion.restrict(
-            "shop.Shop",
-            "shop.Product.keeper",
-            "shop.Product",
-            ["7".to_owned()],
-        );
-        deletion.visit("shop.Product", "7".into());
-        assert!(deletion.finish().is_ok());
-    }
-
-    #[test]
-    fn a_restricting_row_that_stays_refuses() {
-        let mut deletion = Deletion::default();
-        deletion.visit("shop.Product", "7".into());
-        deletion.restrict(
-            "shop.Shop",
-            "shop.Product.keeper",
-            "shop.Product",
-            ["7".to_owned(), "8".to_owned()],
-        );
-        assert!(matches!(
-            deletion.finish(),
-            Err(BridgeError::Protected {
-                model: "shop.Shop",
-                by: "shop.Product.keeper"
-            })
-        ));
     }
 
     #[test]
