@@ -1,0 +1,188 @@
+"""Describe every installed Django model as one JSON-able dict: the only input of the generators."""
+
+import hashlib
+import json
+
+from django.apps import apps
+from django.conf import settings
+from django.db import connections, models
+from django.db.migrations.loader import MigrationLoader
+from django.db.models.fields import NOT_PROVIDED
+
+from .decorators import members_of
+
+FORMAT = 1
+
+
+class ExportError(Exception):
+    pass
+
+
+def describe(using: str = "default") -> dict:
+    connection = connections[using]
+    exported = _exported_models()
+    labels = {m._meta.label for m in exported}
+    return {
+        "format": FORMAT,
+        "schema": _schema([m._meta.app_label for m in exported]),
+        "models": [_model(m, connection, labels) for m in exported],
+    }
+
+
+def dumps(description: dict) -> str:
+    return json.dumps(description, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+
+
+def _matches(model, entries) -> bool:
+    meta = model._meta
+    return meta.app_label.lower() in entries or meta.label_lower in entries
+
+
+def _exported_models() -> list:
+    config = getattr(settings, "ORM_BRIDGE", {})
+    include = {e.lower() for e in config.get("INCLUDE", [])}
+    exclude = {e.lower() for e in config.get("EXCLUDE", [])}
+    found = [
+        m
+        for m in apps.get_models(include_auto_created=True)
+        if not m._meta.proxy and (not include or _matches(m, include)) and not _matches(m, exclude)
+    ]
+    return sorted(found, key=lambda m: (m._meta.app_label, m._meta.model_name))
+
+
+def _schema(app_labels) -> dict:
+    graph = MigrationLoader(None).graph
+    migrations = {}
+    for app in sorted(set(app_labels)):
+        names = []
+        for leaf in graph.leaf_nodes(app):
+            names += [n for a, n in graph.forwards_plan(leaf) if a == app and n not in names]
+        if names:
+            migrations[app] = names
+    lines = "".join(f"{app}.{name}\n" for app, names in migrations.items() for name in names)
+    return {"hash": hashlib.sha256(lines.encode()).hexdigest(), "migrations": migrations}
+
+
+def _class_path(field) -> str:
+    cls = type(field)
+    modules = [models]
+    if apps.is_installed("django.contrib.gis"):
+        from django.contrib.gis.db import models as gis_models
+
+        modules.append(gis_models)
+    for module in modules:
+        if getattr(module, cls.__name__, None) is cls:
+            return f"{module.__name__}.{cls.__name__}"
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
+def _default(field, where: str) -> dict:
+    if not field.has_default():
+        return {"kind": "none"}
+    value = field.default
+    if callable(value):
+        if "<" in value.__qualname__:
+            raise ExportError(f"{where} has a default that is a lambda or local function; use a named function")
+        return {"kind": "callable", "path": f"{value.__module__}.{value.__qualname__}"}
+    try:
+        json.dumps(value)
+    except TypeError:
+        raise ExportError(f"{where} has a default that is not JSON-serialisable: {value!r}") from None
+    return {"kind": "constant", "value": value}
+
+
+def _field(field, connection, where: str) -> dict:
+    return {
+        "name": field.attname,
+        "column": field.column,
+        "class": _class_path(field),
+        "db_type": field.db_type(connection),
+        "null": field.null,
+        "pk": field.primary_key,
+        "unique": field.unique,
+        "max_length": field.max_length,
+        "auto_now": getattr(field, "auto_now", False),
+        "auto_now_add": getattr(field, "auto_now_add", False),
+        "default": _default(field, where),
+    }
+
+
+def _accessor(rel) -> str | None:
+    """The reverse accessor name; None when the relation is hidden (`related_name="+"`)."""
+    return None if rel.hidden else rel.get_accessor_name()
+
+
+def _on_delete(field) -> tuple[str, bool]:
+    name = field.remote_field.on_delete.__name__
+    return name.removeprefix("DB_"), name.startswith("DB_")
+
+
+def _target(model, field, labels, to=None) -> str:
+    target = (to or field.remote_field.model)._meta.label
+    if target not in labels:
+        raise ExportError(f"{model._meta.label}.{field.name} points to {target}, which is excluded")
+    return target
+
+
+def _relation(model, field, labels) -> dict:
+    on_delete, db_on_delete = _on_delete(field)
+    return {
+        "name": field.name,
+        "kind": "one_to_one" if field.one_to_one else "foreign_key",
+        "column": field.column,
+        "to": _target(model, field, labels),
+        "to_field": field.target_field.name,
+        "null": field.null,
+        "on_delete": on_delete,
+        "db_on_delete": db_on_delete,
+        "related_name": _accessor(field.remote_field),
+    }
+
+
+def _many_to_many(model, field, labels) -> dict:
+    return {
+        "name": field.name,
+        "to": _target(model, field, labels),
+        "through": _target(model, field, labels, to=field.remote_field.through),
+        "related_name": _accessor(field.remote_field),
+    }
+
+
+def _reverse(model, labels) -> list:
+    found = [
+        {
+            "name": rel.get_accessor_name(),
+            "from": rel.related_model._meta.label,
+            "via": rel.field.name,
+            "kind": "one_to_one" if rel.one_to_one else "foreign_key",
+        }
+        for rel in model._meta.related_objects
+        if (rel.one_to_many or rel.one_to_one) and rel.related_model._meta.label in labels
+    ]
+    return sorted(found, key=lambda r: r["name"])
+
+
+def _returns(annotation) -> str:
+    if isinstance(annotation, type):
+        return annotation.__qualname__
+    return str(annotation)
+
+
+def _model(model, connection, labels) -> dict:
+    meta = model._meta
+    own = meta.local_fields
+    return {
+        "app": meta.app_label,
+        "name": meta.object_name,
+        "table": meta.db_table,
+        "managed": meta.managed,
+        "pk": meta.pk.attname,
+        "fields": [_field(f, connection, f"{meta.label}.{f.name}") for f in own],
+        "relations": [_relation(model, f, labels) for f in own if f.is_relation and f.remote_field],
+        "many_to_many": [_many_to_many(model, f, labels) for f in meta.local_many_to_many],
+        "reverse": _reverse(model, labels),
+        "members": [
+            {"name": m.name, "kind": m.kind, "rust": m.rust, "returns": _returns(m.returns)}
+            for m in members_of(model)
+        ],
+    }
