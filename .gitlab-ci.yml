@@ -21,7 +21,7 @@ variables:
   UV_CACHE_DIR: $CI_PROJECT_DIR/.cache/uv
   CARGO_HOME: $CI_PROJECT_DIR/.cache/cargo
   RUSTUP_HOME: $CI_PROJECT_DIR/.cache/rustup
-  # Rust for the end-to-end job, which needs both toolchains: the release the crates are tested with.
+  # The Rust release of both Rust jobs: the image of `rust` and the rustup install of end_to_end.
   RUST_VERSION: "1.96.0"
 
 default:
@@ -58,8 +58,8 @@ python:
 
 rust:
   stage: test
-  # the support crate's tests; edition 2024 needs Rust 1.85 or newer
-  image: rust:latest
+  # the support crate's tests, on the release end_to_end installs (RUST_VERSION)
+  image: rust:$RUST_VERSION
   variables:
     # the image's own toolchain, not one under .cache
     RUSTUP_HOME: /usr/local/rustup
@@ -86,6 +86,7 @@ end_to_end:
       paths:
         - .cache/cargo
         - .cache/rustup
+        # CARGO_TARGET_DIR of every generated crate (tests/helpers.py, cargo)
         - target/generated
   script:
     # a C linker for Cargo, and Rust with Clippy (the tests run cargo clippy on generated crates)
