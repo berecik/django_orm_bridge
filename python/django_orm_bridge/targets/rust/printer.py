@@ -16,7 +16,7 @@ not know stops with a `TargetError`.
 import math
 
 from .. import TargetError
-from .types import IP, class_rust, rust_name, rust_string
+from .types import IP, class_rust, method_name, rust_string
 
 SUPPORT = "django_orm_bridge"
 
@@ -61,7 +61,7 @@ def _narrowed(node, narrowed) -> bool:
 
 def _place(node) -> str:
     """The field through the interface's accessor."""
-    return f"self.{rust_name(node['name'])}()"
+    return f"self.{method_name(node['name'])}()"
 
 
 def _raw(node, narrowed) -> str:

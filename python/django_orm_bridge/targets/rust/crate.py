@@ -25,6 +25,7 @@ from pathlib import Path
 from django.template import Context, Engine, TemplateDoesNotExist, engines
 from django.template.backends.django import DjangoTemplates
 
+from ...export import FORMAT
 from ...generate import CUSTOM_DIR, GENERATED_DIR, GENERATED_HEADER, TESTS_DIR, Rendered
 from .. import TargetError
 from . import interface, parity, serde, smoke, types, writes
@@ -390,7 +391,7 @@ def _shared(entity: _Entity) -> tuple[list[str], list[str]]:
             constants += [constant] if constant else []
             expressions.append(function)
             continue
-        name = types.rust_name(member["name"], entity.label)
+        name = types.method_name(member["name"], entity.label)
         declared, optional = _annotation(member, entity.label)
         if member["rust"] == "native":
             methods.append(f"    fn {name}(&self) -> {declared};")
@@ -416,7 +417,8 @@ def _shared(entity: _Entity) -> tuple[list[str], list[str]]:
     return [
         trait,
         f"/// The generated bodies of the shared members on an implementation of [`{like}`] (`Model` when\n"
-        "/// not named), whatever that implementation overrides: `Generated(self).tier()`.\n"
+        "/// not named), whatever that implementation overrides: `Generated(self).tier()`. Native members are\n"
+        "/// passed to the wrapped value: do not call a native member from itself through `Generated`.\n"
         "pub struct Generated<'a, T = Model>(pub &'a T);",
         "impl<T> std::ops::Deref for Generated<'_, T> {\n    type Target = T;\n\n"
         "    fn deref(&self) -> &T {\n        self.0\n    }\n}",
@@ -522,7 +524,16 @@ def _bridge_crate(bridge_crate: str) -> tuple[str, list[str]]:
     return value, warnings
 
 
+def _check_format(description: dict):
+    found = description.get("format")
+    if found != FORMAT:
+        raise TargetError(f"the description has format {found}, written by another version of django_orm_bridge "
+                          f"(this one reads format {FORMAT}: many-to-many entries name their through model's "
+                          "relations since 0.3); run `manage.py orm_bridge export` again with this version")
+
+
 def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
+    _check_format(description)
     entities = _entities(description)
     relations = _Relations(entities)
     pointing = writes.referrers(entities)

@@ -48,6 +48,7 @@ pub trait BridgeModel:
 /// An `@expression` member: a value the database computes for a row (its SQL is in the
 /// generated `<NAME>_SQL` constant), of the kind its Python annotation gives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct ExpressionMeta {
     pub name: &'static str,
     /// `Int`, `Float`, `Bool` or `Text`, from the annotation (`int`, `float`, `bool`, `str`).
@@ -58,6 +59,7 @@ pub struct ExpressionMeta {
 
 /// What a column holds, as the JSON form of a model writes it (see the README's table).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum FieldKind {
     /// Every integer field and an automatic key: a JSON number.
     Int,
@@ -94,6 +96,7 @@ pub enum FieldKind {
 
 /// One column of a model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct FieldMeta {
     /// The field's `attname`: the key of the JSON form and the name of the struct field.
     pub name: &'static str,
@@ -107,6 +110,7 @@ pub struct FieldMeta {
 
 /// How a relation reaches the other model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum RelationKind {
     /// A `ForeignKey` of this model: one row of the target, or none when the column is null.
     ForeignKey,
@@ -123,6 +127,7 @@ pub enum RelationKind {
 /// One way a model reaches another. A row of the target is related when its `target_field`
 /// equals this row's `field` (for a many-to-many: through a row of the `through` table).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct RelationMeta {
     /// The name Django gives it on this model: `shop`, `products`, `categories`.
     pub name: &'static str,
@@ -147,6 +152,7 @@ pub struct RelationMeta {
 /// `field` equals its `source_field` to the target row whose `target_field` equals its own
 /// `target_field`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct Through {
     /// The label of the through model (`shop.Shop_categories`, or an explicit `through=` model).
     pub label: &'static str,
@@ -157,6 +163,98 @@ pub struct Through {
     /// The through model's column pointing to the target.
     pub target_field: &'static str,
     pub target_column: &'static str,
+}
+
+// The metadata structs are `#[non_exhaustive]`, so a later version may add to them: generated
+// code and hand-written models build them with these constructors.
+
+impl FieldMeta {
+    pub const fn new(
+        name: &'static str,
+        column: &'static str,
+        kind: FieldKind,
+        nullable: bool,
+    ) -> FieldMeta {
+        FieldMeta {
+            name,
+            column,
+            kind,
+            nullable,
+        }
+    }
+}
+
+impl ExpressionMeta {
+    pub const fn new(name: &'static str, kind: FieldKind, nullable: bool) -> ExpressionMeta {
+        ExpressionMeta {
+            name,
+            kind,
+            nullable,
+        }
+    }
+}
+
+impl RelationMeta {
+    /// The relation `name` of the given kind, reaching the model `target` whose fields are
+    /// `target_fields`; [`Self::on`] says which fields it matches, [`Self::through`] the table of
+    /// a many-to-many.
+    pub const fn new(
+        name: &'static str,
+        kind: RelationKind,
+        target: &'static str,
+        target_fields: &'static [FieldMeta],
+    ) -> RelationMeta {
+        RelationMeta {
+            name,
+            kind,
+            target,
+            field: "",
+            column: "",
+            target_field: "",
+            target_column: "",
+            target_fields,
+            through: None,
+        }
+    }
+
+    /// This model's field and column, matched against the target's field and column.
+    pub const fn on(
+        mut self,
+        field: &'static str,
+        column: &'static str,
+        target_field: &'static str,
+        target_column: &'static str,
+    ) -> RelationMeta {
+        self.field = field;
+        self.column = column;
+        self.target_field = target_field;
+        self.target_column = target_column;
+        self
+    }
+
+    pub const fn through(mut self, through: Through) -> RelationMeta {
+        self.through = Some(through);
+        self
+    }
+}
+
+impl Through {
+    /// The through model `label` and its `table`, whose columns point to this side and the target.
+    pub const fn new(
+        label: &'static str,
+        table: &'static str,
+        source: (&'static str, &'static str),
+        target: (&'static str, &'static str),
+    ) -> Through {
+        Through {
+            label,
+            table,
+            source_field: source.0,
+            source_column: source.1,
+            target_field: target.0,
+            target_column: target.1,
+        }
+    }
 }
 
 /// A typed handle on a field of the model `M` whose Rust value type is `T` (the struct field's

@@ -25,49 +25,25 @@ impl BridgeModel for Shop {
     const TABLE: &'static str = "shop_shop";
     const PK: &'static str = "id";
     const FIELDS: &'static [FieldMeta] = &[
-        FieldMeta {
-            name: "id",
-            column: "id",
-            kind: FieldKind::Int,
-            nullable: false,
-        },
-        FieldMeta {
-            name: "name",
-            column: "name",
-            kind: FieldKind::Text,
-            nullable: false,
-        },
+        FieldMeta::new("id", "id", FieldKind::Int, false),
+        FieldMeta::new("name", "name", FieldKind::Text, false),
     ];
     const RELATIONS: &'static [RelationMeta] = &[
-        RelationMeta {
-            name: "products",
-            kind: RelationKind::Reverse,
-            target: "shop.Product",
-            field: "id",
-            column: "id",
-            target_field: "shop_id",
-            target_column: "shop_id",
-            target_fields: <Product as BridgeModel>::FIELDS,
-            through: None,
-        },
-        RelationMeta {
-            name: "categories",
-            kind: RelationKind::ManyToMany,
-            target: "shop.Category",
-            field: "id",
-            column: "id",
-            target_field: "slug",
-            target_column: "slug",
-            target_fields: &[],
-            through: Some(Through {
-                label: "shop.Shop_categories",
-                table: "shop_shop_categories",
-                source_field: "shop_id",
-                source_column: "shop_id",
-                target_field: "category_id",
-                target_column: "category_id",
-            }),
-        },
+        RelationMeta::new(
+            "products",
+            RelationKind::Reverse,
+            "shop.Product",
+            <Product as BridgeModel>::FIELDS,
+        )
+        .on("id", "id", "shop_id", "shop_id"),
+        RelationMeta::new("categories", RelationKind::ManyToMany, "shop.Category", &[])
+            .on("id", "id", "slug", "slug")
+            .through(Through::new(
+                "shop.Shop_categories",
+                "shop_shop_categories",
+                ("shop_id", "shop_id"),
+                ("category_id", "category_id"),
+            )),
     ];
 
     fn pk(&self) -> i64 {
@@ -81,42 +57,18 @@ impl BridgeModel for Product {
     const TABLE: &'static str = "shop_product";
     const PK: &'static str = "id";
     const FIELDS: &'static [FieldMeta] = &[
-        FieldMeta {
-            name: "id",
-            column: "id",
-            kind: FieldKind::Int,
-            nullable: false,
-        },
-        FieldMeta {
-            name: "shop_id",
-            column: "shop_id",
-            kind: FieldKind::Int,
-            nullable: false,
-        },
-        FieldMeta {
-            name: "title",
-            column: "title",
-            kind: FieldKind::Text,
-            nullable: false,
-        },
-        FieldMeta {
-            name: "price",
-            column: "price",
-            kind: FieldKind::Decimal { scale: 2 },
-            nullable: true,
-        },
+        FieldMeta::new("id", "id", FieldKind::Int, false),
+        FieldMeta::new("shop_id", "shop_id", FieldKind::Int, false),
+        FieldMeta::new("title", "title", FieldKind::Text, false),
+        FieldMeta::new("price", "price", FieldKind::Decimal { scale: 2 }, true),
     ];
-    const RELATIONS: &'static [RelationMeta] = &[RelationMeta {
-        name: "shop",
-        kind: RelationKind::ForeignKey,
-        target: "shop.Shop",
-        field: "shop_id",
-        column: "shop_id",
-        target_field: "id",
-        target_column: "id",
-        target_fields: <Shop as BridgeModel>::FIELDS,
-        through: None,
-    }];
+    const RELATIONS: &'static [RelationMeta] = &[RelationMeta::new(
+        "shop",
+        RelationKind::ForeignKey,
+        "shop.Shop",
+        <Shop as BridgeModel>::FIELDS,
+    )
+    .on("shop_id", "shop_id", "id", "id")];
 
     fn pk(&self) -> i64 {
         self.id
@@ -203,14 +155,6 @@ fn a_handle_of_a_field_the_model_does_not_describe_panics_on_meta() {
 #[test]
 fn metadata_reads_as_debug_and_compares() {
     let first = Product::FIELDS[0];
-    assert_eq!(
-        first,
-        FieldMeta {
-            name: "id",
-            column: "id",
-            kind: FieldKind::Int,
-            nullable: false
-        }
-    );
+    assert_eq!(first, FieldMeta::new("id", "id", FieldKind::Int, false));
     assert!(format!("{first:?}").contains("Int"));
 }

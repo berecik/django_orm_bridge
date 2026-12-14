@@ -45,6 +45,25 @@ def rust_name(name: str, model: str | None = None) -> str:
     return f"r#{name}" if name in KEYWORDS else name
 
 
+# Methods a generated `Model` has already, from its derives, std's blanket impls, `BridgeModel` and,
+# with the `seaorm` feature, SeaORM's model traits. A method of the model's interface or of its
+# shared members with one of these names would make `model.<name>()` ambiguous or shadowed, so it
+# takes a trailing `_` (`fn clone_(&self)`); the struct field, the JSON key, the metadata and the
+# field handle keep the Django name. Django refuses field names ending in `_`, so none collides.
+TAKEN_METHODS = frozenset("""
+    clone clone_from clone_into eq ne fmt to_owned to_string serialize deserialize into try_into from
+    try_from type_id borrow borrow_mut as_ref as_mut hash cmp partial_cmp default
+    pk field_meta relation_meta expression_meta
+    get set try_get find_related find_linked into_active_model delete try_into_model
+""".split())
+
+
+def method_name(name: str, model: str | None = None) -> str:
+    """The Rust name of a method that reads a field or computes a member: the field's name
+    (`r#type` for a keyword), with `_` appended when `Model` has a method of that name already."""
+    return f"{name}_" if name in TAKEN_METHODS else rust_name(name, model)
+
+
 def rust_string(text: str, braces: bool = False) -> str:
     """`text` as a Rust string literal; `braces` doubles `{` and `}` for a `format!` string."""
     out = []

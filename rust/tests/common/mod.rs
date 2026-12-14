@@ -31,12 +31,7 @@ pub struct Product {
 }
 
 const fn field(name: &'static str, kind: FieldKind, nullable: bool) -> FieldMeta {
-    FieldMeta {
-        name,
-        column: name,
-        kind,
-        nullable,
-    }
+    FieldMeta::new(name, name, kind, nullable)
 }
 
 impl BridgeModel for Shop {
@@ -57,22 +52,15 @@ impl BridgeModel for Shop {
         ),
         field("rating", FieldKind::Float, true),
     ];
-    const RELATIONS: &'static [RelationMeta] = &[RelationMeta {
-        name: "products",
-        kind: RelationKind::Reverse,
-        target: "shop.Product",
-        field: "id",
-        column: "id",
-        target_field: "shop_id",
-        target_column: "shop_id",
-        target_fields: <Product as BridgeModel>::FIELDS,
-        through: None,
-    }];
-    const EXPRESSIONS: &'static [ExpressionMeta] = &[ExpressionMeta {
-        name: "product_count",
-        kind: FieldKind::Int,
-        nullable: false,
-    }];
+    const RELATIONS: &'static [RelationMeta] = &[RelationMeta::new(
+        "products",
+        RelationKind::Reverse,
+        "shop.Product",
+        <Product as BridgeModel>::FIELDS,
+    )
+    .on("id", "id", "shop_id", "shop_id")];
+    const EXPRESSIONS: &'static [ExpressionMeta] =
+        &[ExpressionMeta::new("product_count", FieldKind::Int, false)];
 
     fn pk(&self) -> i64 {
         self.id
@@ -96,17 +84,13 @@ impl BridgeModel for Product {
         field("ip", FieldKind::Ip, true),
         field("stock", FieldKind::Int, false),
     ];
-    const RELATIONS: &'static [RelationMeta] = &[RelationMeta {
-        name: "shop",
-        kind: RelationKind::ForeignKey,
-        target: "shop.Shop",
-        field: "shop_id",
-        column: "shop_id",
-        target_field: "id",
-        target_column: "id",
-        target_fields: <Shop as BridgeModel>::FIELDS,
-        through: None,
-    }];
+    const RELATIONS: &'static [RelationMeta] = &[RelationMeta::new(
+        "shop",
+        RelationKind::ForeignKey,
+        "shop.Shop",
+        <Shop as BridgeModel>::FIELDS,
+    )
+    .on("shop_id", "shop_id", "id", "id")];
 
     fn pk(&self) -> i64 {
         self.id

@@ -51,8 +51,10 @@ def interface(entity) -> list[str]:
     trait = like_trait(entity)
     declared, methods = [], []
     for f in entity.desc["fields"]:
-        name = types.rust_name(f["name"], entity.label)
+        name = types.method_name(f["name"], entity.label)
         returns, body = accessor(entity, f)
+        if name != types.rust_name(f["name"], entity.label):
+            declared.append(f"    /// Reads the field `{f['name']}`: `Model` has a method `{f['name']}` already.")
         declared.append(f"    fn {name}(&self) -> {returns};")
         methods.append(_method(name, returns, body))
     doc = (f"/// The interface of {entity.label}: one accessor per field, named as the struct's field. `Model`\n"
@@ -69,8 +71,8 @@ def interface(entity) -> list[str]:
 def generated_delegation(entity) -> str:
     """`<Model>Like` for the `Generated` wrapper: each accessor asks the wrapped implementation."""
     trait = like_trait(entity)
-    methods = [_method(types.rust_name(f["name"], entity.label), accessor(entity, f)[0],
-                       f"self.0.{types.rust_name(f['name'], entity.label)}()")
+    methods = [_method(types.method_name(f["name"], entity.label), accessor(entity, f)[0],
+                       f"self.0.{types.method_name(f['name'], entity.label)}()")
                for f in entity.desc["fields"]]
     return f"impl<T: {trait}> {trait} for Generated<'_, T> {{\n" + "\n\n".join(methods) + "\n}"
 
@@ -93,14 +95,11 @@ def _through_fields(entity, m: dict, entities) -> tuple[dict, dict]:
     """The through model's relation to the model of `m` (`entity`) and the one to its target."""
     through = entities[m["through"]]
     names = m.get("through_fields")
-    if names:
-        return _relation_named(through, names[0]), _relation_named(through, names[1])
-    to_here = [r for r in through.desc["relations"] if r["to"] == entity.label]
-    to_target = [r for r in through.desc["relations"] if r["to"] == m["to"]]
-    if entity.label == m["to"] or len(to_here) != 1 or len(to_target) != 1:
+    if not names:   # `render` refuses a description of an older format first
         raise TargetError(f"{entity.label}.{m['name']}: the description does not name the relations of the "
-                          f"through model {m['through']}; export it again")
-    return to_here[0], to_target[0]
+                          f"through model {m['through']} (through_fields): it was written by a version before 0.3; "
+                          "run `manage.py orm_bridge export` again")
+    return _relation_named(through, names[0]), _relation_named(through, names[1])
 
 
 def _rel(name, kind, target, here: dict, there: dict, through=None) -> dict:
@@ -148,13 +147,13 @@ def relations(entity, entities) -> list[dict]:
     return found
 
 
-def _struct(name: str, items: list[tuple[str, str]], indent: str) -> str:
-    """A struct literal, on one line when it fits."""
-    one = f"{indent}{name} {{ {', '.join(f'{k}: {v}' for k, v in items)} }},"
+def _call(function: str, args: list[str], indent: str, tail: str = ",") -> str:
+    """A call on one line when it fits, else one argument per line, as rustfmt writes it."""
+    one = f"{indent}{function}({', '.join(args)}){tail}"
     if len(one) <= _WIDTH:
         return one
-    inner = "".join(f"{indent}    {k}: {v},\n" for k, v in items)
-    return f"{indent}{name} {{\n{inner}{indent}}},"
+    inner = "".join(f"{indent}    {a},\n" for a in args)
+    return f"{indent}{function}(\n{inner}{indent}){tail}"
 
 
 def _string(text: str) -> str:
@@ -162,19 +161,20 @@ def _string(text: str) -> str:
 
 
 def _relation_meta(rel: dict, entities) -> str:
-    through = "None"
+    indent = "        "
+    head = _call(f"{SUPPORT}::RelationMeta::new", [
+        _string(rel["name"]), f"{SUPPORT}::RelationKind::{rel['kind']}", _string(rel["target"]),
+        f"<{entities[rel['target']].path}::Model as {SUPPORT}::BridgeModel>::FIELDS"], indent, "")
+    lines = [head, _call(".on", [_string(rel[k]) for k in ("field", "column", "target_field", "target_column")],
+                         indent + "    ", "")]
     if rel["through"]:
         t = rel["through"]
-        inner = "".join(f"                {k}: {_string(t[k])},\n" for k in
-                        ("label", "table", "source_field", "source_column", "target_field", "target_column"))
-        through = f"Some({SUPPORT}::Through {{\n{inner}            }})"
-    items = [("name", _string(rel["name"])), ("kind", f"{SUPPORT}::RelationKind::{rel['kind']}"),
-             ("target", _string(rel["target"])),
-             *((k, _string(rel[k])) for k in ("field", "column", "target_field", "target_column")),
-             ("target_fields", f"<{entities[rel['target']].path}::Model as {SUPPORT}::BridgeModel>::FIELDS"),
-             ("through", through)]
-    inner = "".join(f"            {k}: {v},\n" for k, v in items)
-    return f"        {SUPPORT}::RelationMeta {{\n{inner}        }},"
+        through = _call(f"{SUPPORT}::Through::new", [
+            _string(t["label"]), _string(t["table"]),
+            f"({_string(t['source_field'])}, {_string(t['source_column'])})",
+            f"({_string(t['target_field'])}, {_string(t['target_column'])})"], indent + "        ", "")
+        lines.append(f"{indent}    .through(\n{through},\n{indent}    )")
+    return "\n".join(lines) + ","
 
 
 def _slice(entries: list[str]) -> str:
@@ -203,10 +203,19 @@ def expressions(entity) -> list[str]:
         if member["kind"] != "expression":
             continue
         kind, nullable = expression_kind(member["returns"])
-        found.append(_struct(f"{SUPPORT}::ExpressionMeta", [
-            ("name", _string(member["name"])), ("kind", types.FIELD_KIND + kind),
-            ("nullable", "true" if nullable else "false")], "        "))
+        found.append(_call(f"{SUPPORT}::ExpressionMeta::new", [
+            _string(member["name"]), types.FIELD_KIND + kind, "true" if nullable else "false"], "        "))
     return found
+
+
+def column_kind(entity, f: dict, entities) -> str:
+    """The `FieldKind` of a column; for a foreign key's column, that of the field it points to,
+    read from the target model's own field (followed through a key that is itself a relation)."""
+    relation = next((r for r in entity.desc["relations"] if r["column"] == f["column"]), None)
+    if relation is None or relation["to"] not in entities:
+        return types.field_kind(_field_desc(entity, f))
+    target = entities[relation["to"]]
+    return column_kind(target, writes.target_field(target, relation["to_field"]), entities)
 
 
 def bridge_model(entity, entities) -> str:
@@ -219,9 +228,8 @@ def bridge_model(entity, entities) -> str:
     pk_value = f"self.{types.rust_name(pk['name'], entity.label)}"
     if pk_type not in types.COPY_TYPES:
         pk_value += ".clone()"
-    fields = [_struct(f"{SUPPORT}::FieldMeta", [
-        ("name", _string(f["name"])), ("column", _string(f["column"])),
-        ("kind", types.field_kind(_field_desc(entity, f))), ("nullable", "true" if f["null"] else "false"),
+    fields = [_call(f"{SUPPORT}::FieldMeta::new", [
+        _string(f["name"]), _string(f["column"]), column_kind(entity, f, entities), "true" if f["null"] else "false",
     ], "        ") for f in desc["fields"]]
     return (
         f"impl {SUPPORT}::BridgeModel for Model {{\n"

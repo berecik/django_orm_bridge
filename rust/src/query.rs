@@ -33,6 +33,7 @@ pub type Value = serde_json::Value;
 /// A lookup of the shared interface: Django's name, `snake_case` in JSON (`"distance_lte"`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Op {
     Exact,
     Iexact,
@@ -248,6 +249,7 @@ const DISTINCT_SLICED: &str = "Cannot create distinct fields once a slice has be
 
 /// Why a query cannot be built or does not fit a model.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum QueryError {
     /// What Django refuses on a sliced queryset, with Django's message.
     #[error("{0}")]

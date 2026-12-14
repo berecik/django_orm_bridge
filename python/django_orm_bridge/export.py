@@ -19,7 +19,9 @@ from .decorators import members_of
 from .fields import class_path
 from .translate import TranslationError, returns_of, translate
 
-FORMAT = 1
+# The version of the description's shape; a generator refuses a description of another one.
+# 2 (0.3): many-to-many entries name their through model's relations (`through_fields`).
+FORMAT = 2
 
 
 class ExportError(Exception):

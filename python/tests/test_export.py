@@ -22,7 +22,7 @@ def test_every_installed_model_is_exported(desc):
     names = {f'{m["app"]}.{m["name"]}' for m in desc["models"]}
     assert {"shop.Shop", "shop.Product", "shop.Category", "shop.Tagged", "shop.Shop_categories",
             "auth.User", "contenttypes.ContentType"} <= names
-    assert desc["format"] == 1
+    assert desc["format"] == 2
 
 
 def test_models_are_ordered(desc):

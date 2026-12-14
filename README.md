@@ -223,7 +223,20 @@ Next to `Model`, each generated file has three plain items (no feature, WASM inc
 (`r#type` for a keyword), returning a copy of a `Copy` value (integers, floats, bools, decimals,
 datetimes, dates, times, UUIDs, addresses), `&str` for text, `&[u8]` for bytes and a borrow of
 anything else (`&Geometry`, `&Json`), each in an `Option` when the field is nullable. `Model`
-implements it. The generated bodies of the `@shared` members are the default methods of
+implements it. An implementer returns borrows of the crate's own types, so a source that decodes
+lazily (a remote handle, a JSON row) keeps the decoded values in itself and lends them out.
+
+A field named like a method `Model` already has (from its derives, std's blanket impls,
+`BridgeModel` or, with `seaorm`, SeaORM's model traits: `clone`, `clone_from`, `clone_into`, `eq`,
+`ne`, `fmt`, `to_owned`, `to_string`, `serialize`, `deserialize`, `into`, `try_into`, `from`,
+`try_from`, `type_id`, `borrow`, `borrow_mut`, `as_ref`, `as_mut`, `hash`, `cmp`, `partial_cmp`,
+`default`, `pk`, `field_meta`, `relation_meta`, `expression_meta`, `get`, `set`, `try_get`,
+`find_related`, `find_linked`, `into_active_model`, `delete`, `try_into_model`) would make
+`model.clone()` ambiguous or silently shadowed, so its accessor takes a trailing `_`
+(`fn clone_(&self)`, with a doc comment naming the field); the struct field, the JSON key, the
+metadata and the `fields::` handle keep the Django name. A shared member of such a name gets the
+same `_` (`fn default_(&self)`), in its trait and in `Generated`, so a native one is written under
+that name in the custom file. Django refuses field names ending in `_`, so none collides. The generated bodies of the `@shared` members are the default methods of
 `<Model>Shared: <Model>Like`, written against the accessors (`self.title()`, not `self.title`),
 so they run on **any** implementation of the interface: a remote handle, a cached row, a test
 double. There is no blanket implementation; each type opts in with its own impl, where it may
