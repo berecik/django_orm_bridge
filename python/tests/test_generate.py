@@ -3,10 +3,10 @@ import re
 import tomllib
 
 import pytest
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
 
 from django_orm_bridge.export import describe
-from django_orm_bridge.generate import check, orphans, write
+from django_orm_bridge.generate import check, foreign, orphans, write
 from django_orm_bridge.targets import TargetError, get_target
 from tests.helpers import REPO, add_to_impl, cargo, model
 
@@ -76,12 +76,55 @@ def test_check_reports_and_writes_nothing(crate, capsys):
 
 
 def test_a_vanished_model(crate, capsys):
-    (crate / "src/generated/shop/ghost.rs").write_text("x")
+    (crate / "src/generated/shop/ghost.rs").write_text(GENERATED + "\nx\n")
     (crate / "src/custom/shop/ghost.rs").write_text("y")
+    (crate / "src/generated/shop/notes.rs").write_text("// my notes\n")   # not a generated file: left alone
+    capsys.readouterr()
     generate(crate)
     assert not (crate / "src/generated/shop/ghost.rs").exists()
     assert (crate / "src/custom/shop/ghost.rs").exists()
-    assert "kept: src/custom/shop/ghost.rs (its model is gone)" in capsys.readouterr().out
+    assert (crate / "src/generated/shop/notes.rs").read_text() == "// my notes\n"
+    assert capsys.readouterr().out.splitlines() == [
+        "kept: src/custom/shop/ghost.rs (its model is gone)",
+        "kept: src/generated/shop/notes.rs (not a generated file)",
+    ]
+    generate(crate, "--check")   # a file that is not generated is no difference
+
+
+def test_check_reports_a_stale_generated_file(crate, capsys):
+    (crate / "src/generated/shop/ghost.rs").write_text(GENERATED + "\nx\n")
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        generate(crate, "--check")
+    assert capsys.readouterr().out.splitlines() == ["stale: src/generated/shop/ghost.rs"]
+    assert (crate / "src/generated/shop/ghost.rs").exists()
+
+
+def add_helpers(crate):
+    mod = crate / "src/custom/mod.rs"
+    mod.write_text(mod.read_text() + "pub mod helpers;\n")
+    (crate / "src/custom/helpers.rs").write_text("pub fn answer() -> i64 {\n    42\n}\n")
+
+
+def test_the_developers_custom_modules_survive(crate, capsys):
+    add_helpers(crate)
+    before = (crate / "src/custom/mod.rs").read_text()
+    capsys.readouterr()
+    generate(crate)
+    assert (crate / "src/custom/mod.rs").read_text() == before
+    assert (crate / "src/custom/helpers.rs").read_text() == "pub fn answer() -> i64 {\n    42\n}\n"
+    assert "kept:" not in capsys.readouterr().out
+    generate(crate, "--check")
+
+
+@pytest.mark.rust
+def test_the_developers_custom_modules_compile(crate):
+    add_helpers(crate)
+    write_native_members(crate)
+    generate(crate)
+    result = cargo(crate, "check", bridge_path=REPO / "rust")
+    assert result.returncode == 0, result.stderr
+    assert "warning" not in result.stderr, result.stderr
 
 
 def test_native_member_has_no_body(crate):
@@ -105,13 +148,20 @@ def test_custom_files_are_exactly_the_scaffold(crate):
 use sea_orm::entity::prelude::async_trait::async_trait;
 use sea_orm::entity::prelude::*;
 
-use crate::generated::shop::shop::{{ActiveModel, Model, ShopShared}};
+use super::{{ActiveModel, Model, ShopShared}};
 
 impl ShopShared for Model {{}}
 
 #[async_trait]
 impl ActiveModelBehavior for ActiveModel {{}}
 """
+
+
+def test_custom_files_are_pulled_in_by_their_generated_files(crate):
+    src = (crate / "src/generated/shop/shop.rs").read_text()
+    assert src.endswith('\n#[path = "../../custom/shop/shop.rs"]\npub mod custom;\n')
+    assert not (crate / "src/custom/shop/mod.rs").exists()
+    assert (crate / "src/custom/mod.rs").read_text().startswith(CREATED_ONCE + "\n")
 
 
 def test_module_names(crate):
@@ -168,13 +218,18 @@ def test_orphans_and_check_api(tmp_path):
     assert check(rendered, tmp_path) == []
     assert orphans(rendered, tmp_path) == []
     (tmp_path / "src/generated/old").mkdir()
-    (tmp_path / "src/generated/old/mod.rs").write_text("x")
+    (tmp_path / "src/generated/old/mod.rs").write_text(GENERATED + "\n")
     (tmp_path / "src/custom/shop/old.rs").write_text("x")
     (tmp_path / "src/other.rs").write_text("x")   # outside src/generated and src/custom: not ours
+    (tmp_path / "src/custom/helpers.rs").write_text("x")   # not at a model path: the developer's
+    (tmp_path / "src/generated/mine.rs").write_text("x")   # no generated header: the developer's
     assert orphans(rendered, tmp_path) == ["src/custom/shop/old.rs", "src/generated/old/mod.rs"]
+    assert foreign(rendered, tmp_path) == ["src/generated/mine.rs"]
+    assert check(rendered, tmp_path) == ["stale: src/generated/old/mod.rs"]
     write(rendered, tmp_path)
     assert not (tmp_path / "src/generated/old").exists()
-    assert (tmp_path / "src/custom/shop/old.rs").exists() and (tmp_path / "src/other.rs").exists()
+    for kept in ("src/custom/shop/old.rs", "src/other.rs", "src/custom/helpers.rs", "src/generated/mine.rs"):
+        assert (tmp_path / kept).exists(), kept
 
 
 def test_a_project_template_wins(tmp_path, settings):
@@ -278,6 +333,60 @@ def test_an_optional_annotation_over_a_plain_value_is_wrapped():
     label["returns"] = "str | None"
     src = render(desc).always["src/generated/shop/product.rs"]
     assert "    pub fn label(&self) -> Option<String> {\n        Some(format!(" in src
+
+
+def test_a_tree_type_without_a_rust_type_stops():
+    desc = describe()
+    label = next(m for m in model(desc, "shop.Product")["members"] if m["name"] == "label")
+    label["tree"] = {**label["tree"], "type": "point"}
+    with pytest.raises(TargetError, match=r"^shop\.Product\.label: no Rust type for the result type point$"):
+        render(desc)
+
+
+@pytest.mark.parametrize("app", ["custom", "generated"])
+def test_an_app_named_like_the_crates_own_modules_stops(app):
+    desc = describe()
+    for m in desc["models"]:
+        if m["app"] == "contenttypes":
+            m["app"] = app
+    for m in desc["models"]:
+        for r in m["relations"] + m["reverse"]:
+            for key in ("to", "from"):
+                if r.get(key) == "contenttypes.ContentType":
+                    r[key] = f"{app}.ContentType"
+    with pytest.raises(TargetError, match=rf"^the app {app} would become the crate's own module {app}"):
+        render(desc)
+
+
+def test_out_must_be_a_directory(tmp_path):
+    (tmp_path / "file").write_text("x")
+    with pytest.raises(CommandError, match=r"^--out .*file is not a directory$"):
+        generate(tmp_path / "file")
+
+
+def with_camel_field():
+    """The description with a field whose Django name is not snake case."""
+    desc = describe()
+    product = model(desc, "shop.Product")
+    product["fields"].append({**next(f for f in product["fields"] if f["name"] == "title"),
+                              "name": "shortTitle", "column": "shortTitle"})
+    return desc
+
+
+def test_a_field_name_that_is_not_snake_case():
+    src = render(with_camel_field()).always["src/generated/shop/product.rs"]
+    assert '    #[sea_orm(column_name = "shortTitle")]\n    pub shortTitle: String,\n' in src
+    assert "\n#![allow(non_snake_case)]\n" in src
+    assert "non_snake_case" not in render(describe()).always["src/generated/shop/product.rs"]
+
+
+@pytest.mark.rust
+def test_a_field_name_that_is_not_snake_case_compiles(tmp_path):
+    write(render(with_camel_field()), tmp_path)
+    write_native_members(tmp_path)
+    result = cargo(tmp_path, "check", bridge_path=REPO / "rust")
+    assert result.returncode == 0, result.stderr
+    assert "warning" not in result.stderr, result.stderr
 
 
 def test_a_native_member_with_an_unmappable_annotation_stops():

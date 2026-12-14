@@ -27,7 +27,7 @@ class Command(BaseCommand):
         gen.add_argument("--bridge-crate", default=BRIDGE_CRATE,
                               help="The Cargo dependency of the support crate django_orm_bridge.")
         gen.add_argument("--check", action="store_true",
-                              help="Write nothing; exit 1 listing the files that differ or are missing.")
+                              help="Write nothing; exit 1 listing the files that differ, are missing or are stale.")
         gen.add_argument("--database", default="default")
 
     def handle(self, *args, action, **options):
@@ -39,16 +39,21 @@ class Command(BaseCommand):
         except (ExportError, TargetError) as error:
             raise CommandError(str(error)) from error
         out = Path(out)
+        if out.exists() and not out.is_dir():
+            raise CommandError(f"--out {out} is not a directory")
         if check:
             lines = generate.check(rendered, out)
             if lines:
                 self.stdout.write("\n".join(lines))
                 sys.exit(1)
             return
-        kept = [rel for rel in generate.orphans(rendered, out) if rel.startswith(generate.CUSTOM_DIR + "/")]
+        gone = [rel for rel in generate.orphans(rendered, out) if rel.startswith(generate.CUSTOM_DIR + "/")]
+        foreign = generate.foreign(rendered, out)
         generate.write(rendered, out)
-        for rel in kept:
+        for rel in gone:
             self.stdout.write(f"kept: {rel} (its model is gone)")
+        for rel in foreign:
+            self.stdout.write(f"kept: {rel} (not a generated file)")
 
     def _export(self, output, check, database, **_):
         try:
