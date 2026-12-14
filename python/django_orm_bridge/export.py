@@ -6,6 +6,7 @@ import json
 from django.apps import apps
 from django.conf import settings
 from django.db import connections, models
+from django.db.models import OuterRef, Subquery
 from django.db.migrations.loader import MigrationLoader
 from django.db.models.fields import NOT_PROVIDED
 
@@ -210,15 +211,32 @@ def _model(model, connection, labels) -> dict:
         "relations": [_relation(model, f, labels) for f in own if f.is_relation and f.remote_field],
         "many_to_many": [_many_to_many(model, f, labels) for f in meta.local_many_to_many],
         "reverse": _reverse(model, labels),
-        "members": [_member(model, m) for m in members_of(model)],
+        "members": [_member(model, m, connection) for m in members_of(model)],
     }
 
 
-def _member(model, member) -> dict:
+def _expression_sql(model, member, connection) -> str:
+    """The expression as one scalar SQL text, correlated to the model's own unaliased table."""
+    manager = model._base_manager.using(connection.alias)
+    inner = manager.filter(pk=OuterRef("pk")).annotate(_v=member.expr).values("_v")
+    query = manager.annotate(_v=Subquery(inner)).query
+    sql, params = query.get_compiler(connection=connection).compile(query.annotations["_v"])
+    return connection.ops.compose_sql(sql, params)
+
+
+def _member(model, member, connection) -> dict:
     found = {"name": member.name, "kind": member.kind, "rust": member.rust, "returns": _returns(member.returns)}
     if member.kind == "shared" and member.rust == "generated":
         try:
             found["tree"] = translate(member, model)
         except TranslationError as error:
             raise ExportError(str(error)) from error
+    if member.kind == "expression":
+        try:
+            found["sql"] = _expression_sql(model, member, connection)
+        except Exception as error:
+            if member.rust == "generated":
+                raise ExportError(
+                    f"{model._meta.label}.{member.name}: cannot compile the expression to SQL: {error}"
+                ) from error
     return found
