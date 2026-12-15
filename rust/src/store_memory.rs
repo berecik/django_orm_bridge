@@ -46,20 +46,26 @@ thread_local! {
     /// The journal of the atomic unit whose write runs now on this thread: a write of
     /// `MemoryStore` completes in one poll, so what it changes is recorded here, and only that
     /// (a write of another task, outside the unit, is not).
-    static JOURNAL: std::cell::RefCell<Option<Vec<Before>>> = const { std::cell::RefCell::new(None) };
+    static JOURNAL: std::cell::RefCell<Option<Journal>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The journal of a unit: shared, never moved out, so a write that panics leaves it whole.
+type Journal = std::sync::Arc<std::sync::Mutex<Vec<Before>>>;
+
+fn entries(journal: &Journal) -> std::sync::MutexGuard<'_, Vec<Before>> {
+    journal.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Records the row `key` of `label` as it is, before a write changes it, when a unit's write runs.
 fn journal(label: &str, key: &str, row: impl FnOnce() -> Option<Row>) {
-    JOURNAL.with(|j| {
-        if let Some(entries) = j.borrow_mut().as_mut() {
-            entries.push(Before {
-                label: label.to_owned(),
-                key: key.to_owned(),
-                row: row(),
-            });
-        }
-    });
+    let current = JOURNAL.with(|j| j.borrow().clone());
+    if let Some(journal) = current {
+        entries(&journal).push(Before {
+            label: label.to_owned(),
+            key: key.to_owned(),
+            row: row(),
+        });
+    }
 }
 
 /// The table of `label`, created empty (and named) on first use.
@@ -790,7 +796,8 @@ impl Ctx<'_> {
             .cloned()
             .ok_or_else(|| StoreError::NotCached {
                 model: self.label.to_owned(),
-                what: format!("the member {name} of the row {pk}"),
+                // no key: the row may be one the caller of a server may not read
+                what: format!("the member {name} of a row it does not hold"),
             })
     }
 
@@ -1185,14 +1192,16 @@ impl MemoryStore {
         }
         let mut plan = Plan::default();
         self.collect(&mut state, label, keys, &mut plan)?;
-        if let Some((model, key, relation, of)) = plan
+        // the refusal names the relation, never the key of the row that restricts (a row the
+        // caller of a server may not read)
+        if let Some((model, _, relation, of)) = plan
             .restricted
             .iter()
             .find(|(m, k, _, _)| !plan.is_deleted(m, k))
         {
             return Err(refused(format!(
                 "Cannot delete some instances of model '{of}' because they are referenced through restricted \
-                 foreign keys: '{model}.{relation}' (row {key})."
+                 foreign keys: '{model}.{relation}'."
             )));
         }
         for (model, key, field, value) in &plan.updates {
@@ -1253,14 +1262,16 @@ impl MemoryStore {
 }
 
 impl Store for MemoryStore {
-    /// One unit at a time (they wait for each other). The unit's writes are journalled (the rows
-    /// as they were), and undone when it fails or when its future is dropped before it ends; a
-    /// write made meanwhile outside the unit is not touched. A unit nested in a unit (its store
-    /// is the unit's) is a savepoint, as on `SeaOrmStore`: its failure undoes its own writes
-    /// only, and the outer unit goes on.
+    /// One rule: every write takes the gate of the units, and a unit holds it for its whole
+    /// duration. So units run one at a time, and a write outside a unit waits while one is open:
+    /// nothing is written that undoing a unit could overwrite. The unit's writes are journalled
+    /// (each row as it was) and undone when it fails, panics or its future is dropped before it
+    /// ends. A unit nested in a unit (on the store the outer unit is given) is a savepoint, as on
+    /// `SeaOrmStore`: its failure undoes its own writes only, and the outer unit goes on. Reads
+    /// do not wait.
     async fn atomic<U: crate::store::AtomicUnit>(&self, unit: U) -> Result<U::Output, StoreError> {
         let _held = self.unit.hold().await;
-        let journal = std::sync::Mutex::new(Vec::new());
+        let journal: Journal = Default::default();
         let mut undo = UndoOnDrop {
             store: self,
             journal: &journal,
@@ -1309,7 +1320,83 @@ impl Store for MemoryStore {
         Ok(self.select(&query, ordered)?.len() as u64)
     }
 
+    async fn expression_values<M: BridgeModel>(
+        &self,
+        name: &str,
+        pks: Vec<M::Pk>,
+    ) -> Result<Vec<(M::Pk, Value)>, StoreError> {
+        let state = self.read()?;
+        let table = state.tables.get(M::LABEL);
+        let ctx = Ctx {
+            label: M::LABEL,
+            pk: M::PK,
+            fields: M::FIELDS,
+            expressions: M::EXPRESSIONS,
+        };
+        let mut found = Vec::new();
+        for pk in pks {
+            let Some(row) = table.and_then(|t| t.find(&Self::pk_key::<M>(&pk).ok()?)) else {
+                continue;
+            };
+            found.push((pk, ctx.member(&state, row, name)?));
+        }
+        Ok(found)
+    }
+
+    /// Takes the gate of the atomic units, as every write does: no write lands inside a unit
+    /// that could be undone over it.
     async fn insert<M: BridgeModel>(&self, new: M::New) -> Result<M, StoreError> {
+        let _held = self.unit.hold().await;
+        self.insert_now::<M>(new).await
+    }
+
+    /// Takes the gate of the atomic units, as every write does: no write lands inside a unit
+    /// that could be undone over it.
+    async fn update<M: BridgeModel>(
+        &self,
+        pk: M::Pk,
+        changes: M::Changes,
+    ) -> Result<M, StoreError> {
+        let _held = self.unit.hold().await;
+        self.update_now::<M>(pk, changes).await
+    }
+
+    /// Takes the gate of the atomic units, as every write does: no write lands inside a unit
+    /// that could be undone over it.
+    async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
+        let _held = self.unit.hold().await;
+        self.save_now(row).await
+    }
+
+    /// Takes the gate of the atomic units, as every write does: no write lands inside a unit
+    /// that could be undone over it.
+    async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<Deleted, StoreError> {
+        let _held = self.unit.hold().await;
+        self.delete_now::<M>(pk).await
+    }
+
+    /// Takes the gate of the atomic units, as every write does: no write lands inside a unit
+    /// that could be undone over it.
+    async fn update_where<M: BridgeModel>(
+        &self,
+        query: Query<M>,
+        changes: M::Changes,
+    ) -> Result<u64, StoreError> {
+        let _held = self.unit.hold().await;
+        self.update_where_now(query, changes).await
+    }
+
+    /// Takes the gate of the atomic units, as every write does: no write lands inside a unit
+    /// that could be undone over it.
+    async fn delete_where<M: BridgeModel>(&self, query: Query<M>) -> Result<Deleted, StoreError> {
+        let _held = self.unit.hold().await;
+        self.delete_where_now(query).await
+    }
+}
+
+/// The writes themselves, without the gate: what a unit's store (which holds it) calls.
+impl MemoryStore {
+    async fn insert_now<M: BridgeModel>(&self, new: M::New) -> Result<M, StoreError> {
         let Value::Object(mut row) = held_json(&new)? else {
             return Err(refused(format!("{}: New is not a JSON object", M::LABEL)));
         };
@@ -1352,7 +1439,7 @@ impl Store for MemoryStore {
         Ok(model)
     }
 
-    async fn update<M: BridgeModel>(
+    async fn update_now<M: BridgeModel>(
         &self,
         pk: M::Pk,
         changes: M::Changes,
@@ -1378,7 +1465,7 @@ impl Store for MemoryStore {
 
     /// The whole row written; a secret field the row did not read (`None`) keeps its stored value,
     /// and a new row with one is refused ([`crate::secret`]).
-    async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
+    async fn save_now<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
         let key = Self::pk_key::<M>(&row.pk())?;
         let withheld = crate::secret::withheld(&row).map_err(json)?;
         let mut json = held_json(&row)?;
@@ -1405,38 +1492,15 @@ impl Store for MemoryStore {
         stored.map_or(Ok(row), typed)
     }
 
-    async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<Deleted, StoreError> {
+    async fn delete_now<M: BridgeModel>(&self, pk: M::Pk) -> Result<Deleted, StoreError> {
         let label = self.meta(M::LABEL)?.label;
         self.delete_keys(label, vec![Self::pk_key::<M>(&pk)?])
-    }
-
-    async fn expression_values<M: BridgeModel>(
-        &self,
-        name: &str,
-        pks: Vec<M::Pk>,
-    ) -> Result<Vec<(M::Pk, Value)>, StoreError> {
-        let state = self.read()?;
-        let table = state.tables.get(M::LABEL);
-        let ctx = Ctx {
-            label: M::LABEL,
-            pk: M::PK,
-            fields: M::FIELDS,
-            expressions: M::EXPRESSIONS,
-        };
-        let mut found = Vec::new();
-        for pk in pks {
-            let Some(row) = table.and_then(|t| t.find(&Self::pk_key::<M>(&pk).ok()?)) else {
-                continue;
-            };
-            found.push((pk, ctx.member(&state, row, name)?));
-        }
-        Ok(found)
     }
 
     /// Every row of the query changed at once (all checked before any is written); no
     /// `auto_now`, as Django's `QuerySet.update()`; 0 for no changes; a slice or a key change
     /// refused.
-    async fn update_where<M: BridgeModel>(
+    async fn update_where_now<M: BridgeModel>(
         &self,
         query: Query<M>,
         changes: M::Changes,
@@ -1467,7 +1531,10 @@ impl Store for MemoryStore {
     }
 
     /// Every row of the query in one collector, as Django's `QuerySet.delete()`; a slice refused.
-    async fn delete_where<M: BridgeModel>(&self, query: Query<M>) -> Result<Deleted, StoreError> {
+    async fn delete_where_now<M: BridgeModel>(
+        &self,
+        query: Query<M>,
+    ) -> Result<Deleted, StoreError> {
         unsliced(&query, DELETE_SLICED)?;
         let label = self.meta(M::LABEL)?.label;
         let keys = Self::row_keys::<M>(&self.select(&query, false)?);
@@ -1477,9 +1544,9 @@ impl Store for MemoryStore {
 
 impl MemoryStore {
     /// Undoes the journalled writes from `mark` on, the last first.
-    fn undo(&self, journal: &std::sync::Mutex<Vec<Before>>, mark: usize) -> Result<(), StoreError> {
+    fn undo(&self, journal: &Journal, mark: usize) -> Result<(), StoreError> {
         let entries: Vec<Before> = {
-            let mut journal = journal.lock().unwrap_or_else(|p| p.into_inner());
+            let mut journal = entries(journal);
             let at = mark.min(journal.len());
             journal.split_off(at)
         };
@@ -1500,7 +1567,7 @@ impl MemoryStore {
 /// Undoes a unit whose future is dropped before it ends (a cancelled request).
 struct UndoOnDrop<'a> {
     store: &'a MemoryStore,
-    journal: &'a std::sync::Mutex<Vec<Before>>,
+    journal: &'a Journal,
     ended: bool,
 }
 
@@ -1515,13 +1582,23 @@ impl Drop for UndoOnDrop<'_> {
 /// The store a unit of `MemoryStore` runs on: its writes are journalled.
 struct InUnit<'a> {
     store: &'a MemoryStore,
-    journal: &'a std::sync::Mutex<Vec<Before>>,
+    journal: &'a Journal,
 }
 
 /// A write of the store, polled with the unit's journal on this thread.
 struct Journaled<'a, F> {
     write: std::pin::Pin<Box<F>>,
-    journal: &'a std::sync::Mutex<Vec<Before>>,
+    journal: &'a Journal,
+}
+
+/// Puts back the thread's journal as it was, also when the write panics.
+struct Restore(Option<Journal>);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        let outer = self.0.take();
+        JOURNAL.with(|j| *j.borrow_mut() = outer);
+    }
 }
 
 impl<F: std::future::Future> std::future::Future for Journaled<'_, F> {
@@ -1531,12 +1608,9 @@ impl<F: std::future::Future> std::future::Future for Journaled<'_, F> {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<F::Output> {
-        let entries = std::mem::take(&mut *self.journal.lock().unwrap_or_else(|p| p.into_inner()));
-        let outer = JOURNAL.with(|j| j.replace(Some(entries)));
-        let found = self.write.as_mut().poll(cx);
-        let entries = JOURNAL.with(|j| j.replace(outer)).unwrap_or_default();
-        *self.journal.lock().unwrap_or_else(|p| p.into_inner()) = entries;
-        found
+        let outer = JOURNAL.with(|j| j.replace(Some(self.journal.clone())));
+        let _restore = Restore(outer);
+        self.write.as_mut().poll(cx)
     }
 }
 
@@ -1563,7 +1637,7 @@ impl Store for InUnit<'_> {
     }
 
     async fn insert<M: BridgeModel>(&self, new: M::New) -> Result<M, StoreError> {
-        self.journaled(self.store.insert(new)).await
+        self.journaled(self.store.insert_now::<M>(new)).await
     }
 
     async fn update<M: BridgeModel>(
@@ -1571,15 +1645,16 @@ impl Store for InUnit<'_> {
         pk: M::Pk,
         changes: M::Changes,
     ) -> Result<M, StoreError> {
-        self.journaled(self.store.update(pk, changes)).await
+        self.journaled(self.store.update_now::<M>(pk, changes))
+            .await
     }
 
     async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
-        self.journaled(self.store.save(row)).await
+        self.journaled(self.store.save_now(row)).await
     }
 
     async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<Deleted, StoreError> {
-        self.journaled(self.store.delete::<M>(pk)).await
+        self.journaled(self.store.delete_now::<M>(pk)).await
     }
 
     async fn expression_values<M: BridgeModel>(
@@ -1595,17 +1670,17 @@ impl Store for InUnit<'_> {
         query: Query<M>,
         changes: M::Changes,
     ) -> Result<u64, StoreError> {
-        self.journaled(self.store.update_where(query, changes))
+        self.journaled(self.store.update_where_now(query, changes))
             .await
     }
 
     async fn delete_where<M: BridgeModel>(&self, query: Query<M>) -> Result<Deleted, StoreError> {
-        self.journaled(self.store.delete_where(query)).await
+        self.journaled(self.store.delete_where_now(query)).await
     }
 
     /// A savepoint: the inner unit's failure undoes its own writes, the outer unit goes on.
     async fn atomic<U: crate::store::AtomicUnit>(&self, unit: U) -> Result<U::Output, StoreError> {
-        let mark = self.journal.lock().unwrap_or_else(|p| p.into_inner()).len();
+        let mark = entries(self.journal).len();
         let done = unit.run(self).await;
         if done.is_err() {
             self.store.undo(self.journal, mark)?;

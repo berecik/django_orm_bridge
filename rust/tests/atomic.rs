@@ -128,21 +128,115 @@ impl AtomicUnit for WaitThenFail {
     }
 }
 
+/// One rule: every write takes the gate, so a write outside a unit waits while one is open, and
+/// undoing the unit cannot overwrite it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_unit_undoes_only_its_own_writes() {
+async fn a_write_outside_a_unit_waits_and_is_never_undone() {
     let store = Arc::new(library::store());
     let go = Arc::new(AtomicBool::new(false));
     let (s, g) = (store.clone(), go.clone());
     let running = tokio::spawn(async move { s.atomic(WaitThenFail(g)).await });
     tokio::time::sleep(Duration::from_millis(50)).await;
-    add(&*store, "someone else's").await.unwrap();
+    let s = store.clone();
+    let outside = tokio::spawn(async move { add(&*s, "someone else's").await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !outside.is_finished(),
+        "a write outside the unit waits for it"
+    );
     go.store(true, Ordering::SeqCst);
     assert!(running.await.unwrap().is_err());
+    outside.await.unwrap().unwrap();
     let now = titles(&store).await;
     assert!(
         now.contains(&"someone else's".to_owned()) && !now.contains(&"mine, undone".to_owned()),
         "{now:?}"
     );
+}
+
+/// Changes one row, then waits, then fails or succeeds.
+struct Retitle {
+    title: &'static str,
+    go: Arc<AtomicBool>,
+    fail: bool,
+}
+
+impl AtomicUnit for Retitle {
+    type Output = ();
+
+    async fn run<S: Store>(self, store: &S) -> Result<(), StoreError> {
+        store
+            .update::<Book>(1, row(json!({"title": self.title})))
+            .await?;
+        while !self.go.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if self.fail {
+            return Err(StoreError::Refused("no".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Two units on the same row run one after the other: the first, undone, does not overwrite the
+/// second.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_units_on_one_row_run_one_after_the_other() {
+    let store = Arc::new(library::store());
+    let (first_go, second_go) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let (s, g) = (store.clone(), first_go.clone());
+    let first = tokio::spawn(async move {
+        s.atomic(Retitle {
+            title: "first",
+            go: g,
+            fail: true,
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (s, g) = (store.clone(), second_go.clone());
+    let second = tokio::spawn(async move {
+        s.atomic(Retitle {
+            title: "second",
+            go: g,
+            fail: false,
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!second.is_finished(), "the second unit waits for the first");
+    assert_eq!(store.get::<Book>(1).await.unwrap().unwrap().title, "first");
+    first_go.store(true, Ordering::SeqCst);
+    assert!(first.await.unwrap().is_err());
+    second.await.unwrap().unwrap();
+    assert_eq!(store.get::<Book>(1).await.unwrap().unwrap().title, "second");
+}
+
+struct Panics;
+
+impl AtomicUnit for Panics {
+    type Output = ();
+
+    async fn run<S: Store>(self, store: &S) -> Result<(), StoreError> {
+        add(store, "before the panic").await?;
+        panic!("a unit that panics after a write");
+    }
+}
+
+/// A unit whose body panics after a write: the store is left as before, and takes units again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unit_that_panics_is_undone() {
+    let store = Arc::new(library::store());
+    let before = titles(&store).await;
+    let s = store.clone();
+    let panicked = tokio::spawn(async move { s.atomic(Panics).await }).await;
+    assert!(panicked.unwrap_err().is_panic());
+    assert_eq!(titles(&store).await, before);
+    store.atomic(unit("after the panic", false)).await.unwrap();
+    assert!(titles(&store).await.contains(&"after the panic".to_owned()));
 }
 
 #[tokio::test(flavor = "multi_thread")]
