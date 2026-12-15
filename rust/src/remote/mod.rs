@@ -1,0 +1,11 @@
+//! The data API (feature `remote`): a front holds a store whose rows are in a service, and uses
+//! the generated models on it exactly as the service does.
+//!
+//! - [`protocol`]: the messages, protocol 1, as JSON text, each with one fixed form.
+//! - [`transport`]: what carries them ([`transport::Transport`]: a WebSocket in practice) and
+//!   [`transport::loopback`], two transports joined in this process.
+//!
+//! Plain Rust: no runtime, no SQL; it builds for `wasm32-unknown-unknown`.
+
+pub mod protocol;
+pub mod transport;

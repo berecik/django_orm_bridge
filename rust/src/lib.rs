@@ -175,6 +175,9 @@ mod pyfmt;
 mod pyops;
 pub mod query;
 mod queryset;
+#[cfg(feature = "remote")]
+#[cfg_attr(docsrs, doc(cfg(feature = "remote")))]
+pub mod remote;
 mod schema;
 pub mod secret;
 pub mod serde_decimal;

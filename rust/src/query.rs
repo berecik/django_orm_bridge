@@ -475,10 +475,11 @@ impl Order {
     }
 }
 
-const FILTER_SLICED: &str = "Cannot filter a query once a slice has been taken.";
-const REORDER_SLICED: &str = "Cannot reorder a query once a slice has been taken.";
-const REVERSE_SLICED: &str = "Cannot reverse a query once a slice has been taken.";
-const DISTINCT_SLICED: &str = "Cannot create distinct fields once a slice has been taken.";
+pub(crate) const FILTER_SLICED: &str = "Cannot filter a query once a slice has been taken.";
+pub(crate) const REORDER_SLICED: &str = "Cannot reorder a query once a slice has been taken.";
+pub(crate) const REVERSE_SLICED: &str = "Cannot reverse a query once a slice has been taken.";
+pub(crate) const DISTINCT_SLICED: &str =
+    "Cannot create distinct fields once a slice has been taken.";
 
 /// Why a query cannot be built or does not fit a model.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
