@@ -816,7 +816,7 @@ fn select_statement<M: BridgeModel>(
     query: Query<M>,
     ordered: bool,
 ) -> Result<Option<SelectStatement>, StoreError> {
-    let query = query.canonical()?;
+    let query = query.local_canonical()?;
     let raw = query.raw();
     if raw.empty {
         return Ok(None);
@@ -1078,7 +1078,7 @@ where
             return Ok(0);
         }
         refuse_key_change::<M>(&changes, None)?;
-        let query = query.canonical()?;
+        let query = query.local_canonical()?;
         if query.raw().empty {
             return Ok(0);
         }

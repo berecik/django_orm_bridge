@@ -1463,6 +1463,13 @@ impl<M: BridgeModel> Query<M> {
         self.raw.validate::<M>()
     }
 
+    /// The canonical form a store in this process runs, conditions on secret fields included
+    /// (as [`Query::check`] accepts them): never a JSON form nor a cache key.
+    #[cfg(feature = "seaorm")]
+    pub(crate) fn local_canonical(self) -> Result<Query<M>, QueryError> {
+        self.raw.validate_with::<M>(true)
+    }
+
     /// The model's `Meta.ordering` as ordering keys; an error when the generator could not carry it.
     pub fn default_order() -> Result<Vec<Order>, QueryError> {
         match M::ORDERING {
