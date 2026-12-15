@@ -33,8 +33,11 @@ def test_the_dispatcher_is_generated_behind_the_feature(crate):
     assert '"shop.Product" => Ok(visitor.visit::<crate::generated::shop::product::Model>()),' in text, text
     assert "pub async fn dispatch<S: Store>(store: &S, op: Op) -> Result<Answer, StoreError> {\n" \
            "    Models.dispatch(store, op).await\n}" in text
-    # the hash the handshake compares is the one `ensure_schema` checks
-    assert "pub const SCHEMA: &str = crate::SCHEMA_VERSION.hash;" in text
+    # the handshake compares the description's hash; `ensure_schema` the migrations' (MIGRATIONS)
+    from django_orm_bridge.targets.rust.crate import description_hash
+
+    assert f'pub const SCHEMA: &str = "{description_hash(describe())}";' in text
+    assert "pub const MIGRATIONS: &str = crate::SCHEMA_VERSION.hash;" in text
     assert "pub fn models() -> &'static [&'static ModelMeta]" in text
     assert "pub struct Models;" in text
     assert "impl Dispatch for Models {" in text
@@ -133,3 +136,45 @@ def test_a_link_table_django_created_is_marked(crate):
     assert next(m for m in desc["models"] if (m["app"], m["name"]) == ("shop", "Shop"))["auto_created"] is False
     shop = (crate / "src/generated/shop/shop.rs").read_text()
     assert re.search(r'Through::new\(\s*"shop\.Shop_categories",[^;]*?\)\s*\.auto_created\(\)', shop), shop
+
+
+def test_the_handshake_hash_changes_with_the_meaning_of_the_generated_code():
+    """Two crates from the same migrations whose generated code means something else: a changed
+    `@shared` body, a changed secret marking, a changed ordering, another support crate. Their
+    handshake hashes differ (each side's refusal names both); the migrations' hash does not."""
+    import copy
+
+    from django_orm_bridge.targets.rust import crate as rust_crate
+
+    base = describe()
+    hashed = rust_crate.description_hash(base)
+    assert re.fullmatch(r"[0-9a-f]{64}", hashed)
+    assert rust_crate.description_hash(copy.deepcopy(base)) == hashed   # stable
+
+    def changed(change) -> str:
+        desc = copy.deepcopy(base)
+        change(desc)
+        assert desc["schema"] == base["schema"]   # the same migrations
+        return rust_crate.description_hash(desc)
+
+    def shared_body(desc):
+        member = next(m for model in desc["models"] for m in model["members"]
+                      if m["kind"] == "shared" and "tree" in m)
+        member["tree"] = {"type": "constant", "value": 0}
+
+    def secret(desc):
+        field = next(f for model in desc["models"] for f in model["fields"] if not f["pk"])
+        field["secret"] = not field["secret"]
+
+    def ordering(desc):
+        model = next(m for m in desc["models"] if m["ordering"].get("keys"))
+        model["ordering"] = {"keys": [[name, not descending] for name, descending in model["ordering"]["keys"]]}
+
+    found = {changed(shared_body), changed(secret), changed(ordering), hashed}
+    assert len(found) == 4
+    other = rust_crate.SUPPORT_MINOR
+    try:
+        rust_crate.SUPPORT_MINOR = "0.6"
+        assert rust_crate.description_hash(base) not in found
+    finally:
+        rust_crate.SUPPORT_MINOR = other

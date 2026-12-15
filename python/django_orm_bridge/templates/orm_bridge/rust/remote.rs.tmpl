@@ -8,9 +8,15 @@ use django_orm_bridge::remote::protocol::{Answer, Op};
 use django_orm_bridge::remote::{Dispatch, ModelVisitor};
 use django_orm_bridge::{ModelMeta, Store, StoreError};
 
-/// The hash of the migrations the models were generated from (`SCHEMA_VERSION.hash`): the
-/// handshake compares it.
-pub const SCHEMA: &str = crate::SCHEMA_VERSION.hash;
+/// The handshake's hash: a sha256 of the description the crate was generated from (its models,
+/// fields, relations, members with their trees and SQL, secret markings, ordering, migrations, the
+/// description's format) and of the support crate's minor version. It changes whenever the
+/// generated code's meaning does: a front and a service generated otherwise refuse each other.
+pub const SCHEMA: &str = {{ schema }};
+
+/// The hash of the migrations' names (`SCHEMA_VERSION.hash`): what `django_orm_bridge::ensure_schema`
+/// compares with the database, not the handshake.
+pub const MIGRATIONS: &str = crate::SCHEMA_VERSION.hash;
 
 /// The metadata of every model.
 pub fn models() -> &'static [&'static ModelMeta] {

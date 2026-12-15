@@ -56,7 +56,8 @@ impl django_orm_bridge::BridgeModel for Model {
             "id",
             django_orm_bridge::FieldKind::Int { bits: 64 },
             false,
-        ),
+        )
+        .generated(),
         django_orm_bridge::FieldMeta::new("name", "name", django_orm_bridge::FieldKind::Text, false)
         .max_length(50),
     ];
@@ -69,6 +70,7 @@ impl django_orm_bridge::BridgeModel for Model {
         )
             .on("id", "id", "id", "id")
             .target_table(<crate::generated::library::book::Model as django_orm_bridge::BridgeModel>::TABLE)
+            .target_relations(|| <crate::generated::library::book::Model as django_orm_bridge::BridgeModel>::RELATIONS)
             .through(
                 django_orm_bridge::Through::new(
                     "library.Book_tags",

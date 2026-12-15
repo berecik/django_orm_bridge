@@ -185,7 +185,10 @@ async fn each_op_dispatched_equals_the_typed_call() {
 
 #[tokio::test]
 async fn what_the_dispatcher_refuses() {
-    assert_eq!(SCHEMA, django_models::SCHEMA_VERSION.hash);
+    // the handshake's hash is the description's; the migrations' is ensure_schema's
+    assert_eq!(django_models::remote::MIGRATIONS, django_models::SCHEMA_VERSION.hash);
+    assert_eq!(SCHEMA.len(), 64);
+    assert_ne!(SCHEMA, django_models::SCHEMA_VERSION.hash);
     assert_eq!(Models.schema(), SCHEMA);
     assert_eq!(models().len(), django_models::registry().len());
     assert_eq!(Models.model("shop.Product"), Some(&<product::Model as BridgeModel>::META));

@@ -14,6 +14,7 @@ a parity test, which need the feature.
 All the decisions are made here; the templates only place ready strings.
 """
 
+import hashlib
 import json
 import re
 import tomllib
@@ -25,13 +26,14 @@ from pathlib import Path
 from django.template import Context, Engine, TemplateDoesNotExist, engines
 from django.template.backends.django import DjangoTemplates
 
-from ...export import FORMAT
+from ...export import FORMAT, dumps
 from ...generate import CUSTOM_DIR, GENERATED_DIR, GENERATED_HEADER, TESTS_DIR, Rendered
 from .. import TargetError
 from . import interface, parity, serde, smoke, types, writes
 from .names import snake, upper_camel
 from ...translate import database
 from .printer import print_expr, print_member
+from .upgrade import SUPPORT_MINOR
 
 HEADER_GENERATED = GENERATED_HEADER
 HEADER_ONCE = "// Created once by django_orm_bridge. This file is yours; it is never overwritten."
@@ -640,13 +642,24 @@ def _lib(apps: dict[str, list[_Entity]]) -> str:
     return _render("lib.rs", {"header": HEADER_GENERATED, "apps": blocks})
 
 
-def _remote(apps: dict[str, list[_Entity]]) -> str:
+def description_hash(description: dict) -> str:
+    """The data API's schema hash: a sha256 of the description the crate is generated from, in its
+    canonical JSON form (models, fields, relations, members with their trees and SQL, secret
+    markings, ordering, the migrations; its format number included), and of the support crate's
+    minor version the code is generated for. Two crates whose generated code means anything
+    different have different hashes, so their front and service refuse each other."""
+    text = dumps(description) + f"support crate {SUPPORT_MINOR}\n"
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _remote(apps: dict[str, list[_Entity]], schema: str) -> str:
     """`src/remote.rs`: the dispatcher of the data API, by label (the feature `remote`)."""
     models = [e for models in apps.values() for e in models]
     metas = "".join(f"    &<{e.path}::Model as django_orm_bridge::BridgeModel>::META,\n" for e in models)
     arms = "".join(f"            {types.rust_string(e.label)} => Ok(visitor.visit::<{e.path}::Model>()),\n"
                    for e in models)
-    return _render("remote.rs", {"header": HEADER_GENERATED, "metas": metas, "arms": arms})
+    return _render("remote.rs", {"header": HEADER_GENERATED, "metas": metas, "arms": arms,
+                                 "schema": types.rust_string(schema)})
 
 
 def _schema_version(schema: dict) -> str:
@@ -729,6 +742,7 @@ def _withheld(description: dict) -> dict:
 
 def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
     _check_format(description)
+    schema = description_hash(description)
     description = _withheld(description)
     entities = _entities(description)
     relations = _Relations(entities)
@@ -756,7 +770,7 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
     })
     rendered.always["src/lib.rs"] = _lib(apps)
     rendered.always["src/schema_version.rs"] = _schema_version(description["schema"])
-    rendered.always["src/remote.rs"] = _remote(apps)
+    rendered.always["src/remote.rs"] = _remote(apps, schema)
     rendered.always[f"{GENERATED_DIR}/mod.rs"] = _mod(apps)
     rendered.once[f"{CUSTOM_DIR}/mod.rs"] = _render("custom_mod.rs", {"header": HEADER_ONCE})
     for app, models in apps.items():
