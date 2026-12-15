@@ -751,3 +751,59 @@ async fn a_dispatcher_serves_without_knowing_the_crate() {
     .unwrap_err();
     assert_eq!(err, StoreError::Refused("unknown model shop.Nope".into()));
 }
+
+/// serde reads a struct from a JSON array too, by position: a `New`, `Changes` or row must be an
+/// object, or a secret could enter at its position without its key.
+#[tokio::test]
+async fn a_write_must_be_an_object() {
+    let store = Counting::new();
+    let token = |op| dispatch_model::<Token, _>(&store, op);
+    let label = || "keys.Token".to_owned();
+    for op in [
+        Op::Insert {
+            model: label(),
+            new: json!([1, HASH]),
+        },
+        Op::Update {
+            model: label(),
+            pk: json!(1),
+            changes: json!([null, HASH]),
+        },
+        Op::Save {
+            model: label(),
+            row: json!([1, 1, HASH]),
+        },
+        Op::UpdateWhere {
+            model: label(),
+            query: RawQuery::default(),
+            changes: json!([1, HASH]),
+        },
+        Op::Insert {
+            model: label(),
+            new: json!(HASH),
+        },
+        Op::Update {
+            model: label(),
+            pk: json!(1),
+            changes: json!(null),
+        },
+    ] {
+        let err = token(op).await.unwrap_err();
+        assert!(matches!(err, StoreError::Refused(_)), "{err:?}");
+        assert!(text(&err).contains("a JSON object"), "{err}");
+    }
+    // a model without secrets too: one rule for every write
+    let err = dispatch_model::<Shelf, _>(
+        &store,
+        Op::Insert {
+            model: "rooms.Shelf".into(),
+            new: json!(["a"]),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, StoreError::Refused(_)), "{err:?}");
+    assert_eq!(store.calls(), 0);
+    let stored = store.inner.get::<Token>(1).await.unwrap().unwrap();
+    assert_eq!(stored.hash.as_deref(), Some(HASH));
+}

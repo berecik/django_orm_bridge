@@ -71,22 +71,37 @@ fn query<M: BridgeModel>(raw: RawQuery) -> Result<Query<M>, StoreError> {
     Ok(raw.validate::<M>()?)
 }
 
-/// Refuses a `New`, `Changes` or row that names a secret field (even as null): a secret never
-/// enters through a request. A row without it keeps the stored one.
-fn no_secrets<M: BridgeModel>(value: &Value) -> Result<(), StoreError> {
+/// A `New`, `Changes` or row of the request, read as `T` from a JSON object only, refused when it
+/// names a secret field (even as null): a secret never enters through a request (a row without
+/// it keeps the stored one).
+///
+/// Only an object: serde reads a struct from an array too, by position, which would set a secret
+/// without naming its key. The keys checked are the ones serde accepts: a generated struct names
+/// each field by its Django name (`FieldMeta::name`, a `rename` to it where the Rust name
+/// differs), with no `alias` and no `flatten`.
+fn write_part<M: BridgeModel, T: DeserializeOwned>(
+    part: &str,
+    value: Value,
+) -> Result<T, StoreError> {
+    let Value::Object(map) = value else {
+        return Err(StoreError::Refused(format!(
+            "{}: {part} must be a JSON object, with the fields by name",
+            M::LABEL
+        )));
+    };
     let named: Vec<&str> = M::FIELDS
         .iter()
-        .filter(|f| f.secret && value.get(f.name).is_some())
+        .filter(|f| f.secret && map.contains_key(f.name))
         .map(|f| f.name)
         .collect();
-    if named.is_empty() {
-        return Ok(());
+    if !named.is_empty() {
+        return Err(StoreError::Refused(format!(
+            "{}.{}: a secret field is not written through a remote request; write it in the service",
+            M::LABEL,
+            named.join(", ")
+        )));
     }
-    Err(StoreError::Refused(format!(
-        "{}.{}: a secret field is not written through a remote request; write it in the service",
-        M::LABEL,
-        named.join(", ")
-    )))
+    read::<M, T>(part, Value::Object(map))
 }
 
 /// The operation on the model `M` through `store`, as its typed call ([`RawQuery::validate`],
@@ -127,21 +142,18 @@ pub async fn dispatch_model<M: BridgeModel, S: Store>(
         }
         Op::Count { query: q, .. } => Ok(Answer::Count(store.count(query::<M>(q)?).await?)),
         Op::Insert { new, .. } => {
-            no_secrets::<M>(&new)?;
-            let new = read::<M, M::New>("New", new)?;
+            let new = write_part::<M, M::New>("New", new)?;
             Ok(Answer::Row(Some(row(store.insert::<M>(new).await?)?)))
         }
         Op::Update { pk, changes, .. } => {
             let pk = read::<M, M::Pk>("the key", pk)?;
-            no_secrets::<M>(&changes)?;
-            let changes = read::<M, M::Changes>("Changes", changes)?;
+            let changes = write_part::<M, M::Changes>("Changes", changes)?;
             Ok(Answer::Row(Some(row(store
                 .update::<M>(pk, changes)
                 .await?)?)))
         }
         Op::Save { row: saved, .. } => {
-            no_secrets::<M>(&saved)?;
-            let saved = read::<M, M>("the row", saved)?;
+            let saved = write_part::<M, M>("the row", saved)?;
             Ok(Answer::Row(Some(row(store.save(saved).await?)?)))
         }
         Op::Delete { pk, .. } => {
@@ -152,8 +164,7 @@ pub async fn dispatch_model<M: BridgeModel, S: Store>(
             query: q, changes, ..
         } => {
             let q = query::<M>(q)?;
-            no_secrets::<M>(&changes)?;
-            let changes = read::<M, M::Changes>("Changes", changes)?;
+            let changes = write_part::<M, M::Changes>("Changes", changes)?;
             Ok(Answer::Count(store.update_where(q, changes).await?))
         }
         Op::DeleteWhere { query: q, .. } => {
