@@ -112,11 +112,25 @@ fn insert_of<M: SeaOrmModel>(db: &DatabaseTransaction, new: M::New) -> Fut<'_, R
     })
 }
 
-/// Django's `save()`: an `UPDATE` of every field, an `INSERT` when it matched no row.
+/// Django's `save()`: an `UPDATE` of every field but the secret ones (a row read from JSON holds
+/// their empty value: [`crate::secret`]), an `INSERT` of every field when it matched no row.
 fn save_of<M: SeaOrmModel>(db: &DatabaseTransaction, row: M) -> Fut<'_, Result<M, DbErr>> {
     Box::pin(async move {
         let mut active = row.into_active_model().reset_all();
         let inserted = active.clone();
+        let secret: Vec<&str> = M::FIELDS
+            .iter()
+            .filter(|f| f.secret)
+            .map(|f| f.column)
+            .collect();
+        if !secret.is_empty() {
+            use sea_orm::{IdenStatic, Iterable};
+            for column in <<M::Entity as EntityTrait>::Column as Iterable>::iter() {
+                if secret.contains(&column.as_str()) {
+                    active.not_set(column);
+                }
+            }
+        }
         M::write_defaults(&mut active, false);
         match active.update(db).await {
             Err(DbErr::RecordNotUpdated) => {

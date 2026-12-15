@@ -267,7 +267,8 @@ pub trait Store: MaybeSend + MaybeSync {
 /// Whether `changes` changes nothing (its JSON form is empty); a change of the key is refused by
 /// the store that writes it.
 pub(crate) fn no_changes<C: serde::Serialize>(changes: &C) -> Result<bool, StoreError> {
-    match serde_json::to_value(changes) {
+    // a change of a secret field is a change
+    match crate::secret::with_secrets(|| serde_json::to_value(changes)) {
         Ok(Value::Object(map)) => Ok(map.is_empty()),
         Ok(_) => Ok(false),
         Err(e) => Err(StoreError::Backend(e.to_string())),

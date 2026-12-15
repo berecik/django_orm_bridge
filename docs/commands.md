@@ -103,7 +103,7 @@ A model as JSON (`explain library.Author --format json`, abridged to one field):
 {
   "exported": true,
   "fields": [
-    {"column": "born", "json_kind": "date", "name": "born", "null": true, "rust": "Option<django_orm_bridge::types::Date>"}
+    {"column": "born", "json_kind": "date", "name": "born", "null": true, "rust": "Option<django_orm_bridge::types::Date>", "secret": false}
   ],
   "members": [{"kind": "expression", "name": "book_count", "refused": null}],
   "model": "library.Author",

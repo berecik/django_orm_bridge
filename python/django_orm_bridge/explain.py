@@ -9,7 +9,8 @@ from django.db import connections
 
 from django_orm_bridge import members_of
 from django_orm_bridge.models import is_shared_model
-from django_orm_bridge.export import ExportError, require_postgresql, _exported_models, _field, _many_to_many, _member, _relation, _reverse
+from django_orm_bridge.export import (ExportError, require_postgresql, secret_fields, _exported_models, _field,
+                                     _many_to_many, _member, _relation, _reverse)
 from django_orm_bridge.targets import TargetError
 from django_orm_bridge.targets.rust import crate, types
 
@@ -54,13 +55,18 @@ def model(label: str, database: str = "default") -> dict:
     connection = connections[database]
     labels = {m._meta.label for m in _exported_models()}
     fields = []
+    try:
+        secrets = secret_fields(cls)
+    except ExportError as error:
+        raise ExplainError(str(error)) from error
     for f in meta.local_fields:
-        desc = {**_field(f, connection, f"{meta.label}.{f.name}"), "model": meta.label}
+        desc = {**_field(f, connection, f"{meta.label}.{f.name}", f.name in secrets), "model": meta.label}
         try:
             rust, kind = types.rust_type(desc), types.kind_name(desc)
         except TargetError as error:
             rust, kind = None, f"refused: {error}"
-        fields.append({"name": f.attname, "column": f.column, "rust": rust, "json_kind": kind, "null": f.null})
+        fields.append({"name": f.attname, "column": f.column, "rust": rust, "json_kind": kind, "null": f.null,
+                       "secret": f.name in secrets})
     relations = []
     try:
         for f in meta.local_fields:
@@ -110,7 +116,8 @@ def text(found: dict) -> str:
     lines = [f"{found['model']} (table {found['table']}{'' if found['exported'] else ', not exported'})"]
     for f in found["fields"]:
         null = ", null" if f["null"] else ""
-        lines.append(f"field {f['name']}: {f['rust']} ({f['json_kind']}{null})")
+        secret = ", secret" if f["secret"] else ""
+        lines.append(f"field {f['name']}: {f['rust']} ({f['json_kind']}{null}{secret})")
     for r in found["relations"]:
         lines.append(f"relation {r['name']}: {r['kind']} -> {r['target']}")
     for m in found["members"]:

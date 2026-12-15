@@ -31,13 +31,22 @@ django_orm_bridge::Geometry holds 2D geometries only`), as reading it would drop
 Field names that are Rust keywords become raw identifiers (`r#type`). An unmapped class stops:
 `<app.Model>.<field>: no rust type for <class>; add it to ORM_BRIDGE['TYPES']['rust']`.
 
-The `ORM_BRIDGE` setting:
+The `ORM_BRIDGE` setting (a key not listed here stops the export: `ORM_BRIDGE has the key 'X', which
+is not one of: ...`):
 
 ```python
 ORM_BRIDGE = {
     # app labels or app.Model labels (any case); without INCLUDE every model is exported
     "INCLUDE": ["shop", "auth.User"],
     "EXCLUDE": ["shop.Tagged"],
+    # relations left out, as app.Model.field (a forward key keeps its column): see below
+    "EXCLUDE_FIELDS": ["auth.User.groups", "auth.User.user_permissions"],
+    # secret fields of models that are not yours, and fields un-marked (see below)
+    "SECRET_FIELDS": ["accounts.AuthToken.token_hash"],
+    "NOT_SECRET_FIELDS": [],
+    # the generated smoke test: a field's sample value, and models it leaves out (generated-tests.md)
+    "SAMPLES": {"accounts.AuthToken.ttl_seconds": 3600},
+    "SMOKE_SKIP": ["accounts.Session"],
     # per target, a field class (dotted path) -> its Rust type (one that builds without SeaORM),
     # SeaORM column attributes and a sample value, and optionally "serde_with", a module for
     # #[serde(with = ...)]. The key "seaorm" (0.1's) is read until 0.4: use "rust"
@@ -51,3 +60,47 @@ An entry that is no installed app or model stops (`ORM_BRIDGE['INCLUDE'] names '
 is not an installed app or model`), and so does a relation to an excluded model (`<app.Model>.<field>
 points to <app.Model>, which is excluded`). Proxy models are not exported (a relation to a proxy
 points to its concrete model); unmanaged ones are.
+
+## Secret fields
+
+A secret field (a password hash, a token's hash) is never serialised and never printed in Rust.
+Mark your own models' with the class attribute `ORM_BRIDGE_SECRET_FIELDS`, others' with
+`ORM_BRIDGE["SECRET_FIELDS"]`:
+
+```python
+class AuthToken(models.Model):
+    token_hash = models.CharField(max_length=64, unique=True)
+    password_fingerprint = models.CharField(max_length=64, default="")
+
+    ORM_BRIDGE_SECRET_FIELDS = ["token_hash", "password_fingerprint"]
+```
+
+The attribute follows Django's own per-model settings (`USERNAME_FIELD`, `REQUIRED_FIELDS`): a
+class attribute in capitals, inherited, read by no migration, where `Meta` refuses options it does
+not know. The `password` of every model of `AbstractBaseUser` (`auth.User`, a custom user model)
+is secret by default; a model's attribute replaces that default (`ORM_BRIDGE_SECRET_FIELDS = []`
+un-marks it), and `ORM_BRIDGE["NOT_SECRET_FIELDS"]` un-marks a field of a model that is not yours
+(`"auth.User.password"`). An entry that names no field stops, as does a field in both lists.
+
+What a secret field is:
+
+- **In the description**: `"secret": true` on the field (a description without the key: not
+  secret). `explain` prints `(text, secret)`.
+- **In the JSON form**: left out, both ways the rows travel: `parity --rows` (Django's side) and
+  the generated model's serde (`#[serde(skip_serializing_if = ..., default)]`), so the serde test
+  and `parity --rows` agree. A JSON form without the field reads as its empty value (`""`, no
+  bytes, `None`), so a secret must be text, bytes or nullable; another type stops generation
+  (`<app.Model>.<field>: a secret field must be text, bytes or nullable ...`).
+- **`Debug`** prints `<secret>` in place of the value, on `Model`, `New` and `Changes` (written out
+  instead of derived; `Some(<secret>)` for a given value in `New` and `Changes`). SeaORM's
+  `ActiveModel` derives its own `Debug`, which this does not reach: do not print active models.
+- **In the metadata**: `FieldMeta::secret` is true and the handle says so
+  (`user::fields::PASSWORD.is_secret()`), so a store that sends rows elsewhere refuses the field
+  by default.
+- **In the stores** of this process, a secret is a column like any other: `MemoryStore` and
+  `SeaOrmStore` read it, write it and filter by it (a token is looked up by its hash). Since a row
+  read from JSON holds the empty value in place of the secret, **`save()` of a row that exists
+  leaves its secret fields as they are**: a secret is written by `create`, by `update` with
+  `Changes` (or a queryset's `update`), and by `save()` of a new row. `MemoryStore::rows_json`
+  leaves secrets out; a store that keeps rows as JSON in this process serialises them inside
+  `django_orm_bridge::secret::with_secrets`.

@@ -70,7 +70,7 @@ def test_the_json_form(capsys):
     assert {"name": "products", "kind": "reverse_foreign_key", "target": "shop.Product"} in found["relations"]
     assert {"name": "top_price", "kind": "expression", "refused": None} in found["members"]
     assert found["fields"][0] == {"name": "id", "column": "id", "rust": "i64", "json_kind": "int64",
-                                  "null": False}
+                                  "null": False, "secret": False}
 
 
 def test_an_unknown_name_stops(capsys):

@@ -11,7 +11,8 @@ JSON form of the models: the description's field names,
 dates and times as Python's `isoformat()` writes them (a datetime in the current time zone, with
 its offset: `+00:00`, never `Z`; microseconds only when there are some), decimals and UUIDs
 as text, a geometry as `{"srid": 4326, "wkt": "POINT (19.9354 50.054)"}`, a file as its stored name,
-`null` for None. Text is written as the support crate writes it, so the JSON compares exactly.
+`null` for None; a secret field left out. Text is written as the support crate writes it, so the
+JSON compares exactly.
 """
 
 import datetime
@@ -186,7 +187,8 @@ def rows(using: str = "default") -> list[dict]:
     for desc in describe(using)["models"]:
         label = f"{desc['app']}.{desc['name']}"
         model = apps.get_model(label)
-        names = [f["name"] for f in desc["fields"]]
+        # a secret field is not in the JSON form of the models
+        names = [f["name"] for f in desc["fields"] if not f.get("secret")]
         columns = {f.attname: f for f in model._meta.concrete_fields}
         floats = [name for name in names if isinstance(columns.get(name), models.FloatField)]
         for row in model._base_manager.using(using).order_by("pk"):

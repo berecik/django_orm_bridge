@@ -31,6 +31,7 @@ written by `orm_bridge parity --rows`):
 | geometry | `geometry(<srid>)`, `geography(<srid>)` | `{"srid": 4326, "wkt": "POINT (19.9354 50.054)"}` |
 | a class the project maps (`ORM_BRIDGE["TYPES"]`) | `other` | as its Rust type writes it |
 | None | | `null` |
+| a secret field ([types-and-settings.md](types-and-settings.md#secret-fields)) | | left out; read as its empty value when absent |
 
 Datetimes and times are written as Python's `isoformat()` writes them: microseconds as six
 digits when there are some, none when there are not, and a datetime's offset as `+hh:mm`, never

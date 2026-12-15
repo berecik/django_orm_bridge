@@ -42,6 +42,10 @@ def describe(using: str = "default") -> dict:
     connection = connections[using]
     exported = _exported_models()
     labels = {m._meta.label for m in exported}
+    # checked even when no exported model has one
+    for label, name in sorted(field_entries("SECRET_FIELDS").keys() & field_entries("NOT_SECRET_FIELDS").keys()):
+        raise ExportError(f"{_model_named(label)._meta.label}.{name} is in both ORM_BRIDGE['SECRET_FIELDS'] and "
+                          "ORM_BRIDGE['NOT_SECRET_FIELDS']")
     loader = MigrationLoader(None)
     migrated = loader.project_state().apps
     return {
@@ -84,6 +88,84 @@ def config() -> dict:
         if key not in SETTING_KEYS:
             raise ExportError(f"ORM_BRIDGE has the key {key!r}, which is not one of: {', '.join(SETTING_KEYS)}")
     return found
+
+
+def _model_named(label: str):
+    """The model of a label, in any case (`SHOP.product`); None when there is none."""
+    app, _, name = label.partition(".")
+    config_ = next((c for c in apps.get_app_configs() if c.label.lower() == app.lower()), None)
+    try:
+        return config_.get_model(name) if config_ is not None and name else None
+    except LookupError:
+        return None
+
+
+def _relation_named(model, name: str):
+    """The relation `name` of `model`: a forward key, a many-to-many field or a reverse relation by
+    its accessor name; None when there is none."""
+    meta = model._meta
+    rel = next((r for r in meta.related_objects if r.get_accessor_name() == name), None)
+    if rel is not None:
+        return rel
+    field = next((f for f in meta.get_fields() if getattr(f, "name", None) == name and f.is_relation
+                  and not f.auto_created), None)
+    return field if field is not None and (field.many_to_many or field.remote_field) else None
+
+
+def field_entries(key: str, relations: bool = False) -> dict[tuple[str, str], str]:
+    """The `<app>.<Model>.<field>` entries of a setting by (model label in lower case, field name):
+    a concrete field, or with `relations` a relation (forward, many-to-many or reverse accessor);
+    an entry that names none stops."""
+    found = {}
+    for entry in config().get(key, []):
+        parts = entry.split(".") if isinstance(entry, str) else []
+        if len(parts) != 3:
+            raise ExportError(f"ORM_BRIDGE['{key}'] names '{entry}', which is not <app>.<Model>.<field>")
+        model = _model_named(f"{parts[0]}.{parts[1]}")
+        what = "relation" if relations else "field"
+        if model is not None and relations:
+            known = _relation_named(model, parts[2]) is not None
+        else:
+            known = model is not None and any(f.name == parts[2] for f in model._meta.concrete_fields)
+        if not known:
+            raise ExportError(f"ORM_BRIDGE['{key}'] names '{entry}', which is not a {what} of an installed model")
+        found[(model._meta.label_lower, parts[2])] = entry
+    return found
+
+
+def model_entries(key: str) -> set[str]:
+    """The `<app>.<Model>` entries of a setting, as model labels in lower case."""
+    found = set()
+    for entry in config().get(key, []):
+        model = _model_named(entry) if isinstance(entry, str) and entry.count(".") == 1 else None
+        if model is None:
+            raise ExportError(f"ORM_BRIDGE['{key}'] names '{entry}', which is not an installed model")
+        found.add(model._meta.label_lower)
+    return found
+
+
+SECRET_ATTRIBUTE = "ORM_BRIDGE_SECRET_FIELDS"
+
+
+def secret_fields(model) -> set[str]:
+    """The names of the model's secret fields: its `ORM_BRIDGE_SECRET_FIELDS` (by default
+    `password` on a model of `AbstractBaseUser`), plus `ORM_BRIDGE['SECRET_FIELDS']`, minus
+    `ORM_BRIDGE['NOT_SECRET_FIELDS']`."""
+    from django.contrib.auth.base_user import AbstractBaseUser
+
+    meta = model._meta
+    own = getattr(model, SECRET_ATTRIBUTE, None)
+    if own is None:
+        names = {"password"} if issubclass(model, AbstractBaseUser) else set()
+    else:
+        names = set(own)
+        for name in names:
+            if not any(f.name == name for f in meta.concrete_fields):
+                raise ExportError(f"{meta.label}.{SECRET_ATTRIBUTE} names '{name}', which is not a field of the model")
+    marked, unmarked = field_entries("SECRET_FIELDS"), field_entries("NOT_SECRET_FIELDS")
+    names |= {name for label, name in marked if label == meta.label_lower}
+    names -= {name for label, name in unmarked if label == meta.label_lower}
+    return names
 
 
 def _exported_models() -> list:
@@ -181,7 +263,7 @@ def _default(field, where: str) -> dict:
     return {"kind": "constant", "value": value}
 
 
-def _field(field, connection, where: str) -> dict:
+def _field(field, connection, where: str, secret: bool = False) -> dict:
     return {
         "name": field.attname,
         "column": field.column,
@@ -195,6 +277,8 @@ def _field(field, connection, where: str) -> dict:
         "auto_now": getattr(field, "auto_now", False),
         "auto_now_add": getattr(field, "auto_now_add", False),
         "default": _default(field, where),
+        # left out of the JSON form, never printed (a description without the key: False)
+        "secret": secret,
     }
 
 
@@ -307,6 +391,7 @@ def _model(model, connection, labels, migrated) -> dict:
     meta = model._meta
     pk = _migrated_pk(model, migrated)
     own = [pk if pk is not None and f.primary_key else f for f in meta.local_fields]
+    secrets = secret_fields(model)
     return {
         "app": meta.app_label,
         "name": meta.object_name,
@@ -315,7 +400,7 @@ def _model(model, connection, labels, migrated) -> dict:
         "table": meta.db_table,
         "managed": meta.managed,
         "pk": meta.pk.attname,
-        "fields": [_field(f, connection, f"{meta.label}.{f.name}") for f in own],
+        "fields": [_field(f, connection, f"{meta.label}.{f.name}", f.name in secrets) for f in own],
         "relations": [_relation(model, f, labels) for f in own if f.is_relation and f.remote_field],
         "many_to_many": [_many_to_many(model, f, labels) for f in meta.local_many_to_many],
         "reverse": _reverse(model, labels),

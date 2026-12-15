@@ -13,7 +13,7 @@ from django.conf import settings
 
 from tests.helpers import PYTHON, REPO, SEAORM, add_to_impl, cargo, write_native_members
 
-E2E = ("writes", "deletes", "members", "values", "interface", "queries", "manager", "queryset")
+E2E = ("writes", "deletes", "members", "values", "interface", "queries", "manager", "queryset", "secrets")
 # the hand-written tests that need SeaORM; the others run in the plain build too
 E2E_SEAORM = ("writes", "deletes", "members", "values", "queryset")
 WASM = "wasm32-unknown-unknown"
@@ -106,7 +106,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert result.returncode == 0, result.stdout
     assert "warning" not in result.stdout, result.stdout
     ran = ran_tests(result.stdout)
-    assert ran == {"serde": 1, "smoke": 0, "parity": 0, "interface": 6, "queries": 1, "manager": 2,
+    assert ran == {"serde": 1, "smoke": 0, "parity": 0, "interface": 6, "queries": 1, "manager": 2, "secrets": 4,
                    **{name: 0 for name in E2E_SEAORM}}, ran
     found = re.search(r"queries: (\d+) queries answered as Django", result.stdout)
     n_queries = len(json.loads(queries.read_text(encoding="utf-8")))

@@ -455,8 +455,13 @@ def _generated_model(entity: _Entity, relations: _Relations, pointing: list, cus
     members = interface.expression_handles(entity)
     if members:
         plain.append(members)
+    secret = interface.has_secrets(entity)
+    if secret:
+        plain.insert(0, interface.debug_impl(entity, "Model"))
     return _render("generated_model.rs", {
         "header": HEADER_GENERATED,
+        # a model with a secret field prints `<secret>` in its place: its Debug is written out
+        "derive": f"#[derive(Clone, {'' if secret else 'Debug, '}PartialEq, serde::Serialize, serde::Deserialize)]",
         "label": entity.label,
         "table": types.rust_string(entity.desc["table"]),
         "columns": "\n".join(_column(entity, f) for f in entity.desc["fields"]),

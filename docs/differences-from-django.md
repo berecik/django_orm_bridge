@@ -4,6 +4,9 @@ Where Rust does not do what Django does, or refuses what Django accepts. Everyth
 here is meant to give Django's answer; a difference not listed is a bug.
 
 - Signals and model validation (`clean`, `full_clean`, validators) do not run for writes from Rust.
+- `save()` of a row that exists does not write its secret fields (a row read from JSON holds their
+  empty value); Django's `save()` writes every field. Write a secret with `update` and `Changes`
+  ([types-and-settings.md](types-and-settings.md#secret-fields)).
 - SeaORM's own `Entity::insert_many` / `Entity::update_many` skip the write defaults; use the
   generated `insert_many` / `update_many`.
 - The generated `update_many` refreshes `auto_now` columns, where Django's `QuerySet.update` does not

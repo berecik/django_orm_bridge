@@ -159,6 +159,26 @@ fn backend(error: impl std::fmt::Display) -> StoreError {
     StoreError::Backend(error.to_string())
 }
 
+/// A value in the JSON form the store holds rows in: secret fields included, as the rows are
+/// this process's ([`crate::secret::with_secrets`]).
+fn held_json<T: serde::Serialize>(value: &T) -> Result<Value, StoreError> {
+    crate::secret::with_secrets(|| serde_json::to_value(value)).map_err(backend)
+}
+
+/// A row loaded from JSON without its secret fields (as `parity --rows` writes it): each holds
+/// its empty value, which is what the model reads for it.
+fn fill_secrets(meta: &ModelMeta, row: &mut Value) {
+    if let Value::Object(row) = row {
+        for field in meta.fields.iter().filter(|f| f.secret) {
+            if !row.contains_key(field.name)
+                && let Some(empty) = crate::secret::empty_value(field)
+            {
+                row.insert(field.name.to_owned(), empty);
+            }
+        }
+    }
+}
+
 fn refused(text: impl Into<String>) -> StoreError {
     StoreError::Refused(text.into())
 }
@@ -281,7 +301,8 @@ impl MemoryStore {
         let pk_kind = kind_of(meta.fields, meta.pk);
         // every row checked before any is put: a refused load changes nothing
         let mut checked = Vec::new();
-        for (i, row) in rows.into_iter().enumerate() {
+        for (i, mut row) in rows.into_iter().enumerate() {
+            fill_secrets(meta, &mut row);
             checked.push(check_row(meta, i, row)?);
         }
         let mut state = self.write()?;
@@ -298,9 +319,8 @@ impl MemoryStore {
         &self,
         rows: impl IntoIterator<Item = M>,
     ) -> Result<(), StoreError> {
-        let rows: Result<Vec<Value>, _> =
-            rows.into_iter().map(|r| serde_json::to_value(r)).collect();
-        self.load_json(M::LABEL, rows.map_err(backend)?)
+        let rows: Result<Vec<Value>, _> = rows.into_iter().map(|r| held_json(&r)).collect();
+        self.load_json(M::LABEL, rows?)
     }
 
     /// Puts the output of `manage.py orm_bridge parity --rows`: `[{"model": label, "row": {...}}]`.
@@ -371,13 +391,35 @@ impl MemoryStore {
         Ok(())
     }
 
-    /// The rows of a model as JSON (in no particular order).
+    /// The rows of a model in its JSON form (in no particular order): without its secret fields,
+    /// as the model writes them.
     pub fn rows_json(&self, label: &str) -> Result<Vec<Value>, StoreError> {
+        let secrets: Vec<&str> = self
+            .meta(label)
+            .map(|m| {
+                m.fields
+                    .iter()
+                    .filter(|f| f.secret)
+                    .map(|f| f.name)
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(self
             .read()?
             .tables
             .get(label)
-            .map(|t| t.rows.iter().cloned().map(Value::Object).collect())
+            .map(|t| {
+                t.rows
+                    .iter()
+                    .map(|row| {
+                        let mut row = row.clone();
+                        for name in &secrets {
+                            row.remove(*name);
+                        }
+                        Value::Object(row)
+                    })
+                    .collect()
+            })
             .unwrap_or_default())
     }
 
@@ -1080,7 +1122,7 @@ impl MemoryStore {
     }
 
     fn changes_of<M: BridgeModel>(changes: M::Changes) -> Result<Row, StoreError> {
-        match serde_json::to_value(changes).map_err(backend)? {
+        match held_json(&changes)? {
             Value::Object(changes) => Ok(changes),
             _ => Err(refused(format!(
                 "{}: Changes is not a JSON object",
@@ -1147,7 +1189,7 @@ impl Store for MemoryStore {
     }
 
     async fn insert<M: BridgeModel>(&self, new: M::New) -> Result<M, StoreError> {
-        let Value::Object(mut row) = serde_json::to_value(new).map_err(backend)? else {
+        let Value::Object(mut row) = held_json(&new)? else {
             return Err(refused(format!("{}: New is not a JSON object", M::LABEL)));
         };
         let mut state = self.write()?;
@@ -1213,9 +1255,29 @@ impl Store for MemoryStore {
         Ok(model)
     }
 
+    /// The whole row written; a row that exists keeps its secret fields (a row read from JSON
+    /// holds their empty value: see [`crate::secret`]).
     async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
-        self.load(std::iter::once(row.clone()))?;
-        Ok(row)
+        let meta = self.meta(M::LABEL)?;
+        let key = Self::pk_key::<M>(&row.pk())?;
+        let mut json = held_json(&row)?;
+        if let Some(stored) = self.read()?.tables.get(M::LABEL).and_then(|t| t.find(&key))
+            && let Value::Object(fields) = &mut json
+        {
+            for field in meta.fields.iter().filter(|f| f.secret) {
+                if let Some(value) = stored.get(field.name) {
+                    fields.insert(field.name.to_owned(), value.clone());
+                }
+            }
+        }
+        self.load_json(M::LABEL, [json])?;
+        let stored = self
+            .read()?
+            .tables
+            .get(M::LABEL)
+            .and_then(|t| t.find(&key))
+            .cloned();
+        stored.map_or(Ok(row), typed)
     }
 
     async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<Deleted, StoreError> {

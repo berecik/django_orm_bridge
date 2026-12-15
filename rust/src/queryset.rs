@@ -205,8 +205,9 @@ impl<'s, M: BridgeModel, S: Store> QuerySet<'s, M, S> {
         let rows = self.to_vec().await?;
         rows.iter()
             .map(|row| {
-                let mut json =
-                    serde_json::to_value(row).map_err(|e| StoreError::Backend(e.to_string()))?;
+                // the rows are this process's: a secret field's values too
+                let mut json = crate::secret::with_secrets(|| serde_json::to_value(row))
+                    .map_err(|e| StoreError::Backend(e.to_string()))?;
                 serde_json::from_value(json[field.name].take())
                     .map_err(|e| StoreError::Backend(e.to_string()))
             })

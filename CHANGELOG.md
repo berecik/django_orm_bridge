@@ -18,6 +18,13 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
 - **System checks** (`manage.py check`, no database): `orm_bridge.E001` (a member of a
   `SharedModel` cannot be translated), `orm_bridge.E002` (it reaches a model that is not a
   `SharedModel`), `orm_bridge.W001` (a member that uses the database on a model that is not one).
+- **Secret fields** (asked for by family_todo): `ORM_BRIDGE_SECRET_FIELDS` on a model,
+  `ORM_BRIDGE["SECRET_FIELDS"]` / `["NOT_SECRET_FIELDS"]` in the settings, and the `password` of
+  every `AbstractBaseUser` model by default. `"secret": true` in the description; left out of
+  `parity --rows` and of the generated serde (read as the empty value when absent; text, bytes or
+  nullable only); `Debug` prints `<secret>` on `Model`, `New` and `Changes`; `FieldMeta::secret`
+  and `Field::is_secret`. The stores still hold and filter by them; `save()` of an existing row
+  leaves them as they are (`django_orm_bridge::secret`).
 - The description marks a model `"shared": true` (additive: format 2 stays; an older description
   reads as `false`); `explain --format json` has `"shared"`.
 

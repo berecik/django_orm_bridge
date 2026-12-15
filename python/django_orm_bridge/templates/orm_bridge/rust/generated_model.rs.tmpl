@@ -8,7 +8,7 @@
 #[cfg(feature = "seaorm")]
 use sea_orm::entity::prelude::*;
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+{{ derive }}
 #[cfg_attr(feature = "seaorm", derive(sea_orm::DeriveEntityModel))]
 #[cfg_attr(feature = "seaorm", sea_orm(table_name = {{ table }}))]
 pub struct Model {

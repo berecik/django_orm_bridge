@@ -379,10 +379,28 @@ def column_attrs(field: dict) -> list[str]:
     return attrs + list(entry(field).attrs)
 
 
+SECRET_HIDDEN = "django_orm_bridge::__private::secret_hidden"
+SECRET_ABSENT = "django_orm_bridge::__private::secret_absent"
+
+
+def is_secret(field: dict) -> bool:
+    """Whether the field is secret: never serialised, never printed. A secret that is not nullable
+    must have an empty value (text, bytes), which a JSON form without it reads as."""
+    if not field.get("secret"):
+        return False
+    if not field["null"] and entry(field).rust not in ("String", "Vec<u8>"):
+        raise TargetError(f"{where(field)}: a secret field must be text, bytes or nullable (a JSON form without "
+                          f"it reads as its empty value, which {entry(field).rust} has none of)")
+    return True
+
+
 def serde_attrs(field: dict, rust_name_: str) -> list[str]:
-    """The items of the field's `#[serde(...)]` attribute: the Django name of a keyword field, and
-    the module that writes the JSON form when the type's own impl does not."""
-    attrs = [f"rename = {rust_string(field['name'])}"] if rust_name_ != field["name"] else []
+    """The items of the field's `#[serde(...)]` attribute: a secret field skipped when serialised and
+    empty when absent, the Django name of a keyword field, and the module that writes the JSON
+    form when the type's own impl does not."""
+    attrs = [f"skip_serializing_if = {rust_string(SECRET_HIDDEN)}", "default"] if is_secret(field) else []
+    if rust_name_ != field["name"]:
+        attrs.append(f"rename = {rust_string(field['name'])}")
     found = entry(field)
     if not found.serde_with:
         return attrs

@@ -177,7 +177,7 @@ through the accessors; one that should run on other implementations too uses the
 
 **The metadata**: `Model` implements `django_orm_bridge::BridgeModel`: `LABEL`
 (`"shop.Product"`), `TABLE`, `PK` (the key's field name), `FIELDS` (each field's name, column,
-`FieldKind` and nullability, in the struct's order), `RELATIONS` (each forward, reverse and
+`FieldKind`, nullability and whether it is secret, in the struct's order), `RELATIONS` (each forward, reverse and
 many-to-many relation: its kind, target label, the fields and columns it matches, and for a
 many-to-many the through table and its two columns), `EXPRESSIONS` (the `@expression` members),
 `ORDERING` (`Meta.ordering`, see [queries.md](queries.md#metaordering)), `META` (all of these in
@@ -192,4 +192,9 @@ and a `Rel<Model, Target>` per relation (`product::fields::SHOP: Rel<product::Mo
 shop::Model>`, `shop::fields::PRODUCTS`, `shop::fields::CATEGORIES`). Their names are the Django
 names in upper snake case (`logoUrl` is `LOGO_URL`, `type` is `TYPE`); a name already taken gets
 `_` appended, fields first, so a relation yields to a field. A handle is `Copy`, holds the name
-only and gives its metadata with `.meta()`; queries are built from them ([queries.md](queries.md)).
+only and gives its metadata with `.meta()` (and `.is_secret()`); queries are built from them
+([queries.md](queries.md)).
+
+A model with a secret field ([types-and-settings.md](types-and-settings.md#secret-fields)) has its
+`Debug` written out instead of derived, on `Model`, `New` and `Changes`, with `<secret>` in place of
+the value.
