@@ -265,6 +265,10 @@ pub struct FieldMeta {
     /// A secret field (a password hash): never serialised, never printed; a store that sends rows
     /// elsewhere leaves it out ([`crate::secret`]).
     pub secret: bool,
+    /// Django's `max_length` of the field (a `CharField`, `SlugField`, `EmailField`, `FileField`),
+    /// in characters, as Django validates it; `None` when Django gives none. Carried for a front's
+    /// forms; no store checks it (the database's column does).
+    pub max_length: Option<u32>,
 }
 
 /// How a relation reaches the other model.
@@ -355,12 +359,19 @@ impl FieldMeta {
             kind,
             nullable,
             secret: false,
+            max_length: None,
         }
     }
 
     /// The same column, secret ([`crate::secret`]).
     pub const fn secret(mut self) -> FieldMeta {
         self.secret = true;
+        self
+    }
+
+    /// The same column, with Django's `max_length`.
+    pub const fn max_length(mut self, characters: u32) -> FieldMeta {
+        self.max_length = Some(characters);
         self
     }
 }

@@ -124,9 +124,10 @@ def test_a_secret_is_optional_in_rust_none_standing_for_withheld(desc):
     text = _model_file(render(desc), "shapes/account")
     assert ('    #[serde(skip_serializing_if = "django_orm_bridge::__private::secret_hidden", default)]\n'
             "    pub password: Option<String>,") in text
-    # the column itself is not nullable
+    # the column itself is not nullable (and keeps Django's max_length)
     assert ('        django_orm_bridge::FieldMeta::new(\n            "password",\n            "password",\n'
-            "            django_orm_bridge::FieldKind::Text,\n            false,\n        )\n        .secret(),\n") in text
+            "            django_orm_bridge::FieldKind::Text,\n            false,\n        )\n"
+            "        .max_length(128)\n        .secret(),\n") in text
     assert "fn password(&self) -> Option<&str>;" in text
 
 

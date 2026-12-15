@@ -511,6 +511,26 @@ def field_metas(text):
         r'django_orm_bridge::FieldKind::(\w+(?: \{[^}]*\})?),\s*(true|false),?\s*\)', block)}
 
 
+def max_lengths(text):
+    """name -> the `.max_length(n)` of each FIELDS entry of a rendered model, or None."""
+    block = text.split("const FIELDS")[1].split("const RELATIONS")[0]
+    found = {}
+    for chunk in block.split("django_orm_bridge::FieldMeta::new(")[1:]:
+        name = re.match(r'\s*"([^"]*)"', chunk)[1]
+        length = re.search(r"\)\s*\.max_length\((\d+)\)", chunk)
+        found[name] = int(length[1]) if length else None
+    return found
+
+
+def test_a_field_carries_django_max_length(desc, rendered):
+    # a front's form can know the limit Django validates
+    for m in desc["models"]:
+        text = rendered[f"src/generated/{m['app']}/{snake_module(m)}.rs"]
+        assert max_lengths(text) == {f["name"]: f["max_length"] for f in m["fields"]}, m["name"]
+    product = max_lengths(rendered["src/generated/shop/product.rs"])
+    assert product["title"] == 64 and product["id"] is None and product["note"] is None
+
+
 def snake_module(m):
     from django_orm_bridge.targets.rust.crate import _module
 

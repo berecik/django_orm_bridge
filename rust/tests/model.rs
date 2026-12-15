@@ -157,6 +157,22 @@ fn a_handle_of_a_field_the_model_does_not_describe_panics_on_meta() {
 }
 
 #[test]
+fn a_field_carries_its_max_length_when_django_gives_one() {
+    // a form on a front can know the limit Django validates (CharField(max_length=200))
+    let title = FieldMeta::new("title", "title", FieldKind::Text, false).max_length(200);
+    assert_eq!(title.max_length, Some(200));
+    assert!(!title.secret);
+    let hash = FieldMeta::new("password", "password", FieldKind::Text, false)
+        .max_length(128)
+        .secret();
+    assert_eq!((hash.max_length, hash.secret), (Some(128), true));
+    assert_eq!(
+        FieldMeta::new("id", "id", FieldKind::Int { bits: 64 }, false).max_length,
+        None
+    );
+}
+
+#[test]
 fn metadata_reads_as_debug_and_compares() {
     let first = Product::FIELDS[0];
     assert_eq!(

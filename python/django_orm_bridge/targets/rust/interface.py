@@ -293,16 +293,22 @@ def column_kind(entity, f: dict, entities) -> str:
 
 
 def _field_meta(entity, f: dict, entities) -> str:
-    """A field's `FieldMeta`, `.secret()` for a secret field (on a line of its own after a call
-    broken over lines, as rustfmt writes a chain)."""
+    """A field's `FieldMeta`, then `.max_length(n)` when Django gives one and `.secret()` for a
+    secret field (each on a line of its own after a call broken over lines, as rustfmt writes a
+    chain)."""
     args = [_string(f["name"]), _string(f["column"]), column_kind(entity, f, entities),
             "true" if types.column_null(f) else "false"]
-    if not types.is_secret(_field_desc(entity, f)):
+    chain = []
+    if f.get("max_length") is not None:
+        chain.append(f".max_length({int(f['max_length'])})")
+    if types.is_secret(_field_desc(entity, f)):
+        chain.append(".secret()")
+    if not chain:
         return _call(f"{SUPPORT}::FieldMeta::new", args, "        ")
-    one = _call(f"{SUPPORT}::FieldMeta::new", args, "        ", ".secret(),")
+    one = _call(f"{SUPPORT}::FieldMeta::new", args, "        ", "".join(chain) + ",")
     if "\n" not in one:
         return one
-    return _call(f"{SUPPORT}::FieldMeta::new", args, "        ", "") + "\n        .secret(),"
+    return _call(f"{SUPPORT}::FieldMeta::new", args, "        ", "") + "".join(f"\n        {c}" for c in chain) + ","
 
 
 def bridge_model(entity, entities) -> str:

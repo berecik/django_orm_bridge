@@ -125,12 +125,8 @@ impl django_orm_bridge::BridgeModel for Model {
             django_orm_bridge::FieldKind::Int { bits: 64 },
             false,
         ),
-        django_orm_bridge::FieldMeta::new(
-            "name",
-            "name",
-            django_orm_bridge::FieldKind::Text,
-            false,
-        ),
+        django_orm_bridge::FieldMeta::new("name", "name", django_orm_bridge::FieldKind::Text, false)
+        .max_length(100),
         django_orm_bridge::FieldMeta::new("born", "born", django_orm_bridge::FieldKind::Date, true),
     ];
     const RELATIONS: &'static [django_orm_bridge::RelationMeta] = &[

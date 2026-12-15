@@ -153,13 +153,15 @@ impl django_orm_bridge::BridgeModel for Model {
             "title",
             django_orm_bridge::FieldKind::Text,
             false,
-        ),
+        )
+        .max_length(200),
         django_orm_bridge::FieldMeta::new(
             "subtitle",
             "subtitle",
             django_orm_bridge::FieldKind::Text,
             true,
-        ),
+        )
+        .max_length(200),
         django_orm_bridge::FieldMeta::new(
             "price",
             "price",

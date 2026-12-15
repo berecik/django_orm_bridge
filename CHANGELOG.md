@@ -48,6 +48,8 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
 - The generated crate: `src/remote.rs` behind its feature `remote` (`dispatch`, `Models`,
   `SCHEMA`, `models()`); a new `Cargo.toml` has the feature, an existing one is told the line to add
   ([docs/upgrading.md](docs/upgrading.md#upgrading-from-04)).
+- `FieldMeta::max_length`: Django's `max_length` of a field (`None` when it has none), written by
+  the generator as `.max_length(n)`, so a front's form can know the limit Django validates.
 
 ### Changed
 - The export refuses an `@expression` member that reads a secret field (directly, across a
