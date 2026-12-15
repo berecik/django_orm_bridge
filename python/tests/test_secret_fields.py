@@ -41,9 +41,29 @@ def test_the_model_attribute_lists_a_models_own_secrets(desc, monkeypatch):
     monkeypatch.setattr(Token, "ORM_BRIDGE_SECRET_FIELDS", ["match"], raising=False)
     desc = describe()
     assert field(desc, "shapes.Token", "match")["secret"] is True
-    # on a user model the attribute replaces the default: [] un-marks the password
+    # on a user model the attribute adds to the default (review I3): marking another field keeps
+    # the password secret, and [] does not un-mark it
+    monkeypatch.setattr(Account, "ORM_BRIDGE_SECRET_FIELDS", ["email"], raising=False)
+    desc = describe()
+    assert field(desc, "shapes.Account", "email")["secret"] is True
+    assert field(desc, "shapes.Account", "password")["secret"] is True
     monkeypatch.setattr(Account, "ORM_BRIDGE_SECRET_FIELDS", [], raising=False)
-    assert field(describe(), "shapes.Account", "password")["secret"] is False
+    assert field(describe(), "shapes.Account", "password")["secret"] is True
+
+
+def test_un_marking_is_only_the_explicit_setting(settings, monkeypatch):
+    monkeypatch.setattr(Account, "ORM_BRIDGE_SECRET_FIELDS", ["email"], raising=False)
+    settings.ORM_BRIDGE = {"NOT_SECRET_FIELDS": ["shapes.Account.password"]}
+    desc = describe()
+    assert field(desc, "shapes.Account", "password")["secret"] is False
+    assert field(desc, "shapes.Account", "email")["secret"] is True
+
+
+def test_a_model_attribute_that_is_not_a_list_stops(monkeypatch):
+    # a string would be read letter by letter (review M14)
+    monkeypatch.setattr(Token, "ORM_BRIDGE_SECRET_FIELDS", "match", raising=False)
+    with pytest.raises(ExportError, match=r"shapes\.Token\.ORM_BRIDGE_SECRET_FIELDS must be a list of field names"):
+        describe()
 
 
 @pytest.mark.parametrize("key, entry, message", [

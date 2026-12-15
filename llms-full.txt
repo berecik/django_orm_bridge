@@ -1955,9 +1955,17 @@ class AuthToken(models.Model):
 The attribute follows Django's own per-model settings (`USERNAME_FIELD`, `REQUIRED_FIELDS`): a
 class attribute in capitals, inherited, read by no migration, where `Meta` refuses options it does
 not know. The `password` of every model of `AbstractBaseUser` (`auth.User`, a custom user model)
-is secret by default; a model's attribute replaces that default (`ORM_BRIDGE_SECRET_FIELDS = []`
-un-marks it), and `ORM_BRIDGE["NOT_SECRET_FIELDS"]` un-marks a field of a model that is not yours
-(`"auth.User.password"`). An entry that names no field stops, as does a field in both lists.
+is secret by default; a model's attribute **adds** to that default (a custom user model that lists
+`["api_key_hash"]` keeps its `password` secret too, and `[]` un-marks nothing). Un-marking is
+explicit and only one spelling: `ORM_BRIDGE["NOT_SECRET_FIELDS"]` (`"auth.User.password"`, or a
+field of your own model).
+
+> **Warning.** A field listed in `NOT_SECRET_FIELDS` goes into the JSON form of its model, the
+> `parity --rows` file and `Debug` output, and a client of a remote store can read it. Un-mark a
+> password hash only for a crate that never leaves the server.
+
+An entry that names no field stops, as does a field in both lists, and an attribute that is not a
+list of field names (a string would be read letter by letter).
 
 What a secret field is:
 
@@ -1965,7 +1973,8 @@ What a secret field is:
   secret). `explain` prints `(text, secret)`.
 - **In Rust** a secret is `Option<T>` (`user.password: Option<String>`; the column stays NOT
   NULL, `FieldMeta::nullable` false): `None` means **not read**, never a value. `New` has it plain
-  (`String`: a row is inserted with its secret), `Changes` as `Option<T>` (None: unchanged).
+  (`String`: a row is inserted with its secret; its JSON form must hold it, as a missing secret
+never reads as an empty value), `Changes` as `Option<T>` (None: unchanged).
   A nullable secret stops generation (`<app.Model>.<field>: a secret field cannot be nullable`):
   `None` could not tell NULL from "not read".
 - **In the JSON form**: left out, both ways the rows travel: `parity --rows` (Django's side) and

@@ -178,12 +178,16 @@ def secret_columns() -> set[tuple[str, str]]:
 
     found = set()
     for model in apps.get_models(include_auto_created=True):
-        own = getattr(model, SECRET_ATTRIBUTE, None)
-        names = ({"password"} if issubclass(model, AbstractBaseUser) else set()) if own is None else set(own)
-        for name in sorted(names):
+        own = getattr(model, SECRET_ATTRIBUTE, None) or []
+        if isinstance(own, (str, bytes)) or not isinstance(own, (list, tuple, set, frozenset)):
+            raise ExportError(f"{model._meta.label}.{SECRET_ATTRIBUTE} must be a list of field names, not "
+                              f"{type(own).__name__}")
+        # the attribute adds to the default: un-marking is ORM_BRIDGE['NOT_SECRET_FIELDS'] only
+        default = {"password"} if issubclass(model, AbstractBaseUser) else set()
+        for name in sorted(default | set(own)):
             column = _column_of(model, name)
             if column is None:
-                if own is None:
+                if name not in own:
                     continue   # a user model without a password column: nothing to mark
                 raise ExportError(f"{model._meta.label}.{SECRET_ATTRIBUTE} names '{name}', which is not a field of "
                                   "the model")
