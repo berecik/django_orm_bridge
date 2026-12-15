@@ -49,14 +49,30 @@ def _is_geometry(field) -> bool:
 
 
 def _check_value(owner: str, value, where: str):
-    """Refuse a value that is not a value: an `F`, an expression, a queryset."""
+    """The value Django gets: a view as its instance (`filter(shop=self)` inside a view), the
+    items of a list likewise. Refuse a value that is not a value: an `F`, an expression, a
+    queryset."""
+    if isinstance(value, SharedView):
+        return value.instance
     if isinstance(value, SharedQuerySet) or hasattr(value, "resolve_expression"):
         what = "F" if type(value).__name__ == "F" else type(value).__name__
         raise NotSharedError(f"{owner}: {where} is a {what}, which is not in the shared interface "
                              f"(django_orm_bridge): {interface.reason('F') if what == 'F' else 'give a value'}")
     if isinstance(value, (list, tuple, set, frozenset)):
-        for item in value:
-            _check_value(owner, item, where)
+        return type(value)(_check_value(owner, item, where) for item in value)
+    return value
+
+
+def _values(owner: str, args, kwargs):
+    """The conditions or fields with every view unwrapped to its instance (checked)."""
+
+    def q(node):
+        found = Q(*[q(c) if isinstance(c, Q) else (c[0], _check_value(owner, c[1], c[0])) for c in node.children],
+                  _connector=node.connector, _negated=node.negated)
+        return found
+
+    return ([q(a) if isinstance(a, Q) else a for a in args],
+            {k: _check_value(owner, v, k) for k, v in kwargs.items()})
 
 
 def _check_lookup_on(owner: str, field, lookup: str, key: str):
@@ -281,10 +297,12 @@ class SharedQuerySet:
 
     def filter(self, *args, **kwargs):
         members = _conditions(self.model, self._owner("filter"), args, kwargs)
+        args, kwargs = _values(self._owner("filter"), args, kwargs)
         return self._wrap(_with_members(self._queryset, members).filter(*args, **kwargs))
 
     def exclude(self, *args, **kwargs):
         members = _conditions(self.model, self._owner("exclude"), args, kwargs)
+        args, kwargs = _values(self._owner("exclude"), args, kwargs)
         return self._wrap(_with_members(self._queryset, members).exclude(*args, **kwargs))
 
     def order_by(self, *keys):
@@ -314,6 +332,7 @@ class SharedQuerySet:
 
     def get(self, *args, **kwargs):
         members = _conditions(self.model, self._owner("get"), args, kwargs)
+        args, kwargs = _values(self._owner("get"), args, kwargs)
         return _with_members(self._queryset, members).get(*args, **kwargs)
 
     def first(self):
@@ -352,11 +371,11 @@ class SharedQuerySet:
 
     def create(self, **fields):
         self._check_fields("create", fields)
-        return self._queryset.create(**fields)
+        return self._queryset.create(**_values(self._owner("create"), (), fields)[1])
 
     def update(self, **fields):
         self._check_fields("update", fields)
-        return self._queryset.update(**fields)
+        return self._queryset.update(**_values(self._owner("update"), (), fields)[1])
 
     def delete(self):
         return self._queryset.delete()
@@ -429,7 +448,9 @@ class SharedView:
             return None
 
     def __getattr__(self, name):
-        if name.startswith("__"):
+        # what Django and Python probe with hasattr (resolve_expression, _meta, _prepare...) is
+        # absent, as on any value that is not an expression
+        if name.startswith("_") or name == "resolve_expression":
             raise AttributeError(name)
         instance = self._instance
         model = type(instance)
@@ -464,10 +485,7 @@ class SharedView:
         model = type(self._instance)
         if name != "pk" and not any(f.attname == name or f.name == name for f in model._meta.concrete_fields):
             _refuse(model.__name__, name)
-        if isinstance(value, SharedView):
-            value = value._instance
-        _check_value(model.__name__, value, name)
-        setattr(self._instance, name, value)
+        setattr(self._instance, name, _check_value(model.__name__, value, name))
 
 
 def shared_view(instance) -> SharedView:

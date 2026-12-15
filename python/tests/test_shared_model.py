@@ -441,3 +441,42 @@ def test_the_docs_table_is_the_interface():
     assert table == interface.markdown(), (
         "docs/shared-model.md: the interface table is stale; paste the output of "
         "`manage.py orm_bridge interface` between its markers")
+
+
+# --- the review of Task 10, I1: a view (and a related view) is a value ----------------------------
+
+
+def test_a_view_and_a_related_view_are_values(rows):
+    corner = Shop.objects.get(name="Corner")
+    view = shared_view(corner)
+    # self.rel.filter(owner=self): a member filtering its own relation by self
+    assert view.products.filter(shop=view).count() == 2
+    assert Product.shared.filter(shop__in=[view]).count() == 2
+    assert Product.shared.filter(Q(shop=view) | Q(title="none")).count() == 2
+    # Model.shared.filter(parent=self.parent): by a related row of the view
+    product = shared_view(Product.objects.filter(shop=corner).first())
+    assert Product.shared.filter(shop=product.shop).count() == 2
+    assert Product.shared.exclude(shop=product.shop).get(title="Cake").title == "Cake"
+    # create and update with a view as the value
+    created = Product.shared.create(shop=view, title="Made")
+    assert created.shop_id == corner.pk
+    market = shared_view(Shop.objects.get(name="Market"))
+    assert Product.shared.filter(title="Made").update(shop=market) == 1
+    assert Product.objects.get(title="Made").shop_id == market.instance.pk
+
+
+def test_a_member_run_through_the_view_filters_by_self(rows):
+    def siblings(self) -> int:
+        return Product.shared.filter(shop=self.shop).exclude(pk=self.pk).count()
+
+    product = Product.objects.get(title="Green tea")
+    view = shared_view(product)
+    assert siblings(view) == siblings(product) == 1
+
+
+def test_django_probing_a_view_gets_attribute_error():
+    view = shared_view(Shop(name="x", location=HERE))
+    assert not hasattr(view, "resolve_expression")
+    assert not hasattr(view, "_prepare")
+    with pytest.raises(NotSharedError):
+        view.annotate   # a name of the interface's kind still says why
