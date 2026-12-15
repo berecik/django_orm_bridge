@@ -37,6 +37,7 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
 - **Typed expression values**: `QuerySet::expression_values(handle)` and
   `Expression::values(&store, pks)` return `Vec<(Pk, T)>`, `T` the handle's Rust type
   (`Store::expression_values` stays).
+- Cookbook: a partial save is `Store::update` with `Changes`.
 - The description marks a model `"shared": true` (additive: format 2 stays; an older description
   reads as `false`); `explain --format json` has `"shared"`.
 

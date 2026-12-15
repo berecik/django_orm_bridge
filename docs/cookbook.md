@@ -1,7 +1,7 @@
 # Cookbook
 
 Recipes for the common tasks, each as numbered commands with what to expect: share a member,
-query from Rust, use a store, fix a failing check, upgrade.
+query from Rust, save some fields, use a store, fix a failing check, upgrade.
 
 `<project>` is the Django project's directory (where `manage.py` is) and `<crate>` the generated
 crate's. The commands run in `<project>` unless they start with `cargo`, which run in `<crate>`;
@@ -55,6 +55,28 @@ directory is absolute (`$PWD/parity.json`). The database is PostgreSQL.
    Django lookup across a relation maps by the table in [queries.md](queries.md#djangos-lookups-across-a-relation).
 3. Writes: `objects(&store).create(New {..})`, `.filter(..).update(Changes {..})` (one statement),
    `.filter(..).delete()` (`on_delete` followed), `model.save(&store)`.
+
+## Save some fields of a row
+
+Django's `instance.save(update_fields=["title", "note"])` is `Store::update` with `Changes`: only
+the fields `Changes` gives are written (`auto_now` set by a SQL store, as Django does), and the row
+as stored comes back.
+
+1. `let changes = product::Changes { title: Some("Tea".into()), note: Some(None), ..Default::default() };`
+   (`Some(None)` sets a nullable field NULL; `None` leaves a field as it is.)
+2. `let row = store.update::<product::Model>(product.id, changes).await?;` (`use django_orm_bridge::Store;`)
+3. For every row of a queryset at once (Django's `QuerySet.update`, no `auto_now`):
+   `product::Model::objects(&store).filter(..).update(changes).await?` returns how many matched.
+
+`model.save(&store)` writes the whole row instead; a secret field it holds as `None` (not read)
+keeps its stored value ([types-and-settings.md](types-and-settings.md#secret-fields)).
+
+## Share a member through `SharedModel`
+
+1. Make the model a `SharedModel` (`from django_orm_bridge.models import SharedModel`); no migration.
+2. Write the member against `Model.shared` and `shared_view(...)`, test it there: a call outside
+   the shared interface raises `NotSharedError` at once ([shared-model.md](shared-model.md)).
+3. `python manage.py check` reports what the translator cannot carry (`orm_bridge.E001`/`E002`).
 
 ## Use the crate in a service with SeaORM
 
