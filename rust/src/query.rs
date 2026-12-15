@@ -1109,6 +1109,21 @@ impl Model<'_> {
     }
 
     fn check_order(&self, key: &Order) -> Result<(), QueryError> {
+        // an order by a secret field tells the order of its values: no query read from data asks it
+        let field = match key {
+            Order::Field { name, .. } => Some(name),
+            Order::Distance { field, .. } => Some(field),
+            Order::Member { .. } => None,
+        };
+        if let Some(name) = field
+            && self.field(name)?.secret
+            && !self.secrets
+        {
+            return Err(QueryError::Secret {
+                model: self.label.to_owned(),
+                field: name.clone(),
+            });
+        }
         match key {
             Order::Field { name, .. } => {
                 let meta = self.field(name)?;

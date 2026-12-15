@@ -1551,8 +1551,8 @@ handle of a secret field builds a `Cond::Secret`, so the value stays in the proc
 - it has no JSON form: serialising the query fails, and `Query::canonical()` is
   `QueryError::Secret` (it is no cache key);
 - a query read from JSON never names a secret field: `RawQuery::validate` (and deserialising a
-  `Query<M>`) refuses a lookup on one, across a relation too, and a `"secret"` key is no part of
-  the JSON form.
+  `Query<M>`) refuses a lookup on one, across a relation too, and an ordering by one (the rows'
+  order would tell the values' order), and a `"secret"` key is no part of the JSON form.
 
 The line is drawn at the typed query: only the handles build a condition on a secret field, and a
 store checks such a query with `Query::check`, which accepts them, while everything that reads a
