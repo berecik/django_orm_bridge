@@ -22,8 +22,10 @@ pass before work is done, how to read a refusal, and where to find each answer.
    nothing should be approximated by hand.
 5. **Keep the plain build plain.** In custom files, put everything that names SeaORM under
    `#[cfg(feature = "seaorm")]`, so `cargo check --target wasm32-unknown-unknown` keeps working.
-6. **Use only a local or throw-away database** for the commands; they need one Django migrated.
-7. **Prefer the project's wrapper** (`make bridge`, `make bridge-check`, a script, the CI job)
+6. **Use only a local or throw-away PostgreSQL database** for the commands; they need one Django
+   migrated, refuse any other vendor, and compile `@expression` SQL with the installed Django, so
+   run them with the Django version the project runs.
+7. **Prefer a project wrapper** (such as `make bridge`, if the project has one; a script; the CI job)
    over calling `manage.py orm_bridge` directly: it fixes the output folder, the crate name and
    the database.
 

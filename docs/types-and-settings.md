@@ -40,7 +40,7 @@ ORM_BRIDGE = {
     "EXCLUDE": ["shop.Tagged"],
     # per target, a field class (dotted path) -> its Rust type (one that builds without SeaORM),
     # SeaORM column attributes and a sample value, and optionally "serde_with", a module for
-    # #[serde(with = ...)]. The key "seaorm" (0.1's) is still read, and is deprecated: use "rust"
+    # #[serde(with = ...)]. The key "seaorm" (0.1's) is read until 0.4: use "rust"
     "TYPES": {"rust": {
         "django.db.models.DurationField": {"rust": "i64", "attrs": [], "sample": "1"},
     }},

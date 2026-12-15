@@ -23,6 +23,7 @@ far from every threshold (more than 0.5 %), so the sphere and the spheroid agree
 import datetime
 import json
 
+import django
 from django.contrib.gis.db.models.functions import Distance
 from django.contrib.gis.geos import Point
 from django.contrib.gis.measure import D
@@ -60,6 +61,11 @@ def member(name, op, value):
 
 def by(*keys):
     return [{"field": {"name": k.removeprefix("-"), "desc": k.startswith("-")}} for k in keys]
+
+
+# Django 6.1 changed `exclude(f__in=[None, ...])`: it keeps the None as `OR f IS NULL`
+# (`NOT (f IN (...) OR f IS NULL)`); 5.2 and 6.0 drop it (`NOT (f IN (...) AND f IS NOT NULL)`).
+NONE_KEPT_UNDER_EXCLUDE = django.VERSION >= (6, 1)
 
 
 def cases():
@@ -369,14 +375,17 @@ def review_cases(top):
          {"filter": {"not": {"or": [via("products", lookup("title", "exact", "Tea")), via("categories", lookup("slug", "exact", "food"))]}},
           "order": by("id")}),
         # in
-        # a None in an `in` list: dropped by Django's filter, not by its exclude (the contract's table)
+        # a None in an `in` list: dropped by Django's filter; under exclude, Django 6.1 keeps it as
+        # `OR f IS NULL`, Django 5.2 and 6.0 drop it there too (the contract's table, by version)
         ("r: in with a NULL", "shop.Shop", S.exclude(type__in=[None, "café"]).order_by("id"),
-         {"filter": {"not": {"or": [lookup("type", "in", ["café"]), lookup("type", "isnull", True)]}}, "order": by("id")}),
+         {"filter": {"not": {"or": [lookup("type", "in", ["café"]), lookup("type", "isnull", True)]}}
+          if NONE_KEPT_UNDER_EXCLUDE else {"not": lookup("type", "in", ["café"])}, "order": by("id")}),
         ("r: filter in with a NULL", "shop.Shop", S.filter(type__in=[None, "café"]).order_by("id"),
          {"filter": lookup("type", "in", ["café"]), "order": by("id")}),
         ("r: in only NULL", "shop.Product", P.filter(note__in=[None]), {"filter": lookup("note", "in", [])}),
         ("r: exclude in only NULL", "shop.Product", P.exclude(note__in=[None]).order_by("id"),
-         {"filter": {"not": lookup("note", "isnull", True)}, "order": by("id")}),
+         {"filter": {"not": lookup("note", "isnull", True)} if NONE_KEPT_UNDER_EXCLUDE
+          else {"not": lookup("note", "in", [])}, "order": by("id")}),
         ("r: in many values", "shop.Product", P.filter(price_cents__in=list(range(-5, 70000, 1))).order_by("id"),
          {"filter": lookup("price_cents", "in", list(range(-5, 70000, 1))), "order": by("id")}),
         # range

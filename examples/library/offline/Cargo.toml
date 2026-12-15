@@ -1,0 +1,10 @@
+[package]
+name = "library_offline"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+library_models = { path = "../models_rs" }
+django_orm_bridge = "0.3"
+pollster = "0.4"
+serde_json = "1"

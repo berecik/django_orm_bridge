@@ -5,7 +5,8 @@
 [![docs.rs](https://img.shields.io/docsrs/django_orm_bridge)](https://docs.rs/django_orm_bridge)
 [![License: MIT](https://img.shields.io/crates/l/django_orm_bridge)](LICENSE)
 
-django_orm_bridge generates a Rust crate from Django models, so Rust code (a service, a WebAssembly
+django_orm_bridge generates a Rust crate from Django models on **PostgreSQL** (PostGIS for
+geometry fields; other databases are refused), so Rust code (a service, a WebAssembly
 client, an offline cache) works with the same models as the Django project without defining them
 twice. The crate has one plain, serialisable struct per model (serde; it builds for
 `wasm32-unknown-unknown`), and with its feature `seaorm` the same structs are SeaORM entities.
@@ -27,24 +28,36 @@ generated from the models, never written by hand where the generator owns it, an
 pip install django-orm-bridge        # or: uv add django-orm-bridge
 ```
 
-Add `"django_orm_bridge"` to `INSTALLED_APPS`. The generated crate depends on the support crate
-[`django_orm_bridge`](https://crates.io/crates/django_orm_bridge) from crates.io
+The project's database must be PostgreSQL. Add `"django_orm_bridge"` to `INSTALLED_APPS`. The
+generated crate depends on the support crate [`django_orm_bridge`](https://crates.io/crates/django_orm_bridge) from crates.io
 (`django_orm_bridge = "0.3"`). The Python package lives in `python/`, the support crate in `rust/`.
 
 ## In one page
 
-From [`examples/library`](examples/library/README.md); the test suite checks that this code is
-the example's and runs it. The Django models (abridged: the example also has `Author.born` and a
-`Tag` model), with one member of each kind:
+The example [`examples/library`](examples/library/README.md), whose files these are (the test
+suite compares them and runs the program); [docs/quickstart.md](docs/quickstart.md) has every
+step, from an empty directory, and the PostgreSQL program. The Django models, with one member of
+each kind (`library/models.py`):
 
+<!-- file: examples/library/library/models.py -->
 ```python
+from django.db import models
+from django.db.models import Count
+
 from django_orm_bridge import expression, shared
+
 
 class Author(models.Model):
     name = models.CharField(max_length=100)
+    born = models.DateField(null=True)
 
-    @expression(Count("books"))            # SQL, computed by the database
+    @expression(Count("books"))
     def book_count(self) -> int: ...
+
+
+class Tag(models.Model):
+    name = models.SlugField(unique=True)
+
 
 class Book(models.Model):
     author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="books")
@@ -52,52 +65,99 @@ class Book(models.Model):
     subtitle = models.CharField(max_length=200, null=True)
     price = models.DecimalField(max_digits=8, decimal_places=2)
     published = models.DateTimeField(null=True)
+    tags = models.ManyToManyField(Tag, related_name="books")
 
     @property
-    @shared                                # translated to Rust
+    @shared
     def display_title(self) -> str:
         if self.subtitle:
             return f"{self.title}: {self.subtitle}"
         return self.title
 ```
 
-Two commands, where `manage.py` is, on a migrated database:
+On a migrated PostgreSQL database with rows (`manage.py migrate`, `manage.py loaddata library`):
 
 ```sh
-python manage.py orm_bridge generate --target rust --out ../models_rs --crate-name library_models
+python manage.py orm_bridge generate --target rust --out models_rs --crate-name library_models
 python manage.py orm_bridge parity --rows rows.json      # every row, in the models' JSON form
 ```
 
-Rust, querying them like Django: without a database on a `MemoryStore`, or on PostgreSQL with the
-feature `seaorm` and a `SeaOrmStore`; the query code is the same.
+A Rust program that queries them like Django without a database (`offline/Cargo.toml`, then
+`offline/src/main.rs`):
 
+<!-- file: examples/library/offline/Cargo.toml -->
+```toml
+[package]
+name = "library_offline"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+library_models = { path = "../models_rs" }
+django_orm_bridge = "0.3"
+pollster = "0.4"
+serde_json = "1"
+```
+
+<!-- file: examples/library/offline/src/main.rs -->
 ```rust
-use django_orm_bridge::{MemoryStore, StoreError, types::Decimal};
+use django_orm_bridge::types::Decimal;
+use django_orm_bridge::{MemoryStore, StoreError};
 use library_models::library::book::{self, BookLike, BookShared};
 
-let store = MemoryStore::new(library_models::registry());
-store.load_parity_rows(&rows)?;          // the rows of rows.json
-store.mark_all_complete()?;
-// or: let store = SeaOrmStore::new(sea_orm::Database::connect(url).await?);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // the rows Django wrote with `python manage.py orm_bridge parity --rows rows.json`
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string("../rows.json")?)?;
+    let store = MemoryStore::new(library_models::registry());
+    store.load_parity_rows(&rows)?;
+    store.mark_all_complete()?; // it holds every row, so queries may answer from them
+    pollster::block_on(query(&store))?;
+    Ok(())
+}
 
-// Book.objects.filter(price__lt=Decimal("20.00")).order_by("-published")
-let cheap = book::Model::objects(&store)
-    .filter(book::fields::PRICE.lt(Decimal::new(2000, 2)))
-    .order_by([book::fields::PUBLISHED.desc()])
-    .to_vec()
-    .await?;
-println!("{}", cheap[0].display_title());                 // The Dispossessed: An Ambiguous Utopia
-println!("{}", cheap[0].author(&store).await?.name);       // Ursula K. Le Guin
+async fn query(store: &MemoryStore) -> Result<(), StoreError> {
+    // Book.objects.filter(price__lt=Decimal("20.00")).order_by("-published")
+    let cheap = book::Model::objects(store)
+        .filter(book::fields::PRICE.lt(Decimal::new(2000, 2)))
+        .order_by([book::fields::PUBLISHED.desc()])
+        .to_vec()
+        .await?;
+    for b in &cheap {
+        println!("{} | {}", b.display_title(), b.price); // display_title is the @shared member
+    }
+    println!(
+        "{} is by {}",
+        cheap[0].title,
+        cheap[0].author(store).await?.name
+    );
 
-// Book.objects.get(title="Dune")
-match book::Model::objects(&store).get(book::fields::TITLE.exact("Dune")).await {
-    Err(StoreError::DoesNotExist { model }) => println!("DoesNotExist ({model})"),   // DoesNotExist (library.Book)
-    Err(other) => return Err(other.into()),
-    Ok(found) => println!("found {}", found.id),
+    // Book.objects.get(title="Dune")
+    match book::Model::objects(store)
+        .get(book::fields::TITLE.exact("Dune"))
+        .await
+    {
+        Err(StoreError::DoesNotExist { model }) => println!("Dune: DoesNotExist ({model})"),
+        Err(other) => return Err(other),
+        Ok(found) => println!("Dune: {}", found.id),
+    }
+    Ok(())
 }
 ```
 
-Step by step: [docs/quickstart.md](docs/quickstart.md).
+`cargo run` in `offline/` prints:
+
+<!-- output: offline -->
+```text
+The Dispossessed: An Ambiguous Utopia | 12.50
+A Wizard of Earthsea | 9.99
+Solaris | 11.00
+The Dispossessed is by Ursula K. Le Guin
+Dune: DoesNotExist (library.Book)
+```
+
+On PostgreSQL the same code takes `SeaOrmStore::new(db)` in place of the `MemoryStore`, with the
+feature `seaorm` ([quickstart, step 8](docs/quickstart.md#8-query-postgresql)).
 
 ## What you get
 
@@ -127,13 +187,23 @@ Step by step: [docs/quickstart.md](docs/quickstart.md).
 ## Supported versions
 
 The policy: the newest feature release of Python, Django and Rust, and the two before it. The
-floors today, each checked in CI (`python_floor`, `rust_floor`) as well as the newest releases:
+floors today, each checked in CI (`python_floor`, `end_to_end_floor`, `rust_floor`) as well as the
+newest releases:
 
 | | Floor | Newest tested |
 |---|---|---|
 | Python | 3.13 (`requires-python`) | 3.15 |
 | Django | 5.2 | 6.1 |
 | Rust | 1.94 (`rust-version` of the support crate and of the generated `Cargo.toml`) | 1.96 |
+| PostgreSQL (PostGIS for geometry fields) | what the Django release requires (14 for Django 5.2); only 18 is tested | 18 (PostGIS 3.6) |
+| SeaORM (feature `seaorm`) | 1.1.x (SQLx 0.8) | 1.1.20 |
+
+0.3 is built on **SeaORM 1.1.x** (SQLx 0.8). The support crate's public API names types of
+SeaORM, chrono, rust_decimal, uuid, serde_json and ipnetwork (`types::IpNetwork` is ipnetwork
+0.20, SeaORM 1.1's, in the plain build too), so a new major version of any of them is a breaking
+release of this crate; SeaORM 2 support is planned as such a release. `python_floor` runs the
+tests without Cargo and `end_to_end_floor` the Cargo tests (the generated crates, their proof
+against Django, the example) on the floors of Python and Django.
 
 ## For coding agents (Claude Code, and others)
 

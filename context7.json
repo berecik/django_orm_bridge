@@ -10,7 +10,8 @@
     "Use the target name 'rust' (not 'seaorm'); SeaORM is the generated crate's Cargo feature 'seaorm'.",
     "A refusal from export or generate is fixed in the Django member (stay inside the accepted subset or use rust=\"native\"), never worked around; 'orm_bridge explain <app.Model>.<member>' shows the refusal or the generated Rust.",
     "Query generated models like Django: Model::objects(&store).filter(fields::NAME.exact(..)).order_by([fields::ID.asc()]).to_vec().await, relation accessors such as author.books(&store); the store is MemoryStore::new(<crate>::registry()) without a database or SeaOrmStore::new(db) with the feature seaorm.",
-    "A MemoryStore follows relations only for models marked complete: call mark_all_complete() after loading a whole 'orm_bridge parity --rows' file.",
+    "A MemoryStore answers queries, relation steps and get of a missing key only for models marked complete (otherwise StoreError::NotCached): call mark_all_complete() after loading a whole 'orm_bridge parity --rows' file.",
+    "The database must be PostgreSQL (PostGIS for geometry fields); the orm_bridge commands refuse another vendor. Run generate with the Django version the project runs: @expression SQL differs between Django releases.",
     "Verify with 'generate --check', then 'cargo test', 'cargo test --features seaorm' and 'cargo check --target wasm32-unknown-unknown' in the generated crate."
   ]
 }

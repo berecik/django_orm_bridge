@@ -5,7 +5,10 @@ without a database), `smoke.rs` and `parity.rs` (with the feature `seaorm` and a
 
 `tests/serde.rs` runs in the plain build; the other two need the feature and the database of
 `DATABASE_URL`. A CI job for a generated crate, with `rows.json` and `parity.json` written by
-`manage.py orm_bridge parity --rows rows.json --out parity.json` on the same database:
+`manage.py orm_bridge parity --rows rows.json --out parity.json` on the same database, here into
+the crate's directory (a relative path in `BRIDGE_ROWS_FILE` and `BRIDGE_PARITY_FILE` is read
+from the directory `cargo test` runs in; when a file cannot be read, the test fails naming the
+path it tried):
 
 ```sh
 BRIDGE_ROWS_FILE=rows.json cargo test                     # plain: serde.rs

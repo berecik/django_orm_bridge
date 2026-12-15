@@ -25,7 +25,9 @@ the database does neither. Each generated model file has:
   row, as NULL where a row leaves it `NotSet` and no write default fills it.
 - **`update_many()`**: `Entity::update_many()` with the `auto_now` columns already set to now.
 - **`delete_cascade(db, pk)`**: deletes the row as Django's `Model.delete()` does, in one
-  transaction, and returns the number of rows deleted (0 when there is no row `pk`). Like Django's
+  transaction, and returns what it deleted as `Deleted { total, by_model }`, Django's `(total,
+  {label: n})` (nothing when there is no row `pk`; 0.2 returned the total alone, now `.total`).
+  `delete_cascade_many(db, pks)` does the same for several rows in one collector. Like Django's
   collector it finds every row first and writes after: `PROTECT` refuses the whole delete before
   anything is written (`BridgeError::Protected`); `RESTRICT` refuses unless the same delete removes
   the restricting rows; `CASCADE` deletes them in turn (each row once, cycles included);

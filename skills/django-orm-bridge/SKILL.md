@@ -35,9 +35,10 @@ exact. A complete, tested program: `${CLAUDE_PLUGIN_ROOT}/examples/library/`.
 
 ## Find how the project runs the tool
 
-Look for a wrapper first (`make bridge`, `make bridge-check`, a script, a CI job running
-`orm_bridge ... --check`) and use it: it fixes the output folder, the crate name and the database.
-Without one, run where `manage.py` is, on a local or throw-away migrated database:
+Look for a wrapper first (a project wrapper such as `make bridge`, if the project has one; a
+script; a CI job running `orm_bridge ... --check`) and use it: it fixes the output folder, the crate name and the database.
+Without one, run where `manage.py` is, on a local or throw-away migrated PostgreSQL database
+(the commands refuse any other vendor):
 
 ```sh
 python manage.py orm_bridge generate --target rust --out <crate dir>           # the crate
@@ -107,8 +108,9 @@ members). Map a Django lookup across a relation with the table in
 
 - **No database** (browser, offline client, cache, tests): depend on the crate without features;
   `let store = MemoryStore::new(<crate>::registry()); store.load_parity_rows(&rows)?;
-  store.mark_all_complete()?;`. Without `mark_all_complete` (or `mark_complete::<M>()`) a relation
-  step answers `StoreError::NotCached`. It applies no defaults and checks no foreign key.
+  store.mark_all_complete()?;`. Until a model is marked complete (`mark_all_complete`,
+  `mark_complete::<M>()`), queries on it, relation steps into it and `get` of a key not held answer
+  `StoreError::NotCached`. It applies no defaults and checks no foreign key.
 - **PostgreSQL** (a service): depend with `features = ["seaorm"]`; at start-up
   `ensure_schema(&db, &<crate>::SCHEMA_VERSION).await?`, then `let store = SeaOrmStore::new(db);`;
   several writes atomically with `let tx = store.begin().await?; ...; tx.commit().await?`.

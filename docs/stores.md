@@ -20,10 +20,11 @@ one function on each and prints the same answers.
 ## The `Store` trait
 
 `django_orm_bridge::Store` is the trait every store implements: `get`, `list`, `count`, `insert`,
-`update`, `save`, `delete` and `expression_values`, each generic over the model, and the bulk
-`update_where(query, changes)` and `delete_where(query)`, whose default bodies go row by row
-through the others (so a store need not write them; the SQL store makes them one statement and one
-transaction). Each write is a Django operation: `insert` is `objects.create` (a SQL store applies
+`update`, `save`, `delete`, `expression_values` and the bulk `update_where(query, changes)`, each
+generic over the model, and `delete_where(query)`, whose default body goes row by row through
+`list` and `delete` (both stores here override it with one collector, the SQL store in one
+transaction). `update_where` has no default: `update` sets `auto_now`, `QuerySet.update` does not,
+so one cannot stand in for the other. Each write is a Django operation: `insert` is `objects.create` (a SQL store applies
 the defaults, `auto_now_add` and `auto_now`); `save` is `save()` (`auto_now` set); `update(pk,
 changes)` is `save(update_fields=...)` (`auto_now` set; no changes, nothing written);
 `update_where` is `QuerySet.update` (no `auto_now`, no defaults; no changes: 0, nothing touched);
@@ -57,11 +58,19 @@ cascades needs no deep stack. Text orders by code point. `MemoryStore::new(
 models::registry())` takes the generated crate's metadata by label; `load`, `load_json` and
 `load_parity_rows` (the output of `parity --rows`) fill it, `load_expression_values` holds the
 values of `@expression` members, which a filter or an order by a member reads (a row without
-one: `NotCached`). A relation step and a cascade read only the models the store has been told
-it holds in full: `mark_complete::<M>()` (or `mark_complete_label(label)`) for one model,
-`mark_all_complete()` after loading a whole `parity --rows`; without it they answer
-`StoreError::NotCached { model, what }`, never a result computed from part of the rows.
-`rows_json(label)` gives the rows a model holds. It applies no defaults: a field `New` leaves out is NULL when the field is
+one: `NotCached`). A load is checked against the model's metadata: a row that misses a field,
+has a field the model does not, or holds a value not of the field's kind (or null where the field
+is not nullable) refuses the whole load (`Refused`, naming the model, the row's index and the
+field), and a refused load changes nothing.
+
+**What a store that holds part of the rows answers.** Until the store is told it holds every row
+of a model (`mark_complete::<M>()`, `mark_complete_label(label)`, or `mark_all_complete()` after
+loading a whole `parity --rows`), it answers only what the rows it holds decide: `get` of a key it
+holds gives the row; `get` of a key it does not hold, every query on the model (`list`, `count`,
+so `get(q)`, `first`, `last`, `exists`), and a relation step or a cascade into the model answer
+`StoreError::NotCached { model, what }`, never a result computed from part of the rows. So a
+forward relation (`book.author(&store)`) gives `DoesNotExist` only when the target model is
+complete. `rows_json(label)` gives the rows a model holds. It applies no defaults: a field `New` leaves out is NULL when the field is
 nullable, an integer key is the largest one plus 1, anything else missing is refused (the SQL
 store applies Django's defaults). `delete` follows `on_delete`: CASCADE, PROTECT (refused even when
 the same delete would remove the protecting row), RESTRICT (refused unless that row goes too),
@@ -72,6 +81,11 @@ SQL store, and compares what Django answered: the pks and their order, `count`, 
 (`tests/e2e/queries.py`).
 
 ## `SeaOrmStore`
+
+It is built on **SeaORM 1.1.x** (SQLx 0.8, PostgreSQL). Its signatures name SeaORM's types
+(`DatabaseConnection`, `DatabaseTransaction`, `DbErr`), and the support crate's public API names
+chrono, rust_decimal, uuid, serde_json and ipnetwork types, so a new major version of any of them
+is a breaking release of this crate; SeaORM 2 support is planned as such a release.
 
 `SeaOrmStore` (feature `seaorm`) is the store of a PostgreSQL database Django migrated, through
 SeaORM: `SeaOrmStore::new(db)` wraps a `DatabaseConnection` (`connection()` lends it back for

@@ -3,19 +3,26 @@
 Recipes for the common tasks, each as numbered commands with what to expect: share a member,
 query from Rust, use a store, fix a failing check, upgrade.
 
-`<crate>` is the generated crate's directory; the commands run in the Django project unless they start with `cargo`.
+`<project>` is the Django project's directory (where `manage.py` is) and `<crate>` the generated
+crate's. The commands run in `<project>` unless they start with `cargo`, which run in `<crate>`;
+a file a command writes lands in the directory it runs in, so a path handed to the other
+directory is absolute (`$PWD/parity.json`). The database is PostgreSQL.
 
 ## Add a shared property
 
 1. Mark it on the Django model: `@property` then `@shared` on a method with a return annotation.
 2. `python manage.py orm_bridge explain app.Model.name`: prints `app.Model.name: shared` and the Rust
-   method, or `refused: <why>` (exit 1): rewrite it inside the subset ([decorators.md](decorators.md)). The output of each case is in
+   method, or `refused: <file>:<line>: <why>` (exit 1), for example
+   `refused: library/models.py:42: self.subtitle can be None here; handle None first`: rewrite it
+   inside the subset ([decorators.md](decorators.md)). The output of each case is in
    [commands.md](commands.md#explain).
 3. `python manage.py orm_bridge generate --target rust --out <crate>`: the model's generated file
    gains the method in `<Model>Shared`.
-4. `python manage.py orm_bridge parity --out parity.json --rows rows.json`, then in `<crate>`
-   `BRIDGE_PARITY_FILE=parity.json DATABASE_URL=... cargo test --features seaorm`:
-   `parity: compared N values` (Rust gives what Python gave on every row).
+4. In `<project>`: `python manage.py orm_bridge parity --out parity.json --rows rows.json`
+   writes `<project>/parity.json`; then in `<crate>`:
+   `BRIDGE_PARITY_FILE=<project>/parity.json DATABASE_URL=... cargo test --features seaorm -- --show-output`,
+   with `<project>` written as an absolute path, prints `parity: compared N values` (Rust gives
+   what Python gave on every row).
 
 ## Add an expression member
 

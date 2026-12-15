@@ -25,7 +25,7 @@ The reference is in [`docs/`](docs/README.md), one page per topic; the rules bel
   `// Created once by django_orm_bridge. This file is yours; it is never overwritten.`
   (`src/custom/**`). `Cargo.toml` and the crate's `AGENTS.md` carry the same line as a `#` or
   `<!-- -->` comment: they are yours too.
-- Commands (prefer the project's own wrapper, such as `make bridge` and `make bridge-check`):
+- Commands (prefer a project wrapper such as `make bridge`, if the project has one):
 
   ```sh
   python manage.py orm_bridge export --output models.json [--check]
@@ -37,7 +37,8 @@ The reference is in [`docs/`](docs/README.md), one page per topic; the rules bel
   `--check` writes nothing and exits 1 listing the files that differ (`--format json`: a JSON
   object of the files by kind). `explain` shows what the tool makes of a model or a member (the
   Rust method, the SQL, or the refusal) without generating anything. The commands need a
-  database migrated by Django; use a local or throw-away one.
+  PostgreSQL database migrated by Django (they refuse another vendor); use a local or throw-away
+  one, and the Django version the project runs (`@expression` SQL differs between releases).
 - A refusal names the file, line and construct. Rewrite the member inside the accepted subset
   ([docs/decorators.md](docs/decorators.md)), or mark it `rust="native"` and write it in the custom file. Do not
   approximate.

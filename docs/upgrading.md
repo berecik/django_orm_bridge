@@ -43,8 +43,8 @@ The list of changes of each release is in [CHANGELOG.md](../CHANGELOG.md).
 yours: the generator never edits them. In order:
 
 1. **Rename the target** in scripts and CI: `--target seaorm` becomes `--target rust` (the old name
-   still works in 0.3, with a notice that says it goes away in 0.3), and `ORM_BRIDGE["TYPES"]["seaorm"]` becomes
-   `ORM_BRIDGE["TYPES"]["rust"]` (the old key is still read, and is deprecated). Template overrides
+   still works in 0.3, with a notice; it goes away in 0.4), and `ORM_BRIDGE["TYPES"]["seaorm"]` becomes
+   `ORM_BRIDGE["TYPES"]["rust"]` (the old key is still read until 0.4). Template overrides
    under `orm_bridge/seaorm/` are still used where `orm_bridge/rust/` has none, with a warning:
    move them. A `TYPES` entry's `rust` type must build without SeaORM (name a plain type).
 2. **Change `Cargo.toml`** before generating: until it has the feature, `generate` stops, before

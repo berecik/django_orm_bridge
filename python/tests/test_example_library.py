@@ -9,6 +9,7 @@ import sys
 import uuid
 from urllib.parse import quote
 
+import django
 import psycopg
 import pytest
 from django.conf import settings
@@ -22,13 +23,17 @@ CRATE = EXAMPLE / "models_rs"
 GENERATE = ("orm_bridge", "generate", "--target", "rust", "--out", "models_rs", "--crate-name", "library_models",
             "--bridge-crate", '{ path = "../../../rust" }')
 WASM = "wasm32-unknown-unknown"
+# The Django release the committed crate was generated with: the SQL of an @expression member is
+# compiled by the installed Django, and releases write it differently (5.2: `U0."id"`, 6.1:
+# `"U0"."id"`), so `generate --check` holds only on this release.
+GENERATED_WITH = (6, 1)
 
 
-def expected_output(name: str) -> str:
-    """The fenced block that follows `<!-- output: <name> -->` in the example's README."""
-    readme = (EXAMPLE / "README.md").read_text(encoding="utf-8")
-    found = re.search(rf"<!-- output: {name} -->\n```text\n(.*?)```", readme, re.DOTALL)
-    assert found, f"no output block {name!r} in examples/library/README.md"
+def expected_output(name: str, page=EXAMPLE / "README.md") -> str:
+    """The fenced block that follows `<!-- output: <name> -->` on a page (the example's README)."""
+    text = page.read_text(encoding="utf-8")
+    found = re.search(rf"<!-- output: {name} -->\n```text\n(.*?)```", text, re.DOTALL)
+    assert found, f"no output block {name!r} in {page}"
     return found[1]
 
 
@@ -75,11 +80,18 @@ def example():
 
 
 @pytest.mark.rust
+def test_the_committed_crate_is_what_generate_writes(example):
+    if django.VERSION[:2] != GENERATED_WITH:
+        pytest.skip(f"the committed crate was generated with Django {GENERATED_WITH[0]}.{GENERATED_WITH[1]}, whose "
+                    f"@expression SQL differs from Django {django.get_version()}'s")
+    done = example.django(*GENERATE, "--check")
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+@pytest.mark.rust
 def test_the_library_example_is_current_and_prints_what_its_readme_says(example, tmp_path):
     # the committed migrations and crate are what the models give
     done = example.django("makemigrations", "--check", "--dry-run")
-    assert done.returncode == 0, done.stdout + done.stderr
-    done = example.django(*GENERATE, "--check")
     assert done.returncode == 0, done.stdout + done.stderr
 
     # the committed rows file is what parity --rows writes on the fixture, byte for byte (the
@@ -104,12 +116,21 @@ def test_the_library_example_is_current_and_prints_what_its_readme_says(example,
     offline = expected_output("offline").split("\n", 1)[1]
     assert offline in done.stdout
 
-    # the repository README's miniature (the same code, test_docs.py): prints what its comments say
-    done = example.cargo(APP, "run", "--locked", "--quiet", "--bin", "readme")
+    # the quick start's two programs (their files are the page's blocks, test_docs.py), built as a
+    # project of its own builds them but on this repository's support crate, print what the quick
+    # start and the README say
+    patch = f'patch.crates-io.django_orm_bridge.path="{REPO / "rust"}"'
+    quickstart = REPO / "docs" / "quickstart.md"
+    done = example.cargo(EXAMPLE / "offline", "run", "--quiet", "--config", patch)
     assert done.returncode == 0, done.stderr
-    block = re.search(r"```rust\n(.*?)```", (REPO / "README.md").read_text(encoding="utf-8"), re.DOTALL)[1]
-    said = [line.rsplit("// ", 1)[1] for line in block.splitlines() if "println!" in line and "// " in line]
-    assert done.stdout == "".join(f"{line}\n" for line in said), done.stdout
+    assert done.stdout == expected_output("offline", quickstart) == expected_output("offline", REPO / "README.md")
+    assert "warning" not in done.stderr, done.stderr
+    done = example.cargo(EXAMPLE / "postgres", "run", "--quiet", "--config", patch, env={"DATABASE_URL": example.url})
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == expected_output("postgres", quickstart), done.stdout
+    assert "warning" not in done.stderr, done.stderr
+    done = example.cargo(EXAMPLE / "offline", "check", "--target", WASM, "--config", patch)
+    assert done.returncode == 0, done.stderr
 
     # the generated crate's own tests: serde without a database, smoke and parity with one
     done = example.cargo(CRATE, "test", env={"BRIDGE_ROWS_FILE": str(rows)})

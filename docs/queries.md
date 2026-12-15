@@ -84,8 +84,8 @@ The full contract is the documentation of the module
 a lookup on a NULL field is false and its negation true (Django's two-valued `exclude`), while a
 lookup on a NULL `@expression` member is unknown, through `not`/`and`/`or` as in SQL (Django leaves
 annotations three-valued, so `exclude(member=x)` drops the rows where it is NULL); `in []`
-matches nothing and a `null` in an `in` list is refused (Django drops it from a filter but not
-under `exclude`: see the table below); text `exact` is a binary comparison; the case-insensitive
+matches nothing and a `null` in an `in` list is refused (Django drops it from a filter, and
+under `exclude` drops it or matches NULL depending on its version: see the table below); text `exact` is a binary comparison; the case-insensitive
 lookups compare as Django does on PostgreSQL, `UPPER(a)` with `UPPER(b)`, by Unicode's simple
 upper-case mapping (`UnicodeData.txt`, Unicode 17.0 as in the Rust toolchain; a SQL store by the
 database's locale and C library: an older library's Unicode tables differ on recently added
@@ -119,7 +119,8 @@ whole `parity --rows`).
 
 As conditions (Django joins with a LEFT JOIN, where a
 missing related row can match, and splits a negated lookup across a multi-valued relation into
-subqueries; checked against Django by the end-to-end test):
+subqueries; checked against Django by the end-to-end test, on the newest Django and on 5.2). Where Django
+versions differ the table says so: translate for the Django version the project runs.
 
 | Django | Condition |
 |---|---|
@@ -132,8 +133,10 @@ subqueries; checked against Django by the end-to-end test):
 | `exclude(rel__f=v)` | `!REL.via(F.exact(v))` |
 | `exclude(rel__a=x, rel__b=y)`, multi-valued `rel` | `!(REL.via(A.exact(x)) & REL.via(B.exact(y)))`, not `!REL.via(A & B)` |
 | `filter(f__in=[None, a])` | `F.is_in([a])` (Django drops the None) |
-| `exclude(f__in=[None, a])` | `!(F.is_in([a]) \| F.isnull(true))` (Django: `NOT (f IN (a) OR f IS NULL)`) |
-| `exclude(f__in=[None])` | `!F.isnull(true)` |
+| `exclude(f__in=[None, a])`, Django 6.1 | `!(F.is_in([a]) \| F.isnull(true))` (Django: `NOT (f IN (a) OR f IS NULL)`) |
+| `exclude(f__in=[None, a])`, Django 5.2 and 6.0 | `!F.is_in([a])` (Django drops the None: `NOT (f IN (a) AND f IS NOT NULL)`) |
+| `exclude(f__in=[None])`, Django 6.1 | `!F.isnull(true)` |
+| `exclude(f__in=[None])`, Django 5.2 and 6.0 | every row, `!F.is_in([])` (Django writes no condition) |
 
 A Django queryset across a multi-valued relation repeats a row per matching related row unless it
 is `distinct()`; the stores answer as its `distinct()` form, so code translated from Django should
@@ -155,7 +158,7 @@ version adds does not change existing JSON), and an unknown key or lookup is an 
 server reads it as a `RawQuery` with no model type and checks it against a model with
 `raw.validate::<M>()`, which names the unknown field, relation or member, the lookup that does
 not apply to a field's kind, or the value that is not of the field's kind
-(`shop.Product.stock: the lookup icontains does not apply to a Int { bits: 32 } value`), or a
+(`shop.Product.stock: the lookup icontains does not apply to a field of kind int32`), or a
 value out of an integer's width; deserialising a `Query<M>` validates it. `validate` and
 `canonical()` give the canonical form a cache key is made from: an empty query is just
 `{"empty": true}`, groups of one and double negations are folded, nested groups flattened, values

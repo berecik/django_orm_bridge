@@ -14,19 +14,23 @@ written by `orm_bridge parity --rows`):
 `Model.objects.values()` has them: a foreign key is `author_id`, a keyword is itself (`type`, not
 `r#type`). The values:
 
-| Field kind | JSON |
-|---|---|
-| integers, `FloatField`, `BooleanField`, text | a number, a boolean, a string |
-| `DecimalField` | a string at the column's `decimal_places` (`"0.00"`, `"10.50"`), never a number or an exponent |
-| `DateTimeField` | ISO 8601 with a numeric offset, `+00:00` for UTC (`"2026-12-14T10:00:00.120000+01:00"`, `"2026-12-14T20:23:07+00:00"`) |
-| `DateField` / `TimeField` | `"2026-12-14"` / `"10:00:00.000005"` |
-| `UUIDField` | a string |
-| `JSONField` | the value itself |
-| `BinaryField` | an array of bytes |
-| `GenericIPAddressField` | the address, as Django holds it (`"192.168.0.1"`) |
-| `FileField`, `ImageField` | the stored name |
-| geometry | `{"srid": 4326, "wkt": "POINT (19.9354 50.054)"}` |
-| None | `null` |
+| Field kind | Kind name | JSON |
+|---|---|---|
+| integer fields, automatic keys | `int16`, `int32`, `int64` (the Rust type's width) | a number |
+| `FloatField` | `float` | a number |
+| `BooleanField` | `bool` | a boolean |
+| `CharField`, `TextField` and their subclasses | `text` | a string |
+| `DecimalField` | `decimal(<scale>)` | a string at the column's `decimal_places` (`"0.00"`, `"10.50"`), never a number or an exponent |
+| `DateTimeField` | `datetime` | ISO 8601 with a numeric offset, `+00:00` for UTC (`"2026-12-14T10:00:00.120000+01:00"`, `"2026-12-14T20:23:07+00:00"`) |
+| `DateField` / `TimeField` | `date` / `time` | `"2026-12-14"` / `"10:00:00.000005"` |
+| `UUIDField` | `uuid` | a string |
+| `JSONField` | `json` | the value itself |
+| `BinaryField` | `bytes` | an array of bytes |
+| `GenericIPAddressField` | `ip` | the address, as Django holds it (`"192.168.0.1"`) |
+| `FileField`, `ImageField` | `file` | the stored name |
+| geometry | `geometry(<srid>)`, `geography(<srid>)` | `{"srid": 4326, "wkt": "POINT (19.9354 50.054)"}` |
+| a class the project maps (`ORM_BRIDGE["TYPES"]`) | `other` | as its Rust type writes it |
+| None | | `null` |
 
 Datetimes and times are written as Python's `isoformat()` writes them: microseconds as six
 digits when there are some, none when there are not, and a datetime's offset as `+hh:mm`, never
@@ -46,4 +50,6 @@ offset. Compare datetimes as instants, not as text.
 The same form is used by `New` and `Changes` ([django-interface.md](django-interface.md#new-and-changes)),
 by `MemoryStore`, which holds rows as this JSON ([stores.md](stores.md#memorystore)), and by the
 values in a query's JSON form ([queries.md](queries.md#the-json-form-of-a-query)). The Rust type of
-each field is in [types-and-settings.md](types-and-settings.md).
+each field is in [types-and-settings.md](types-and-settings.md). The kind names are the
+`Display` of `django_orm_bridge::FieldKind`: `orm_bridge explain` prints them and the support
+crate's messages name them (`... is not a value of kind decimal(2)`).

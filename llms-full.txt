@@ -16,7 +16,8 @@ README.md
 [![docs.rs](https://img.shields.io/docsrs/django_orm_bridge)](https://docs.rs/django_orm_bridge)
 [![License: MIT](https://img.shields.io/crates/l/django_orm_bridge)](LICENSE)
 
-django_orm_bridge generates a Rust crate from Django models, so Rust code (a service, a WebAssembly
+django_orm_bridge generates a Rust crate from Django models on **PostgreSQL** (PostGIS for
+geometry fields; other databases are refused), so Rust code (a service, a WebAssembly
 client, an offline cache) works with the same models as the Django project without defining them
 twice. The crate has one plain, serialisable struct per model (serde; it builds for
 `wasm32-unknown-unknown`), and with its feature `seaorm` the same structs are SeaORM entities.
@@ -38,24 +39,36 @@ generated from the models, never written by hand where the generator owns it, an
 pip install django-orm-bridge        # or: uv add django-orm-bridge
 ```
 
-Add `"django_orm_bridge"` to `INSTALLED_APPS`. The generated crate depends on the support crate
-[`django_orm_bridge`](https://crates.io/crates/django_orm_bridge) from crates.io
+The project's database must be PostgreSQL. Add `"django_orm_bridge"` to `INSTALLED_APPS`. The
+generated crate depends on the support crate [`django_orm_bridge`](https://crates.io/crates/django_orm_bridge) from crates.io
 (`django_orm_bridge = "0.3"`). The Python package lives in `python/`, the support crate in `rust/`.
 
 ## In one page
 
-From [`examples/library`](examples/library/README.md); the test suite checks that this code is
-the example's and runs it. The Django models (abridged: the example also has `Author.born` and a
-`Tag` model), with one member of each kind:
+The example [`examples/library`](examples/library/README.md), whose files these are (the test
+suite compares them and runs the program); [docs/quickstart.md](docs/quickstart.md) has every
+step, from an empty directory, and the PostgreSQL program. The Django models, with one member of
+each kind (`library/models.py`):
 
+<!-- file: examples/library/library/models.py -->
 ```python
+from django.db import models
+from django.db.models import Count
+
 from django_orm_bridge import expression, shared
+
 
 class Author(models.Model):
     name = models.CharField(max_length=100)
+    born = models.DateField(null=True)
 
-    @expression(Count("books"))            # SQL, computed by the database
+    @expression(Count("books"))
     def book_count(self) -> int: ...
+
+
+class Tag(models.Model):
+    name = models.SlugField(unique=True)
+
 
 class Book(models.Model):
     author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="books")
@@ -63,52 +76,99 @@ class Book(models.Model):
     subtitle = models.CharField(max_length=200, null=True)
     price = models.DecimalField(max_digits=8, decimal_places=2)
     published = models.DateTimeField(null=True)
+    tags = models.ManyToManyField(Tag, related_name="books")
 
     @property
-    @shared                                # translated to Rust
+    @shared
     def display_title(self) -> str:
         if self.subtitle:
             return f"{self.title}: {self.subtitle}"
         return self.title
 ```
 
-Two commands, where `manage.py` is, on a migrated database:
+On a migrated PostgreSQL database with rows (`manage.py migrate`, `manage.py loaddata library`):
 
 ```sh
-python manage.py orm_bridge generate --target rust --out ../models_rs --crate-name library_models
+python manage.py orm_bridge generate --target rust --out models_rs --crate-name library_models
 python manage.py orm_bridge parity --rows rows.json      # every row, in the models' JSON form
 ```
 
-Rust, querying them like Django: without a database on a `MemoryStore`, or on PostgreSQL with the
-feature `seaorm` and a `SeaOrmStore`; the query code is the same.
+A Rust program that queries them like Django without a database (`offline/Cargo.toml`, then
+`offline/src/main.rs`):
 
+<!-- file: examples/library/offline/Cargo.toml -->
+```toml
+[package]
+name = "library_offline"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+library_models = { path = "../models_rs" }
+django_orm_bridge = "0.3"
+pollster = "0.4"
+serde_json = "1"
+```
+
+<!-- file: examples/library/offline/src/main.rs -->
 ```rust
-use django_orm_bridge::{MemoryStore, StoreError, types::Decimal};
+use django_orm_bridge::types::Decimal;
+use django_orm_bridge::{MemoryStore, StoreError};
 use library_models::library::book::{self, BookLike, BookShared};
 
-let store = MemoryStore::new(library_models::registry());
-store.load_parity_rows(&rows)?;          // the rows of rows.json
-store.mark_all_complete()?;
-// or: let store = SeaOrmStore::new(sea_orm::Database::connect(url).await?);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // the rows Django wrote with `python manage.py orm_bridge parity --rows rows.json`
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string("../rows.json")?)?;
+    let store = MemoryStore::new(library_models::registry());
+    store.load_parity_rows(&rows)?;
+    store.mark_all_complete()?; // it holds every row, so queries may answer from them
+    pollster::block_on(query(&store))?;
+    Ok(())
+}
 
-// Book.objects.filter(price__lt=Decimal("20.00")).order_by("-published")
-let cheap = book::Model::objects(&store)
-    .filter(book::fields::PRICE.lt(Decimal::new(2000, 2)))
-    .order_by([book::fields::PUBLISHED.desc()])
-    .to_vec()
-    .await?;
-println!("{}", cheap[0].display_title());                 // The Dispossessed: An Ambiguous Utopia
-println!("{}", cheap[0].author(&store).await?.name);       // Ursula K. Le Guin
+async fn query(store: &MemoryStore) -> Result<(), StoreError> {
+    // Book.objects.filter(price__lt=Decimal("20.00")).order_by("-published")
+    let cheap = book::Model::objects(store)
+        .filter(book::fields::PRICE.lt(Decimal::new(2000, 2)))
+        .order_by([book::fields::PUBLISHED.desc()])
+        .to_vec()
+        .await?;
+    for b in &cheap {
+        println!("{} | {}", b.display_title(), b.price); // display_title is the @shared member
+    }
+    println!(
+        "{} is by {}",
+        cheap[0].title,
+        cheap[0].author(store).await?.name
+    );
 
-// Book.objects.get(title="Dune")
-match book::Model::objects(&store).get(book::fields::TITLE.exact("Dune")).await {
-    Err(StoreError::DoesNotExist { model }) => println!("DoesNotExist ({model})"),   // DoesNotExist (library.Book)
-    Err(other) => return Err(other.into()),
-    Ok(found) => println!("found {}", found.id),
+    // Book.objects.get(title="Dune")
+    match book::Model::objects(store)
+        .get(book::fields::TITLE.exact("Dune"))
+        .await
+    {
+        Err(StoreError::DoesNotExist { model }) => println!("Dune: DoesNotExist ({model})"),
+        Err(other) => return Err(other),
+        Ok(found) => println!("Dune: {}", found.id),
+    }
+    Ok(())
 }
 ```
 
-Step by step: [docs/quickstart.md](docs/quickstart.md).
+`cargo run` in `offline/` prints:
+
+<!-- output: offline -->
+```text
+The Dispossessed: An Ambiguous Utopia | 12.50
+A Wizard of Earthsea | 9.99
+Solaris | 11.00
+The Dispossessed is by Ursula K. Le Guin
+Dune: DoesNotExist (library.Book)
+```
+
+On PostgreSQL the same code takes `SeaOrmStore::new(db)` in place of the `MemoryStore`, with the
+feature `seaorm` ([quickstart, step 8](docs/quickstart.md#8-query-postgresql)).
 
 ## What you get
 
@@ -138,13 +198,23 @@ Step by step: [docs/quickstart.md](docs/quickstart.md).
 ## Supported versions
 
 The policy: the newest feature release of Python, Django and Rust, and the two before it. The
-floors today, each checked in CI (`python_floor`, `rust_floor`) as well as the newest releases:
+floors today, each checked in CI (`python_floor`, `end_to_end_floor`, `rust_floor`) as well as the
+newest releases:
 
 | | Floor | Newest tested |
 |---|---|---|
 | Python | 3.13 (`requires-python`) | 3.15 |
 | Django | 5.2 | 6.1 |
 | Rust | 1.94 (`rust-version` of the support crate and of the generated `Cargo.toml`) | 1.96 |
+| PostgreSQL (PostGIS for geometry fields) | what the Django release requires (14 for Django 5.2); only 18 is tested | 18 (PostGIS 3.6) |
+| SeaORM (feature `seaorm`) | 1.1.x (SQLx 0.8) | 1.1.20 |
+
+0.3 is built on **SeaORM 1.1.x** (SQLx 0.8). The support crate's public API names types of
+SeaORM, chrono, rust_decimal, uuid, serde_json and ipnetwork (`types::IpNetwork` is ipnetwork
+0.20, SeaORM 1.1's, in the plain build too), so a new major version of any of them is a breaking
+release of this crate; SeaORM 2 support is planned as such a release. `python_floor` runs the
+tests without Cargo and `end_to_end_floor` the Cargo tests (the generated crates, their proof
+against Django, the example) on the floors of Python and Django.
 
 ## For coding agents (Claude Code, and others)
 
@@ -174,26 +244,60 @@ docs/quickstart.md
 
 # Quickstart
 
-From a Django project to Rust code that queries its models like Django, in eight steps, each with
-the command and what it prints. The code is the example [`examples/library`](../examples/library/README.md).
+From an empty directory to Rust that queries Django models like Django, with and without a
+database: every command and every file, in order. It builds the example `examples/library`.
 
-You need Python 3.13+, Django 5.2+, Rust 1.94+, and a database Django can migrate (the commands
-compile `@expression` members on it). The example uses PostgreSQL.
+You need Python 3.13+, Rust 1.94+, Docker (or another PostgreSQL server), and nothing else.
+**django_orm_bridge needs PostgreSQL** (PostGIS only when the models use geometry fields): its
+commands refuse another database, because the `@expression` SQL, the column types and the
+generated code are PostgreSQL's.
 
-## 1. Install
+## 1. A PostgreSQL database
 
 ```sh
-pip install django-orm-bridge        # or: uv add django-orm-bridge
+docker run -d --name library-db -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=library_example \
+  -p 127.0.0.1:5432:5432 postgres:18
 ```
+
+## 2. A Django project with one app
+
+```sh
+mkdir library && cd library
+python3 -m venv .venv && . .venv/bin/activate
+pip install django-orm-bridge "psycopg[binary]"
+django-admin startproject library_project .
+python manage.py startapp library
+```
+
+In `library_project/settings.py`, add the two apps, point `DATABASES` at the database, and limit
+the export to the app (without `ORM_BRIDGE` every installed model is exported):
 
 ```python
-# settings.py
-INSTALLED_APPS = [..., "django_orm_bridge", "library"]
-ORM_BRIDGE = {"INCLUDE": ["library"]}    # optional: without it every model is exported
+INSTALLED_APPS = [
+    # ... Django's apps, as startproject wrote them ...
+    "django_orm_bridge",
+    "library",
+]
+
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.postgresql",
+        "HOST": "127.0.0.1",
+        "PORT": "5432",
+        "NAME": "library_example",
+        "USER": "postgres",
+        "PASSWORD": "postgres",
+    }
+}
+
+ORM_BRIDGE = {"INCLUDE": ["library"]}
 ```
 
-## 2. Mark the logic Rust needs on the Django models
+## 3. The models, with the logic Rust needs marked on them
 
+`library/models.py`:
+
+<!-- file: examples/library/library/models.py -->
 ```python
 from django.db import models
 from django.db.models import Count
@@ -205,7 +309,7 @@ class Author(models.Model):
     name = models.CharField(max_length=100)
     born = models.DateField(null=True)
 
-    @expression(Count("books"))           # computed by the database: compiled to SQL
+    @expression(Count("books"))
     def book_count(self) -> int: ...
 
 
@@ -222,23 +326,46 @@ class Book(models.Model):
     tags = models.ManyToManyField(Tag, related_name="books")
 
     @property
-    @shared                               # translated to Rust
+    @shared
     def display_title(self) -> str:
         if self.subtitle:
             return f"{self.title}: {self.subtitle}"
         return self.title
 ```
 
-What `@shared` accepts, and every refusal: [decorators.md](decorators.md).
+`@shared` translates `display_title` to Rust; `@expression` compiles `book_count` to SQL. What
+`@shared` accepts, and every refusal: [decorators.md](decorators.md).
 
-## 3. Migrate
+## 4. Migrate, and add rows
 
 ```sh
 python manage.py makemigrations library
 python manage.py migrate
 ```
 
-## 4. See what the tool makes of a member
+`library/fixtures/library.json` (three authors, three tags, four books):
+
+<!-- file: examples/library/library/fixtures/library.json -->
+```json
+[
+  {"model": "library.author", "pk": 1, "fields": {"name": "Ursula K. Le Guin", "born": "1929-10-21"}},
+  {"model": "library.author", "pk": 2, "fields": {"name": "Stanisław Lem", "born": "1921-09-12"}},
+  {"model": "library.author", "pk": 3, "fields": {"name": "Anonymous", "born": null}},
+  {"model": "library.tag", "pk": 1, "fields": {"name": "sf"}},
+  {"model": "library.tag", "pk": 2, "fields": {"name": "classic"}},
+  {"model": "library.tag", "pk": 3, "fields": {"name": "essays"}},
+  {"model": "library.book", "pk": 1, "fields": {"author": 1, "title": "A Wizard of Earthsea", "subtitle": null, "price": "9.99", "published": "1968-11-01T00:00:00Z", "tags": [2]}},
+  {"model": "library.book", "pk": 2, "fields": {"author": 1, "title": "The Dispossessed", "subtitle": "An Ambiguous Utopia", "price": "12.50", "published": "1974-05-01T00:00:00Z", "tags": [1, 2]}},
+  {"model": "library.book", "pk": 3, "fields": {"author": 2, "title": "Solaris", "subtitle": null, "price": "11.00", "published": "1961-06-01T00:00:00Z", "tags": [1, 2]}},
+  {"model": "library.book", "pk": 4, "fields": {"author": 2, "title": "Summa Technologiae", "subtitle": null, "price": "24.90", "published": null, "tags": [3]}}
+]
+```
+
+```sh
+python manage.py loaddata library          # Installed 10 object(s) from 1 fixture(s)
+```
+
+## 5. See what the tool makes of a member
 
 ```sh
 $ python manage.py orm_bridge explain library.Book.display_title
@@ -250,73 +377,215 @@ fn display_title(&self) -> String {
 
 A refused member prints `refused: <file>:<line>: <why>` and exits 1 ([commands.md](commands.md#explain)).
 
-## 5. Generate the crate
+## 6. Generate the crate, and write the rows as JSON
 
 ```sh
-python manage.py orm_bridge generate --target rust --out ../models_rs --crate-name library_models
+python manage.py orm_bridge generate --target rust --out models_rs --crate-name library_models
+python manage.py orm_bridge parity --rows rows.json
 ```
 
-It prints nothing on success. The crate ([generated-crate.md](generated-crate.md)) has one module
-per model (`library_models::library::book`), files that are regenerated (`src/generated/`, never
-edit them) and files that are yours (`src/custom/`, `Cargo.toml`, `AGENTS.md`).
+`generate` prints nothing on success. The crate ([generated-crate.md](generated-crate.md)) has one
+module per model (`library_models::library::book`), files that are regenerated (`src/generated/`,
+never edit them) and files that are yours (`src/custom/`, `Cargo.toml`, `AGENTS.md`). `rows.json`
+holds every row in the models' [JSON form](json-form.md).
 
-## 6. Depend on it from Rust
+The SQL of `@expression` members is compiled by the installed Django, and Django releases write
+it differently: generate (and `generate --check`) with the Django version the project runs.
 
+## 7. Query without a database
+
+```sh
+cargo new offline
+```
+
+`offline/Cargo.toml`:
+
+<!-- file: examples/library/offline/Cargo.toml -->
 ```toml
+[package]
+name = "library_offline"
+version = "0.1.0"
+edition = "2024"
+
 [dependencies]
-library_models = { path = "../models_rs" }                  # plain: no database, builds for WASM
+library_models = { path = "../models_rs" }
 django_orm_bridge = "0.3"
-# with PostgreSQL: library_models = { path = "../models_rs", features = ["seaorm"] }
-#                  django_orm_bridge = { version = "0.3", features = ["seaorm"] }
+pollster = "0.4"
+serde_json = "1"
 ```
 
-## 7. Query like Django
+`offline/src/main.rs`:
 
-Without a database, on the rows Django wrote (`python manage.py orm_bridge parity --rows rows.json`):
-
+<!-- file: examples/library/offline/src/main.rs -->
 ```rust
-use django_orm_bridge::{MemoryStore, StoreError, types::Decimal};
+use django_orm_bridge::types::Decimal;
+use django_orm_bridge::{MemoryStore, StoreError};
 use library_models::library::book::{self, BookLike, BookShared};
 
-let store = MemoryStore::new(library_models::registry());
-store.load_parity_rows(&rows)?;          // rows: Vec<serde_json::Value> read from rows.json
-store.mark_all_complete()?;              // it holds every row: relation steps may read them
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // the rows Django wrote with `python manage.py orm_bridge parity --rows rows.json`
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string("../rows.json")?)?;
+    let store = MemoryStore::new(library_models::registry());
+    store.load_parity_rows(&rows)?;
+    store.mark_all_complete()?; // it holds every row, so queries may answer from them
+    pollster::block_on(query(&store))?;
+    Ok(())
+}
 
-// Book.objects.filter(price__lt=Decimal("20.00")).order_by("-published")
-let cheap = book::Model::objects(&store)
-    .filter(book::fields::PRICE.lt(Decimal::new(2000, 2)))
-    .order_by([book::fields::PUBLISHED.desc()])
-    .to_vec()
-    .await?;
-println!("{}", cheap[0].display_title());                 // The Dispossessed: An Ambiguous Utopia
-println!("{}", cheap[0].author(&store).await?.name);       // Ursula K. Le Guin
+async fn query(store: &MemoryStore) -> Result<(), StoreError> {
+    // Book.objects.filter(price__lt=Decimal("20.00")).order_by("-published")
+    let cheap = book::Model::objects(store)
+        .filter(book::fields::PRICE.lt(Decimal::new(2000, 2)))
+        .order_by([book::fields::PUBLISHED.desc()])
+        .to_vec()
+        .await?;
+    for b in &cheap {
+        println!("{} | {}", b.display_title(), b.price); // display_title is the @shared member
+    }
+    println!(
+        "{} is by {}",
+        cheap[0].title,
+        cheap[0].author(store).await?.name
+    );
+
+    // Book.objects.get(title="Dune")
+    match book::Model::objects(store)
+        .get(book::fields::TITLE.exact("Dune"))
+        .await
+    {
+        Err(StoreError::DoesNotExist { model }) => println!("Dune: DoesNotExist ({model})"),
+        Err(other) => return Err(other),
+        Ok(found) => println!("Dune: {}", found.id),
+    }
+    Ok(())
+}
 ```
 
-On PostgreSQL the same code takes another store:
+```sh
+cd offline && cargo run && cd ..
+```
 
+<!-- output: offline -->
+```text
+The Dispossessed: An Ambiguous Utopia | 12.50
+A Wizard of Earthsea | 9.99
+Solaris | 11.00
+The Dispossessed is by Ursula K. Le Guin
+Dune: DoesNotExist (library.Book)
+```
+
+This build has no database crate; `cargo check --target wasm32-unknown-unknown` passes on it.
+
+## 8. Query PostgreSQL
+
+The same queries through `SeaOrmStore`, with the crate's feature `seaorm`, plus a filter on the
+`@expression` member, which the database computes:
+
+```sh
+cargo new postgres
+```
+
+`postgres/Cargo.toml`:
+
+<!-- file: examples/library/postgres/Cargo.toml -->
+```toml
+[package]
+name = "library_postgres"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+library_models = { path = "../models_rs", features = ["seaorm"] }
+django_orm_bridge = { version = "0.3", features = ["seaorm"] }
+sea-orm = { version = "1.1", default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+`postgres/src/main.rs`:
+
+<!-- file: examples/library/postgres/src/main.rs -->
 ```rust
-let db = sea_orm::Database::connect(url).await?;
-django_orm_bridge::ensure_schema(&db, &library_models::SCHEMA_VERSION).await?;
-let store = django_orm_bridge::SeaOrmStore::new(db);
+use django_orm_bridge::types::Decimal;
+use django_orm_bridge::{SeaOrmStore, StoreError};
+use library_models::library::author;
+use library_models::library::book::{self, BookLike, BookShared};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("DATABASE_URL")?;
+    let db = sea_orm::Database::connect(url.as_str()).await?;
+    // refuses a database whose applied migrations are not those the crate was generated from
+    django_orm_bridge::ensure_schema(&db, &library_models::SCHEMA_VERSION).await?;
+    let store = SeaOrmStore::new(db);
+
+    // Book.objects.filter(price__lt=Decimal("20.00")).order_by("-published")
+    let cheap = book::Model::objects(&store)
+        .filter(book::fields::PRICE.lt(Decimal::new(2000, 2)))
+        .order_by([book::fields::PUBLISHED.desc()])
+        .to_vec()
+        .await?;
+    for b in &cheap {
+        println!("{} | {}", b.display_title(), b.price); // display_title is the @shared member
+    }
+    println!(
+        "{} is by {}",
+        cheap[0].title,
+        cheap[0].author(&store).await?.name
+    );
+
+    // Book.objects.get(title="Dune")
+    match book::Model::objects(&store)
+        .get(book::fields::TITLE.exact("Dune"))
+        .await
+    {
+        Err(StoreError::DoesNotExist { model }) => println!("Dune: DoesNotExist ({model})"),
+        Err(other) => return Err(other.into()),
+        Ok(found) => println!("Dune: {}", found.id),
+    }
+
+    // Author.objects.filter(book_count__gte=2).order_by("name"): the @expression member, in SQL
+    let busy = author::Model::objects(&store)
+        .filter(author::expressions::BOOK_COUNT.gte(2))
+        .order_by([author::fields::NAME.asc()])
+        .values_list(author::fields::NAME)
+        .await?;
+    println!("Authors with two books or more: {}", busy.join(", "));
+    Ok(())
+}
 ```
 
-The whole program, its output and the PostgreSQL run are in
-[`examples/library`](../examples/library/README.md). The interface: [django-interface.md](django-interface.md);
-the lookups: [queries.md](queries.md); the stores: [stores.md](stores.md).
+```sh
+cd postgres && DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/library_example cargo run && cd ..
+```
 
-## 8. Verify, and keep it current in CI
+<!-- output: postgres -->
+```text
+The Dispossessed: An Ambiguous Utopia | 12.50
+A Wizard of Earthsea | 9.99
+Solaris | 11.00
+The Dispossessed is by Ursula K. Le Guin
+Dune: DoesNotExist (library.Book)
+Authors with two books or more: Stanisław Lem, Ursula K. Le Guin
+```
+
+## 9. Verify, and keep it current in CI
 
 ```sh
 python manage.py makemigrations --check --dry-run
-python manage.py orm_bridge generate --target rust --out ../models_rs --check   # exit 1 when stale
-python manage.py orm_bridge parity --rows rows.json
-BRIDGE_ROWS_FILE=$PWD/rows.json cargo test --manifest-path ../models_rs/Cargo.toml   # every row read and written back
-cargo check --manifest-path ../models_rs/Cargo.toml --target wasm32-unknown-unknown   # the browser build
+python manage.py orm_bridge generate --target rust --out models_rs --check   # exit 1 when stale
+BRIDGE_ROWS_FILE=$PWD/rows.json cargo test --manifest-path models_rs/Cargo.toml   # every row read and written back
+cargo check --manifest-path models_rs/Cargo.toml --target wasm32-unknown-unknown  # the browser build
 ```
 
-With a database: `cargo test --features seaorm` ([generated-tests.md](generated-tests.md)).
+With a database: `cargo test --features seaorm` in `models_rs` ([generated-tests.md](generated-tests.md)).
 After every model change: `makemigrations`, `migrate`, `generate`, and commit the migration with
 the generated files.
+
+Every file above is a file of [`examples/library`](../examples/library/README.md), and the test
+suite builds and runs both programs and compares their output with this page
+(`python/tests/test_example_library.py`). Next: the interface ([django-interface.md](django-interface.md)),
+the lookups ([queries.md](queries.md)), choosing a store ([stores.md](stores.md)).
 
 ====================================================================================================
 docs/generated-crate.md
@@ -538,19 +807,23 @@ written by `orm_bridge parity --rows`):
 `Model.objects.values()` has them: a foreign key is `author_id`, a keyword is itself (`type`, not
 `r#type`). The values:
 
-| Field kind | JSON |
-|---|---|
-| integers, `FloatField`, `BooleanField`, text | a number, a boolean, a string |
-| `DecimalField` | a string at the column's `decimal_places` (`"0.00"`, `"10.50"`), never a number or an exponent |
-| `DateTimeField` | ISO 8601 with a numeric offset, `+00:00` for UTC (`"2026-12-14T10:00:00.120000+01:00"`, `"2026-12-14T20:23:07+00:00"`) |
-| `DateField` / `TimeField` | `"2026-12-14"` / `"10:00:00.000005"` |
-| `UUIDField` | a string |
-| `JSONField` | the value itself |
-| `BinaryField` | an array of bytes |
-| `GenericIPAddressField` | the address, as Django holds it (`"192.168.0.1"`) |
-| `FileField`, `ImageField` | the stored name |
-| geometry | `{"srid": 4326, "wkt": "POINT (19.9354 50.054)"}` |
-| None | `null` |
+| Field kind | Kind name | JSON |
+|---|---|---|
+| integer fields, automatic keys | `int16`, `int32`, `int64` (the Rust type's width) | a number |
+| `FloatField` | `float` | a number |
+| `BooleanField` | `bool` | a boolean |
+| `CharField`, `TextField` and their subclasses | `text` | a string |
+| `DecimalField` | `decimal(<scale>)` | a string at the column's `decimal_places` (`"0.00"`, `"10.50"`), never a number or an exponent |
+| `DateTimeField` | `datetime` | ISO 8601 with a numeric offset, `+00:00` for UTC (`"2026-12-14T10:00:00.120000+01:00"`, `"2026-12-14T20:23:07+00:00"`) |
+| `DateField` / `TimeField` | `date` / `time` | `"2026-12-14"` / `"10:00:00.000005"` |
+| `UUIDField` | `uuid` | a string |
+| `JSONField` | `json` | the value itself |
+| `BinaryField` | `bytes` | an array of bytes |
+| `GenericIPAddressField` | `ip` | the address, as Django holds it (`"192.168.0.1"`) |
+| `FileField`, `ImageField` | `file` | the stored name |
+| geometry | `geometry(<srid>)`, `geography(<srid>)` | `{"srid": 4326, "wkt": "POINT (19.9354 50.054)"}` |
+| a class the project maps (`ORM_BRIDGE["TYPES"]`) | `other` | as its Rust type writes it |
+| None | | `null` |
 
 Datetimes and times are written as Python's `isoformat()` writes them: microseconds as six
 digits when there are some, none when there are not, and a datetime's offset as `+hh:mm`, never
@@ -570,7 +843,9 @@ offset. Compare datetimes as instants, not as text.
 The same form is used by `New` and `Changes` ([django-interface.md](django-interface.md#new-and-changes)),
 by `MemoryStore`, which holds rows as this JSON ([stores.md](stores.md#memorystore)), and by the
 values in a query's JSON form ([queries.md](queries.md#the-json-form-of-a-query)). The Rust type of
-each field is in [types-and-settings.md](types-and-settings.md).
+each field is in [types-and-settings.md](types-and-settings.md). The kind names are the
+`Display` of `django_orm_bridge::FieldKind`: `orm_bridge explain` prints them and the support
+crate's messages name them (`... is not a value of kind decimal(2)`).
 
 ====================================================================================================
 docs/decorators.md
@@ -802,8 +1077,8 @@ The full contract is the documentation of the module
 a lookup on a NULL field is false and its negation true (Django's two-valued `exclude`), while a
 lookup on a NULL `@expression` member is unknown, through `not`/`and`/`or` as in SQL (Django leaves
 annotations three-valued, so `exclude(member=x)` drops the rows where it is NULL); `in []`
-matches nothing and a `null` in an `in` list is refused (Django drops it from a filter but not
-under `exclude`: see the table below); text `exact` is a binary comparison; the case-insensitive
+matches nothing and a `null` in an `in` list is refused (Django drops it from a filter, and
+under `exclude` drops it or matches NULL depending on its version: see the table below); text `exact` is a binary comparison; the case-insensitive
 lookups compare as Django does on PostgreSQL, `UPPER(a)` with `UPPER(b)`, by Unicode's simple
 upper-case mapping (`UnicodeData.txt`, Unicode 17.0 as in the Rust toolchain; a SQL store by the
 database's locale and C library: an older library's Unicode tables differ on recently added
@@ -837,7 +1112,8 @@ whole `parity --rows`).
 
 As conditions (Django joins with a LEFT JOIN, where a
 missing related row can match, and splits a negated lookup across a multi-valued relation into
-subqueries; checked against Django by the end-to-end test):
+subqueries; checked against Django by the end-to-end test, on the newest Django and on 5.2). Where Django
+versions differ the table says so: translate for the Django version the project runs.
 
 | Django | Condition |
 |---|---|
@@ -850,8 +1126,10 @@ subqueries; checked against Django by the end-to-end test):
 | `exclude(rel__f=v)` | `!REL.via(F.exact(v))` |
 | `exclude(rel__a=x, rel__b=y)`, multi-valued `rel` | `!(REL.via(A.exact(x)) & REL.via(B.exact(y)))`, not `!REL.via(A & B)` |
 | `filter(f__in=[None, a])` | `F.is_in([a])` (Django drops the None) |
-| `exclude(f__in=[None, a])` | `!(F.is_in([a]) \| F.isnull(true))` (Django: `NOT (f IN (a) OR f IS NULL)`) |
-| `exclude(f__in=[None])` | `!F.isnull(true)` |
+| `exclude(f__in=[None, a])`, Django 6.1 | `!(F.is_in([a]) \| F.isnull(true))` (Django: `NOT (f IN (a) OR f IS NULL)`) |
+| `exclude(f__in=[None, a])`, Django 5.2 and 6.0 | `!F.is_in([a])` (Django drops the None: `NOT (f IN (a) AND f IS NOT NULL)`) |
+| `exclude(f__in=[None])`, Django 6.1 | `!F.isnull(true)` |
+| `exclude(f__in=[None])`, Django 5.2 and 6.0 | every row, `!F.is_in([])` (Django writes no condition) |
 
 A Django queryset across a multi-valued relation repeats a row per matching related row unless it
 is `distinct()`; the stores answer as its `distinct()` form, so code translated from Django should
@@ -873,7 +1151,7 @@ version adds does not change existing JSON), and an unknown key or lookup is an 
 server reads it as a `RawQuery` with no model type and checks it against a model with
 `raw.validate::<M>()`, which names the unknown field, relation or member, the lookup that does
 not apply to a field's kind, or the value that is not of the field's kind
-(`shop.Product.stock: the lookup icontains does not apply to a Int { bits: 32 } value`), or a
+(`shop.Product.stock: the lookup icontains does not apply to a field of kind int32`), or a
 value out of an integer's width; deserialising a `Query<M>` validates it. `validate` and
 `canonical()` give the canonical form a cache key is made from: an empty query is just
 `{"empty": true}`, groups of one and double negations are folded, nested groups flattened, values
@@ -1013,10 +1291,11 @@ one function on each and prints the same answers.
 ## The `Store` trait
 
 `django_orm_bridge::Store` is the trait every store implements: `get`, `list`, `count`, `insert`,
-`update`, `save`, `delete` and `expression_values`, each generic over the model, and the bulk
-`update_where(query, changes)` and `delete_where(query)`, whose default bodies go row by row
-through the others (so a store need not write them; the SQL store makes them one statement and one
-transaction). Each write is a Django operation: `insert` is `objects.create` (a SQL store applies
+`update`, `save`, `delete`, `expression_values` and the bulk `update_where(query, changes)`, each
+generic over the model, and `delete_where(query)`, whose default body goes row by row through
+`list` and `delete` (both stores here override it with one collector, the SQL store in one
+transaction). `update_where` has no default: `update` sets `auto_now`, `QuerySet.update` does not,
+so one cannot stand in for the other. Each write is a Django operation: `insert` is `objects.create` (a SQL store applies
 the defaults, `auto_now_add` and `auto_now`); `save` is `save()` (`auto_now` set); `update(pk,
 changes)` is `save(update_fields=...)` (`auto_now` set; no changes, nothing written);
 `update_where` is `QuerySet.update` (no `auto_now`, no defaults; no changes: 0, nothing touched);
@@ -1050,11 +1329,19 @@ cascades needs no deep stack. Text orders by code point. `MemoryStore::new(
 models::registry())` takes the generated crate's metadata by label; `load`, `load_json` and
 `load_parity_rows` (the output of `parity --rows`) fill it, `load_expression_values` holds the
 values of `@expression` members, which a filter or an order by a member reads (a row without
-one: `NotCached`). A relation step and a cascade read only the models the store has been told
-it holds in full: `mark_complete::<M>()` (or `mark_complete_label(label)`) for one model,
-`mark_all_complete()` after loading a whole `parity --rows`; without it they answer
-`StoreError::NotCached { model, what }`, never a result computed from part of the rows.
-`rows_json(label)` gives the rows a model holds. It applies no defaults: a field `New` leaves out is NULL when the field is
+one: `NotCached`). A load is checked against the model's metadata: a row that misses a field,
+has a field the model does not, or holds a value not of the field's kind (or null where the field
+is not nullable) refuses the whole load (`Refused`, naming the model, the row's index and the
+field), and a refused load changes nothing.
+
+**What a store that holds part of the rows answers.** Until the store is told it holds every row
+of a model (`mark_complete::<M>()`, `mark_complete_label(label)`, or `mark_all_complete()` after
+loading a whole `parity --rows`), it answers only what the rows it holds decide: `get` of a key it
+holds gives the row; `get` of a key it does not hold, every query on the model (`list`, `count`,
+so `get(q)`, `first`, `last`, `exists`), and a relation step or a cascade into the model answer
+`StoreError::NotCached { model, what }`, never a result computed from part of the rows. So a
+forward relation (`book.author(&store)`) gives `DoesNotExist` only when the target model is
+complete. `rows_json(label)` gives the rows a model holds. It applies no defaults: a field `New` leaves out is NULL when the field is
 nullable, an integer key is the largest one plus 1, anything else missing is refused (the SQL
 store applies Django's defaults). `delete` follows `on_delete`: CASCADE, PROTECT (refused even when
 the same delete would remove the protecting row), RESTRICT (refused unless that row goes too),
@@ -1065,6 +1352,11 @@ SQL store, and compares what Django answered: the pks and their order, `count`, 
 (`tests/e2e/queries.py`).
 
 ## `SeaOrmStore`
+
+It is built on **SeaORM 1.1.x** (SQLx 0.8, PostgreSQL). Its signatures name SeaORM's types
+(`DatabaseConnection`, `DatabaseTransaction`, `DbErr`), and the support crate's public API names
+chrono, rust_decimal, uuid, serde_json and ipnetwork types, so a new major version of any of them
+is a breaking release of this crate; SeaORM 2 support is planned as such a release.
 
 `SeaOrmStore` (feature `seaorm`) is the store of a PostgreSQL database Django migrated, through
 SeaORM: `SeaOrmStore::new(db)` wraps a `DatabaseConnection` (`connection()` lends it back for
@@ -1140,7 +1432,9 @@ the database does neither. Each generated model file has:
   row, as NULL where a row leaves it `NotSet` and no write default fills it.
 - **`update_many()`**: `Entity::update_many()` with the `auto_now` columns already set to now.
 - **`delete_cascade(db, pk)`**: deletes the row as Django's `Model.delete()` does, in one
-  transaction, and returns the number of rows deleted (0 when there is no row `pk`). Like Django's
+  transaction, and returns what it deleted as `Deleted { total, by_model }`, Django's `(total,
+  {label: n})` (nothing when there is no row `pk`; 0.2 returned the total alone, now `.total`).
+  `delete_cascade_many(db, pks)` does the same for several rows in one collector. Like Django's
   collector it finds every row first and writes after: `PROTECT` refuses the whole delete before
   anything is written (`BridgeError::Protected`); `RESTRICT` refuses unless the same delete removes
   the restricting rows; `CASCADE` deletes them in turn (each row once, cycles included);
@@ -1219,7 +1513,7 @@ ORM_BRIDGE = {
     "EXCLUDE": ["shop.Tagged"],
     # per target, a field class (dotted path) -> its Rust type (one that builds without SeaORM),
     # SeaORM column attributes and a sample value, and optionally "serde_with", a module for
-    # #[serde(with = ...)]. The key "seaorm" (0.1's) is still read, and is deprecated: use "rust"
+    # #[serde(with = ...)]. The key "seaorm" (0.1's) is read until 0.4: use "rust"
     "TYPES": {"rust": {
         "django.db.models.DurationField": {"rust": "i64", "attrs": [], "sample": "1"},
     }},
@@ -1242,7 +1536,10 @@ without a database), `smoke.rs` and `parity.rs` (with the feature `seaorm` and a
 
 `tests/serde.rs` runs in the plain build; the other two need the feature and the database of
 `DATABASE_URL`. A CI job for a generated crate, with `rows.json` and `parity.json` written by
-`manage.py orm_bridge parity --rows rows.json --out parity.json` on the same database:
+`manage.py orm_bridge parity --rows rows.json --out parity.json` on the same database, here into
+the crate's directory (a relative path in `BRIDGE_ROWS_FILE` and `BRIDGE_PARITY_FILE` is read
+from the directory `cargo test` runs in; when a file cannot be read, the test fails naming the
+path it tried):
 
 ```sh
 BRIDGE_ROWS_FILE=rows.json cargo test                     # plain: serde.rs
@@ -1302,7 +1599,8 @@ here is meant to give Django's answer; a difference not listed is a bug.
   (a queryset's `update` through a store does as Django: no `auto_now`).
 - A store's `count()` across a multi-valued relation counts each row once: Django's
   `distinct().count()`, not its plain `count()`.
-- A `None` in an `in` list is refused (Django drops it, or under `exclude` matches NULL); a
+- A `None` in an `in` list is refused (Django drops it; under `exclude` Django 6.1 matches NULL
+  with it, 5.2 and 6.0 drop it there too); a
   decimal beyond 28 significant digits is refused (Django accepts it); ordering by an address,
   JSON, a geometry or bytes is refused.
 - A row's primary key cannot be changed through `update` (Django's `filter(pk=..).update(pk=..)`
@@ -1329,6 +1627,10 @@ here is meant to give Django's answer; a difference not listed is a bug.
   them in the child with `@shared(rust="native")`), and `.url` of a file field on a storage other
   than the plain `FileSystemStorage`.
 - Geometry is 2D; columns with a third coordinate stop generation.
+- The SQL of an `@expression` member is compiled by the installed Django, and Django versions
+  write it differently (5.2 writes `U0."id"` where 6.1 writes `"U0"."id"`). The generated crate,
+  and so `generate --check`, depend on the Django version: generate and check with the Django
+  version the project runs (pin it in the project's lock file).
 
 ====================================================================================================
 docs/cookbook.md
@@ -1339,19 +1641,26 @@ docs/cookbook.md
 Recipes for the common tasks, each as numbered commands with what to expect: share a member,
 query from Rust, use a store, fix a failing check, upgrade.
 
-`<crate>` is the generated crate's directory; the commands run in the Django project unless they start with `cargo`.
+`<project>` is the Django project's directory (where `manage.py` is) and `<crate>` the generated
+crate's. The commands run in `<project>` unless they start with `cargo`, which run in `<crate>`;
+a file a command writes lands in the directory it runs in, so a path handed to the other
+directory is absolute (`$PWD/parity.json`). The database is PostgreSQL.
 
 ## Add a shared property
 
 1. Mark it on the Django model: `@property` then `@shared` on a method with a return annotation.
 2. `python manage.py orm_bridge explain app.Model.name`: prints `app.Model.name: shared` and the Rust
-   method, or `refused: <why>` (exit 1): rewrite it inside the subset ([decorators.md](decorators.md)). The output of each case is in
+   method, or `refused: <file>:<line>: <why>` (exit 1), for example
+   `refused: library/models.py:42: self.subtitle can be None here; handle None first`: rewrite it
+   inside the subset ([decorators.md](decorators.md)). The output of each case is in
    [commands.md](commands.md#explain).
 3. `python manage.py orm_bridge generate --target rust --out <crate>`: the model's generated file
    gains the method in `<Model>Shared`.
-4. `python manage.py orm_bridge parity --out parity.json --rows rows.json`, then in `<crate>`
-   `BRIDGE_PARITY_FILE=parity.json DATABASE_URL=... cargo test --features seaorm`:
-   `parity: compared N values` (Rust gives what Python gave on every row).
+4. In `<project>`: `python manage.py orm_bridge parity --out parity.json --rows rows.json`
+   writes `<project>/parity.json`; then in `<crate>`:
+   `BRIDGE_PARITY_FILE=<project>/parity.json DATABASE_URL=... cargo test --features seaorm -- --show-output`,
+   with `<project>` written as an absolute path, prints `parity: compared N values` (Rust gives
+   what Python gave on every row).
 
 ## Add an expression member
 
@@ -1459,8 +1768,8 @@ The list of changes of each release is in [CHANGELOG.md](../CHANGELOG.md).
 yours: the generator never edits them. In order:
 
 1. **Rename the target** in scripts and CI: `--target seaorm` becomes `--target rust` (the old name
-   still works in 0.3, with a notice that says it goes away in 0.3), and `ORM_BRIDGE["TYPES"]["seaorm"]` becomes
-   `ORM_BRIDGE["TYPES"]["rust"]` (the old key is still read, and is deprecated). Template overrides
+   still works in 0.3, with a notice; it goes away in 0.4), and `ORM_BRIDGE["TYPES"]["seaorm"]` becomes
+   `ORM_BRIDGE["TYPES"]["rust"]` (the old key is still read until 0.4). Template overrides
    under `orm_bridge/seaorm/` are still used where `orm_bridge/rust/` has none, with a warning:
    move them. A `TYPES` entry's `rust` type must build without SeaORM (name a plain type).
 2. **Change `Cargo.toml`** before generating: until it has the feature, `generate` stops, before
@@ -1511,10 +1820,15 @@ docs/commands.md
 The management command `orm_bridge` and its four actions, `export`, `generate`, `parity` and
 `explain`: every option, the exit status, and the output of each, taken from real runs.
 
+**The database must be PostgreSQL** (with PostGIS when the models use geometry fields). Every
+action refuses another vendor before it does anything, with
+`django_orm_bridge needs a PostgreSQL database (the connection '<alias>' is <vendor>)`.
+
 Add `"django_orm_bridge"` to `INSTALLED_APPS`. The management command `orm_bridge` has four
 actions; each takes `--database` (default `default`), the connection used to compile
 `@expression` members and, for `parity`, the rows read. They need a database Django migrated;
-use a local or throw-away one.
+use a local or throw-away one. `python manage.py orm_bridge --version` prints the package's
+version (also `django_orm_bridge.__version__`).
 
 ```sh
 # the description of every exported model, as JSON: the only input of the generators
@@ -1550,8 +1864,11 @@ orm_bridge explain <app.Model>[.<member>] [--format {text,json}] [--database DAT
 exactly as `export` reports it; `explain <app.Model>` prints its fields (Rust type and JSON kind),
 relations and members, one line each. `--format json` gives the same as a JSON object with stable
 keys (a member: `model`, `member`, `kind`, `decorator`, `rust`, `sql`, `refused`; a model: `model`,
-`table`, `exported`, `fields`, `relations`, `members`). It exits 1 when the member is refused,
-0 otherwise; it writes nothing.
+`table`, `exported`, `fields`, `relations`, `members`). It exits 1 when the member, or for a model
+any of its members, is refused (all of them are still printed), 0 otherwise; it writes nothing.
+A field's kind is a stable name, the same as in the support crate's messages: `int16`, `int32`,
+`int64`, `float`, `bool`, `text`, `decimal(<scale>)`, `datetime`, `date`, `time`, `uuid`,
+`json`, `bytes`, `geometry(<srid>)`, `geography(<srid>)`, `ip`, `file`, `other`.
 
 ```sh
 $ python manage.py orm_bridge explain library.Book.display_title
@@ -1566,9 +1883,9 @@ SQL: (SELECT COUNT("U1"."id") AS "_v" FROM "library_author" "U0" LEFT OUTER JOIN
 
 $ python manage.py orm_bridge explain library.Author
 library.Author (table library_author)
-field id: i64 (Int { bits: 64 })
-field name: String (Text)
-field born: Option<django_orm_bridge::types::Date> (Date, null)
+field id: i64 (int64)
+field name: String (text)
+field born: Option<django_orm_bridge::types::Date> (date, null)
 relation books: reverse_foreign_key -> library.Book
 member book_count: expression
 ```
@@ -1599,7 +1916,7 @@ A model as JSON (`explain library.Author --format json`, abridged to one field):
 {
   "exported": true,
   "fields": [
-    {"column": "born", "json_kind": "Date", "name": "born", "null": true, "rust": "Option<django_orm_bridge::types::Date>"}
+    {"column": "born", "json_kind": "date", "name": "born", "null": true, "rust": "Option<django_orm_bridge::types::Date>"}
   ],
   "members": [{"kind": "expression", "name": "book_count", "refused": null}],
   "model": "library.Author",
@@ -1643,7 +1960,10 @@ crate is created; `Cargo.toml` is created once, so a later `--bridge-crate` does
 With `--check` it writes nothing and exits 1 listing (on stderr) `not generated: <file>`,
 `differs: <file>`, `missing: <file>`, `stale: <file>` (a generated file a write would delete) and
 what an existing `Cargo.toml` lacks (see [upgrading.md](upgrading.md#upgrading-from-01)). Run it
-in CI next to `makemigrations --check`.
+in CI next to `makemigrations --check`, with the Django version the project runs: the SQL of
+`@expression` members is compiled by the installed Django, and Django releases write it
+differently (5.2 writes `U0."id"` where 6.1 writes `"U0"."id"`), so a crate generated with one
+release differs from another's.
 
 ```sh
 $ python manage.py orm_bridge generate --target rust --out models_rs --check
@@ -1697,7 +2017,7 @@ kept: src/generated/library/notes.rs (not a generated file)
 ```
 
 `--target seaorm`, the target's name in 0.1, still works in 0.3 and says on stderr
-`the target "seaorm" is now "rust" (SeaORM is its feature "seaorm"); this name goes away in 0.3`.
+`the target "seaorm" is now "rust" (SeaORM is its feature "seaorm"); this name goes away in 0.4`.
 
 ## `export`
 
@@ -1810,8 +2130,10 @@ pass before work is done, how to read a refusal, and where to find each answer.
    nothing should be approximated by hand.
 5. **Keep the plain build plain.** In custom files, put everything that names SeaORM under
    `#[cfg(feature = "seaorm")]`, so `cargo check --target wasm32-unknown-unknown` keeps working.
-6. **Use only a local or throw-away database** for the commands; they need one Django migrated.
-7. **Prefer the project's wrapper** (`make bridge`, `make bridge-check`, a script, the CI job)
+6. **Use only a local or throw-away PostgreSQL database** for the commands; they need one Django
+   migrated, refuse any other vendor, and compile `@expression` SQL with the installed Django, so
+   run them with the Django version the project runs.
+7. **Prefer a project wrapper** (such as `make bridge`, if the project has one; a script; the CI job)
    over calling `manage.py orm_bridge` directly: it fixes the output folder, the crate name and
    the database.
 
@@ -1931,10 +2253,25 @@ wasm32-unknown-unknown` (needs `rustup target add wasm32-unknown-unknown`).
 which the tests upgrade.
 
 `tests/test_example_library.py` (marked `rust`) keeps [`examples/library`](../examples/library/README.md)
-true: `makemigrations --check`, `generate --check` on the committed crate, the committed
-`rows.json` rebuilt byte for byte, the output of both programs compared with the example's README,
-the generated crate's own tests, and its WebAssembly build, on a fresh database of its own
-(`library_example_<random>`). After changing the example's models, regenerate as its README says.
+true, on a fresh database of its own (`library_example_<random>`): `makemigrations --check`;
+`generate --check` on the committed crate (skipped on a Django release other than the one the
+crate was generated with, whose `@expression` SQL differs); the committed `rows.json` rebuilt
+byte for byte; the output of `app/`'s two programs compared with the example's README, and of
+the quick start's `offline/` and `postgres/` with `docs/quickstart.md` and the README (built with
+`--config 'patch.crates-io.django_orm_bridge.path=...'`, so `"0.3"` resolves to this repository's
+crate); the generated crate's own tests, and the WebAssembly builds. `tests/test_docs.py` checks
+that every block marked `<!-- file: <path> -->` in the README and `docs/` is that file. After
+changing the example's models, regenerate as its README says.
+
+The CI runs the tests on the newest releases (`python`, `end_to_end`, `rust`) and on the floors:
+`python_floor` (Python 3.13, Django 5.2, without Cargo), `end_to_end_floor` (the same with the
+`rust`-marked tests) and `rust_floor` (Rust 1.94).
+
+**What generated code may use.** Generated code calls the support crate's public API and its
+hidden module `__private` (the Python semantics of translated members, write-time values, the
+bookkeeping of a delete). Within a minor version (0.3.x), the support crate keeps everything that
+code generated by that minor version uses, `__private` included: a crate generated by 0.3.0 builds
+against every 0.3.y.
 
 ## Documentation
 
@@ -1952,13 +2289,25 @@ is missing from the index, `llms.txt` or `llms-full.txt`, and when a relative li
 
 ## Releasing
 
-Tag `vX.Y.Z` on `main` (the version in `python/pyproject.toml`, `rust/Cargo.toml`,
-`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` and the skill): the tag's pipeline runs every test job and then `publish_pypi`,
-which checks that the tag matches `python/pyproject.toml`, builds with `uv build` and publishes to
-PyPI by Trusted Publishing (an OIDC token exchanged for a short-lived upload token; no stored
-secret). The job runs only for a protected tag whose commit is on `main` (it fails otherwise), in
-the deployment environment `pypi`. Set up once: protect the `v*` tags in GitLab (Settings →
+Before tagging: set the version in `python/pyproject.toml`, `rust/Cargo.toml`,
+`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` and the skill's frontmatter; in
+`CHANGELOG.md`, date the release's heading and point its compare link at the new tag
+(`compare/vA.B.C...vX.Y.Z`); run `uv lock` in `python/` and `cargo update -p django_orm_bridge` in
+`rust/` and `examples/library/app/`.
+
+Tag `vX.Y.Z` on `main`. The tag's pipeline runs every test job, then `build_package` and
+`publish_pypi`:
+
+- `build_package` checks that the tagged commit is on `main` and that the tag is `v` + the
+  version in both `python/pyproject.toml` and `rust/Cargo.toml`, builds the sdist and the wheel
+  with `uv build` (the backend pinned in `pyproject.toml`) and keeps them as artifacts. It has no
+  ID token.
+- `publish_pypi` takes those artifacts and publishes them to PyPI by Trusted Publishing (an OIDC
+  token exchanged for a short-lived upload token; no stored secret). It builds and installs
+  nothing, and runs in the deployment environment `pypi`.
+
+Both run only for a protected tag. Set up once: protect the `v*` tags in GitLab (Settings →
 Repository → Protected tags, Maintainers only), protect the environment `pypi` (Settings →
-Deployments → Environments), and configure PyPI's trusted publisher with namespace
-`marysia-app/cityexplorer`, project `django_orm_bridge`, pipeline file `.gitlab-ci.yml` and
-environment `pypi`. The crate is published with `cargo publish` from the tag, in `rust/`.
+Deployments → Environments), and configure PyPI's trusted publisher with your GitLab namespace
+and project, the pipeline file `.gitlab-ci.yml` and the environment `pypi`. The crate is
+published by hand with `cargo publish` from the tag, in `rust/`.

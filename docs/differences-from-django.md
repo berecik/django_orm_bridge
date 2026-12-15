@@ -10,7 +10,8 @@ here is meant to give Django's answer; a difference not listed is a bug.
   (a queryset's `update` through a store does as Django: no `auto_now`).
 - A store's `count()` across a multi-valued relation counts each row once: Django's
   `distinct().count()`, not its plain `count()`.
-- A `None` in an `in` list is refused (Django drops it, or under `exclude` matches NULL); a
+- A `None` in an `in` list is refused (Django drops it; under `exclude` Django 6.1 matches NULL
+  with it, 5.2 and 6.0 drop it there too); a
   decimal beyond 28 significant digits is refused (Django accepts it); ordering by an address,
   JSON, a geometry or bytes is refused.
 - A row's primary key cannot be changed through `update` (Django's `filter(pk=..).update(pk=..)`
@@ -37,3 +38,7 @@ here is meant to give Django's answer; a difference not listed is a bug.
   them in the child with `@shared(rust="native")`), and `.url` of a file field on a storage other
   than the plain `FileSystemStorage`.
 - Geometry is 2D; columns with a third coordinate stop generation.
+- The SQL of an `@expression` member is compiled by the installed Django, and Django versions
+  write it differently (5.2 writes `U0."id"` where 6.1 writes `"U0"."id"`). The generated crate,
+  and so `generate --check`, depend on the Django version: generate and check with the Django
+  version the project runs (pin it in the project's lock file).

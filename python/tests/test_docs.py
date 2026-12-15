@@ -93,21 +93,22 @@ def test_links_resolve(name):
     assert not broken, "\n".join(broken)
 
 
-def _block(text: str, lang: str) -> str:
-    return re.search(rf"```{lang}\n(.*?)```", text, re.DOTALL)[1]
+FILE_BLOCK = re.compile(r"<!-- file: (\S+) -->\n```\w*\n(.*?)```", re.DOTALL)
 
 
-def test_the_readme_code_is_the_example():
-    readme = (REPO / "README.md").read_text(encoding="utf-8")
-    example = REPO / "examples" / "library"
-    # the Rust block is the body of the readme binary (which the example's test runs), the `use`
-    # lines aside
-    binary = (example / "app/src/bin/readme.rs").read_text(encoding="utf-8")
-    body = binary.split("// README: begin\n", 1)[1].split("    // README: end", 1)[0]
-    uses = [line for line in binary.splitlines() if line.startswith("use ")]
-    lines = [line.removeprefix("    ") for line in body.splitlines()]
-    assert _block(readme, "rust") == "\n".join(uses) + "\n\n" + "\n".join(lines) + "\n"
-    # every line of the Python block is a line of the example's models
-    models = {line.split("  #")[0].rstrip() for line in (example / "library/models.py").read_text().splitlines()}
-    for line in _block(readme, "python").splitlines():
-        assert line.split("  #")[0].rstrip() in models, line
+@pytest.mark.parametrize("name", ["README.md", *sorted(str(p.relative_to(REPO)) for p in (REPO / "docs").glob("*.md"))])
+def test_a_block_marked_with_a_file_is_that_file(name):
+    """`<!-- file: <path> -->` before a fenced block: the block is that file of the repository, byte
+    for byte (the quick start's code is examples/library's, which the example's test builds and runs)."""
+    for path, block in FILE_BLOCK.findall((REPO / name).read_text(encoding="utf-8")):
+        assert block == (REPO / path).read_text(encoding="utf-8"), f"{name}: the block of {path} differs from the file"
+
+
+def test_the_quickstart_and_the_readme_show_the_programs_whole():
+    quickstart = dict(FILE_BLOCK.findall((REPO / "docs" / "quickstart.md").read_text(encoding="utf-8")))
+    assert set(quickstart) == {f"examples/library/{p}" for p in (
+        "library/models.py", "library/fixtures/library.json", "offline/Cargo.toml", "offline/src/main.rs",
+        "postgres/Cargo.toml", "postgres/src/main.rs")}
+    readme = dict(FILE_BLOCK.findall((REPO / "README.md").read_text(encoding="utf-8")))
+    assert set(readme) == {f"examples/library/{p}" for p in (
+        "library/models.py", "offline/Cargo.toml", "offline/src/main.rs")}

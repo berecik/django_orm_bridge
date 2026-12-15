@@ -3,10 +3,15 @@
 The management command `orm_bridge` and its four actions, `export`, `generate`, `parity` and
 `explain`: every option, the exit status, and the output of each, taken from real runs.
 
+**The database must be PostgreSQL** (with PostGIS when the models use geometry fields). Every
+action refuses another vendor before it does anything, with
+`django_orm_bridge needs a PostgreSQL database (the connection '<alias>' is <vendor>)`.
+
 Add `"django_orm_bridge"` to `INSTALLED_APPS`. The management command `orm_bridge` has four
 actions; each takes `--database` (default `default`), the connection used to compile
 `@expression` members and, for `parity`, the rows read. They need a database Django migrated;
-use a local or throw-away one.
+use a local or throw-away one. `python manage.py orm_bridge --version` prints the package's
+version (also `django_orm_bridge.__version__`).
 
 ```sh
 # the description of every exported model, as JSON: the only input of the generators
@@ -42,8 +47,11 @@ orm_bridge explain <app.Model>[.<member>] [--format {text,json}] [--database DAT
 exactly as `export` reports it; `explain <app.Model>` prints its fields (Rust type and JSON kind),
 relations and members, one line each. `--format json` gives the same as a JSON object with stable
 keys (a member: `model`, `member`, `kind`, `decorator`, `rust`, `sql`, `refused`; a model: `model`,
-`table`, `exported`, `fields`, `relations`, `members`). It exits 1 when the member is refused,
-0 otherwise; it writes nothing.
+`table`, `exported`, `fields`, `relations`, `members`). It exits 1 when the member, or for a model
+any of its members, is refused (all of them are still printed), 0 otherwise; it writes nothing.
+A field's kind is a stable name, the same as in the support crate's messages: `int16`, `int32`,
+`int64`, `float`, `bool`, `text`, `decimal(<scale>)`, `datetime`, `date`, `time`, `uuid`,
+`json`, `bytes`, `geometry(<srid>)`, `geography(<srid>)`, `ip`, `file`, `other`.
 
 ```sh
 $ python manage.py orm_bridge explain library.Book.display_title
@@ -58,9 +66,9 @@ SQL: (SELECT COUNT("U1"."id") AS "_v" FROM "library_author" "U0" LEFT OUTER JOIN
 
 $ python manage.py orm_bridge explain library.Author
 library.Author (table library_author)
-field id: i64 (Int { bits: 64 })
-field name: String (Text)
-field born: Option<django_orm_bridge::types::Date> (Date, null)
+field id: i64 (int64)
+field name: String (text)
+field born: Option<django_orm_bridge::types::Date> (date, null)
 relation books: reverse_foreign_key -> library.Book
 member book_count: expression
 ```
@@ -91,7 +99,7 @@ A model as JSON (`explain library.Author --format json`, abridged to one field):
 {
   "exported": true,
   "fields": [
-    {"column": "born", "json_kind": "Date", "name": "born", "null": true, "rust": "Option<django_orm_bridge::types::Date>"}
+    {"column": "born", "json_kind": "date", "name": "born", "null": true, "rust": "Option<django_orm_bridge::types::Date>"}
   ],
   "members": [{"kind": "expression", "name": "book_count", "refused": null}],
   "model": "library.Author",
@@ -135,7 +143,10 @@ crate is created; `Cargo.toml` is created once, so a later `--bridge-crate` does
 With `--check` it writes nothing and exits 1 listing (on stderr) `not generated: <file>`,
 `differs: <file>`, `missing: <file>`, `stale: <file>` (a generated file a write would delete) and
 what an existing `Cargo.toml` lacks (see [upgrading.md](upgrading.md#upgrading-from-01)). Run it
-in CI next to `makemigrations --check`.
+in CI next to `makemigrations --check`, with the Django version the project runs: the SQL of
+`@expression` members is compiled by the installed Django, and Django releases write it
+differently (5.2 writes `U0."id"` where 6.1 writes `"U0"."id"`), so a crate generated with one
+release differs from another's.
 
 ```sh
 $ python manage.py orm_bridge generate --target rust --out models_rs --check
@@ -189,7 +200,7 @@ kept: src/generated/library/notes.rs (not a generated file)
 ```
 
 `--target seaorm`, the target's name in 0.1, still works in 0.3 and says on stderr
-`the target "seaorm" is now "rust" (SeaORM is its feature "seaorm"); this name goes away in 0.3`.
+`the target "seaorm" is now "rust" (SeaORM is its feature "seaorm"); this name goes away in 0.4`.
 
 ## `export`
 
