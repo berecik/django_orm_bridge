@@ -122,8 +122,14 @@ code that knows only `M: BridgeModel`.
 
 ## What `StoreError::Backend` carries
 
-`Backend` is the store's own failure, as text for a log. **It never carries a SQL parameter, a row
-value or a secret** (a value a log would leak): each store writes it so.
+`Backend` is the store's own failure, as text for a log. **For the store's own statements it never
+carries a SQL parameter, a row value or a secret** (a value a log would leak): each store writes it
+so. `db_error`, which turns any SeaORM error into a `StoreError`, is public; on a statement of your
+own it promises less, since PostgreSQL quotes a parameter in some errors outside SQLSTATE class 22
+(`to_tsquery($1)`: `42601 syntax error in tsquery: "<param>"`, `$1::regclass`: `42P01 relation
+"<param>" does not exist`). A refusal (`Refused`) of a value that does not fit its field may name
+the value, except a value compared with a secret field ([queries.md](queries.md#a-secret-field-in-a-query)),
+which no error names.
 
 - **`SeaOrmStore`**: `database error <SQLSTATE>: <the database's message>` (PostgreSQL's primary
   message names tables, columns and constraints, not values; its detail, which quotes the row, is

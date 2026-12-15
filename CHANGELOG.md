@@ -36,7 +36,8 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
   `auth.User` no longer needs `Group`, `Permission` and `ContentType`.
 - **Typed expression values**: `QuerySet::expression_values(handle)` and
   `Expression::values(&store, pks)` return `Vec<(Pk, T)>`, `T` the handle's Rust type
-  (`Store::expression_values` stays).
+  (`Store::expression_values` stays); for members annotated `int`, `float`, `bool` or `str` (or
+  `| None`), one value per key.
 - Cookbook: a partial save is `Store::update` with `Changes`.
 - The description marks a model `"shared": true` (additive: format 2 stays; an older description
   reads as `false`); `explain --format json` has `"shared"`.
