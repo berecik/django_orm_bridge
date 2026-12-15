@@ -264,10 +264,13 @@ pub trait Store: MaybeSend + MaybeSync {
     }
 
     /// Runs `unit` as one atomic unit of work: its writes are kept when it succeeds and undone
-    /// when it fails, so a write checked after it is made (a server's policy) can be refused
-    /// without leaving anything behind. `SeaOrmStore` (feature `seaorm`) runs it in a transaction (a
-    /// savepoint inside one), [`crate::MemoryStore`] on a snapshot it restores on failure. The
-    /// default refuses: a store of 0.4 builds unchanged, and a server that needs the unit says so.
+    /// when it fails (or its future is dropped), so a write checked after it is made (a server's
+    /// policy) can be refused without leaving anything behind. `SeaOrmStore` (feature `seaorm`)
+    /// runs it in a transaction; [`crate::MemoryStore`] journals its writes and undoes them,
+    /// leaving a write made meanwhile outside the unit alone. A unit nested in a unit (called on
+    /// the store the outer unit is given) is a savepoint on both: its failure undoes its own writes
+    /// and the outer unit goes on. The default refuses: a store of 0.4 builds unchanged, and a
+    /// server that needs the unit says so.
     fn atomic<U: AtomicUnit>(
         &self,
         unit: U,

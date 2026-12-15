@@ -24,12 +24,51 @@ type Row = Map<String, Value>;
 /// up to date, the keys of its rows by the value of a foreign key (for cascades).
 #[derive(Clone, Default)]
 struct Table {
+    /// The model's label (for the journal of an atomic unit).
+    label: String,
     rows: Vec<Row>,
     keys: Vec<String>,
     index: HashMap<String, usize>,
     /// By the field of a foreign key: the kind its values are keyed by, and the keys of the rows
     /// holding each value.
     refs: HashMap<&'static str, (FieldKind, HashMap<String, HashSet<String>>)>,
+}
+
+/// A row as it was before a write of an atomic unit: what undoing the write puts back (`None`:
+/// the row was not there).
+struct Before {
+    label: String,
+    key: String,
+    row: Option<Row>,
+}
+
+thread_local! {
+    /// The journal of the atomic unit whose write runs now on this thread: a write of
+    /// `MemoryStore` completes in one poll, so what it changes is recorded here, and only that
+    /// (a write of another task, outside the unit, is not).
+    static JOURNAL: std::cell::RefCell<Option<Vec<Before>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Records the row `key` of `label` as it is, before a write changes it, when a unit's write runs.
+fn journal(label: &str, key: &str, row: impl FnOnce() -> Option<Row>) {
+    JOURNAL.with(|j| {
+        if let Some(entries) = j.borrow_mut().as_mut() {
+            entries.push(Before {
+                label: label.to_owned(),
+                key: key.to_owned(),
+                row: row(),
+            });
+        }
+    });
+}
+
+/// The table of `label`, created empty (and named) on first use.
+fn table_of<'s>(state: &'s mut State, label: &str) -> &'s mut Table {
+    let table = state.tables.entry(label.to_owned()).or_default();
+    if table.label.is_empty() {
+        table.label = label.to_owned();
+    }
+    table
 }
 
 impl Table {
@@ -54,6 +93,7 @@ impl Table {
 
     /// Puts a row, replacing the one with the same key.
     fn put(&mut self, key: String, row: Row) {
+        journal(&self.label, &key, || self.find(&key).cloned());
         match self.index.get(&key) {
             Some(&i) => {
                 self.link(i, false);
@@ -75,6 +115,7 @@ impl Table {
         let Some(at) = self.index.get(key).copied() else {
             return false;
         };
+        journal(&self.label, key, || Some(self.rows[at].clone()));
         self.link(at, false);
         self.index.remove(key);
         self.rows.swap_remove(at);
@@ -353,7 +394,7 @@ impl MemoryStore {
             checked.push(check_row(meta, i, row)?);
         }
         let mut state = self.write()?;
-        let table = state.tables.entry(meta.label.to_owned()).or_default();
+        let table = table_of(&mut state, meta.label);
         for row in checked {
             let key = key_of(pk_kind, &row[meta.pk]);
             table.put(key, row);
@@ -1212,16 +1253,29 @@ impl MemoryStore {
 }
 
 impl Store for MemoryStore {
-    /// One unit at a time (they wait for each other), on a snapshot of the rows restored when the
-    /// unit fails. A write made meanwhile outside a unit is undone with it: a server that checks
-    /// writes runs every write in a unit.
+    /// One unit at a time (they wait for each other). The unit's writes are journalled (the rows
+    /// as they were), and undone when it fails or when its future is dropped before it ends; a
+    /// write made meanwhile outside the unit is not touched. A unit nested in a unit (its store
+    /// is the unit's) is a savepoint, as on `SeaOrmStore`: its failure undoes its own writes
+    /// only, and the outer unit goes on.
     async fn atomic<U: crate::store::AtomicUnit>(&self, unit: U) -> Result<U::Output, StoreError> {
         let _held = self.unit.hold().await;
-        let snapshot = self.read()?.clone();
-        let done = unit.run(self).await;
+        let journal = std::sync::Mutex::new(Vec::new());
+        let mut undo = UndoOnDrop {
+            store: self,
+            journal: &journal,
+            ended: false,
+        };
+        let done = unit
+            .run(&InUnit {
+                store: self,
+                journal: &journal,
+            })
+            .await;
         if done.is_err() {
-            *self.write()? = snapshot;
+            self.undo(&journal, 0)?;
         }
+        undo.ended = true;
         done
     }
 
@@ -1260,7 +1314,7 @@ impl Store for MemoryStore {
             return Err(refused(format!("{}: New is not a JSON object", M::LABEL)));
         };
         let mut state = self.write()?;
-        let table = state.tables.entry(M::LABEL.to_owned()).or_default();
+        let table = table_of(&mut state, M::LABEL);
         for field in M::FIELDS {
             if row.get(field.name).is_some_and(|v| !v.is_null()) {
                 continue;
@@ -1418,5 +1472,144 @@ impl Store for MemoryStore {
         let label = self.meta(M::LABEL)?.label;
         let keys = Self::row_keys::<M>(&self.select(&query, false)?);
         self.delete_keys(label, keys)
+    }
+}
+
+impl MemoryStore {
+    /// Undoes the journalled writes from `mark` on, the last first.
+    fn undo(&self, journal: &std::sync::Mutex<Vec<Before>>, mark: usize) -> Result<(), StoreError> {
+        let entries: Vec<Before> = {
+            let mut journal = journal.lock().unwrap_or_else(|p| p.into_inner());
+            let at = mark.min(journal.len());
+            journal.split_off(at)
+        };
+        let mut state = self.write()?;
+        for before in entries.into_iter().rev() {
+            let table = table_of(&mut state, &before.label);
+            match before.row {
+                Some(row) => table.put(before.key, row),
+                None => {
+                    table.remove(&before.key);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Undoes a unit whose future is dropped before it ends (a cancelled request).
+struct UndoOnDrop<'a> {
+    store: &'a MemoryStore,
+    journal: &'a std::sync::Mutex<Vec<Before>>,
+    ended: bool,
+}
+
+impl Drop for UndoOnDrop<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            let _ = self.store.undo(self.journal, 0);
+        }
+    }
+}
+
+/// The store a unit of `MemoryStore` runs on: its writes are journalled.
+struct InUnit<'a> {
+    store: &'a MemoryStore,
+    journal: &'a std::sync::Mutex<Vec<Before>>,
+}
+
+/// A write of the store, polled with the unit's journal on this thread.
+struct Journaled<'a, F> {
+    write: std::pin::Pin<Box<F>>,
+    journal: &'a std::sync::Mutex<Vec<Before>>,
+}
+
+impl<F: std::future::Future> std::future::Future for Journaled<'_, F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        let entries = std::mem::take(&mut *self.journal.lock().unwrap_or_else(|p| p.into_inner()));
+        let outer = JOURNAL.with(|j| j.replace(Some(entries)));
+        let found = self.write.as_mut().poll(cx);
+        let entries = JOURNAL.with(|j| j.replace(outer)).unwrap_or_default();
+        *self.journal.lock().unwrap_or_else(|p| p.into_inner()) = entries;
+        found
+    }
+}
+
+impl<'a> InUnit<'a> {
+    fn journaled<F: std::future::Future>(&self, write: F) -> Journaled<'a, F> {
+        Journaled {
+            write: Box::pin(write),
+            journal: self.journal,
+        }
+    }
+}
+
+impl Store for InUnit<'_> {
+    async fn get<M: BridgeModel>(&self, pk: M::Pk) -> Result<Option<M>, StoreError> {
+        self.store.get(pk).await
+    }
+
+    async fn list<M: BridgeModel>(&self, query: Query<M>) -> Result<Vec<M>, StoreError> {
+        self.store.list(query).await
+    }
+
+    async fn count<M: BridgeModel>(&self, query: Query<M>) -> Result<u64, StoreError> {
+        self.store.count(query).await
+    }
+
+    async fn insert<M: BridgeModel>(&self, new: M::New) -> Result<M, StoreError> {
+        self.journaled(self.store.insert(new)).await
+    }
+
+    async fn update<M: BridgeModel>(
+        &self,
+        pk: M::Pk,
+        changes: M::Changes,
+    ) -> Result<M, StoreError> {
+        self.journaled(self.store.update(pk, changes)).await
+    }
+
+    async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
+        self.journaled(self.store.save(row)).await
+    }
+
+    async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<Deleted, StoreError> {
+        self.journaled(self.store.delete::<M>(pk)).await
+    }
+
+    async fn expression_values<M: BridgeModel>(
+        &self,
+        name: &str,
+        pks: Vec<M::Pk>,
+    ) -> Result<Vec<(M::Pk, Value)>, StoreError> {
+        self.store.expression_values::<M>(name, pks).await
+    }
+
+    async fn update_where<M: BridgeModel>(
+        &self,
+        query: Query<M>,
+        changes: M::Changes,
+    ) -> Result<u64, StoreError> {
+        self.journaled(self.store.update_where(query, changes))
+            .await
+    }
+
+    async fn delete_where<M: BridgeModel>(&self, query: Query<M>) -> Result<Deleted, StoreError> {
+        self.journaled(self.store.delete_where(query)).await
+    }
+
+    /// A savepoint: the inner unit's failure undoes its own writes, the outer unit goes on.
+    async fn atomic<U: crate::store::AtomicUnit>(&self, unit: U) -> Result<U::Output, StoreError> {
+        let mark = self.journal.lock().unwrap_or_else(|p| p.into_inner()).len();
+        let done = unit.run(self).await;
+        if done.is_err() {
+            self.store.undo(self.journal, mark)?;
+        }
+        done
     }
 }
