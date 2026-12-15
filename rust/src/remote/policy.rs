@@ -572,11 +572,10 @@ impl<C> Policy<C> {
                     .relation(&relation)
                     .ok_or_else(|| not_allowed(rules.meta.label))?;
                 let target = self.model(meta.target)?;
+                // a narrowing that crosses a relation itself goes inside the step too: the server
+                // resolves such a nested step into the keys it reaches before the store runs the
+                // query (a store's condition crosses one relation)
                 let narrowing = self.rule(target, &target.read, ctx)?;
-                if crosses(&narrowing) {
-                    // a condition crosses one relation: this narrowing cannot go inside a step
-                    return Err(not_allowed(meta.target));
-                }
                 Cond::Via {
                     relation,
                     cond: Box::new(match *cond {
@@ -804,15 +803,5 @@ impl<C> Policy<C> {
             }
             Op::Subscribe { .. } | Op::Unsubscribe { .. } => return Err(not_allowed(model)),
         })
-    }
-}
-
-/// Whether a condition crosses a relation.
-fn crosses(cond: &Cond) -> bool {
-    match cond {
-        Cond::Via { .. } => true,
-        Cond::And(parts) | Cond::Or(parts) => parts.iter().any(crosses),
-        Cond::Not(inner) | Cond::Secret(inner) => crosses(inner),
-        _ => false,
     }
 }

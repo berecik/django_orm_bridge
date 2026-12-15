@@ -561,6 +561,169 @@ async fn answer<S: Store, D: Dispatch, C>(
     response(id, result)
 }
 
+/// The plan with every nested relation step resolved: a narrowing that crosses a relation, put
+/// inside a step of the request, is a step inside a step, which no store runs (a condition
+/// crosses one relation). Each such inner step, a condition on the outer step's model, becomes
+/// the keys of that model's rows that meet it (`pk in [...]`), read from the store first: the
+/// same rows, so the narrowing composes through any number of relations. The keys are bounded
+/// (`MAX_IN`); more are refused.
+async fn resolved<S: Store, D: Dispatch>(
+    store: &S,
+    models: &D,
+    label: &'static str,
+    planned: Planned,
+) -> Result<Planned, StoreError> {
+    Ok(match planned {
+        Planned::Read {
+            model,
+            query,
+            answer,
+        } => Planned::Read {
+            model,
+            query: resolve_query(store, models, label, query).await?,
+            answer,
+        },
+        Planned::UpdateWhere {
+            model,
+            query,
+            changes,
+            rule,
+            max,
+            read,
+            fixed,
+        } => Planned::UpdateWhere {
+            model,
+            query: resolve_query(store, models, label, query).await?,
+            changes,
+            rule,
+            max,
+            read,
+            fixed,
+        },
+        Planned::DeleteWhere {
+            model,
+            query,
+            cascade,
+        } => Planned::DeleteWhere {
+            model,
+            query: resolve_query(store, models, label, query).await?,
+            cascade,
+        },
+        other => other,
+    })
+}
+
+async fn resolve_query<S: Store, D: Dispatch>(
+    store: &S,
+    models: &D,
+    label: &'static str,
+    mut query: RawQuery,
+) -> Result<RawQuery, StoreError> {
+    let Some(filter) = query.filter.take() else {
+        return Ok(query);
+    };
+    // the inner steps, in the order a walk meets them: (the model they are a condition on, the step)
+    let mut inner = Vec::new();
+    collect_inner(models, label, &filter, None, &mut inner)?;
+    let mut resolved = Vec::with_capacity(inner.len());
+    for (target, step) in inner {
+        let meta = models.model(target).ok_or_else(|| not_allowed(label))?;
+        let keys = visited(
+            models,
+            target,
+            Keys {
+                store,
+                filter: step,
+            },
+        )
+        .ok_or_else(|| not_allowed(label))?
+        .await?;
+        if keys.len() > crate::query::MAX_IN {
+            return Err(QueryError::TooLarge(format!(
+                "{target}: its narrowing reaches more than {} rows across a relation",
+                crate::query::MAX_IN
+            ))
+            .into());
+        }
+        resolved.push(Cond::Lookup {
+            field: meta.pk.to_owned(),
+            op: Lookup::In,
+            value: Value::Array(keys),
+        });
+    }
+    let mut resolved = resolved.into_iter();
+    query.filter = Some(replace_inner(filter, false, &mut resolved));
+    Ok(query)
+}
+
+/// The steps inside steps of `cond` (a condition on `label`), each with the model it is a
+/// condition on.
+fn collect_inner<D: Dispatch>(
+    models: &D,
+    label: &str,
+    cond: &Cond,
+    inside: Option<&'static str>,
+    found: &mut Vec<(&'static str, Cond)>,
+) -> Result<(), StoreError> {
+    match cond {
+        Cond::Via { relation, cond } => match inside {
+            Some(target) => found.push((
+                target,
+                Cond::Via {
+                    relation: relation.clone(),
+                    cond: cond.clone(),
+                },
+            )),
+            None => {
+                let meta = models.model(label).ok_or_else(|| not_allowed(label))?;
+                let rel = meta.relation(relation).ok_or_else(|| not_allowed(label))?;
+                collect_inner(models, rel.target, cond, Some(rel.target), found)?;
+            }
+        },
+        Cond::And(parts) | Cond::Or(parts) => {
+            for part in parts {
+                collect_inner(models, label, part, inside, found)?;
+            }
+        }
+        Cond::Not(inner) | Cond::Secret(inner) => {
+            collect_inner(models, label, inner, inside, found)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `cond` with its inner steps replaced, in the walk's order, by the conditions resolved.
+fn replace_inner(cond: Cond, inside: bool, resolved: &mut impl Iterator<Item = Cond>) -> Cond {
+    match cond {
+        Cond::Via { relation, cond } if inside => {
+            let _ = (relation, cond);
+            resolved
+                .next()
+                .expect("one resolved condition per inner step")
+        }
+        Cond::Via { relation, cond } => Cond::Via {
+            relation,
+            cond: Box::new(replace_inner(*cond, true, resolved)),
+        },
+        Cond::And(parts) => Cond::And(
+            parts
+                .into_iter()
+                .map(|p| replace_inner(p, inside, resolved))
+                .collect(),
+        ),
+        Cond::Or(parts) => Cond::Or(
+            parts
+                .into_iter()
+                .map(|p| replace_inner(p, inside, resolved))
+                .collect(),
+        ),
+        Cond::Not(inner) => Cond::Not(Box::new(replace_inner(*inner, inside, resolved))),
+        Cond::Secret(inner) => Cond::Secret(Box::new(replace_inner(*inner, inside, resolved))),
+        other => other,
+    }
+}
+
 struct Execute<'a, S, D> {
     store: &'a S,
     models: &'a D,
@@ -632,6 +795,7 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
     models: &D,
     planned: Planned,
 ) -> Result<Answer, StoreError> {
+    let planned = resolved(store, models, M::LABEL, planned).await?;
     match planned {
         Planned::Read { query, answer, .. } => match answer {
             ReadAnswer::Row => {

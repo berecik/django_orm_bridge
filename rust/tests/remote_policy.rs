@@ -292,19 +292,34 @@ async fn a_condition_across_a_relation_is_no_oracle() {
         ),
         Err(refused("library.Tag"))
     );
-    // a narrowing that crosses a relation cannot go inside another step
+    // a narrowing that crosses a relation goes inside the step too (a step inside the step, which
+    // the server resolves into keys before the store runs the query)
     let crossing =
         mine().read::<Tag, _>(|r| Some(library::tag::BOOKS.via(book::AUTHOR_ID.exact(r.author))));
     let tags = json!({"filter": {"via": {"relation": "tags", "cond": "all"}}});
+    let planned = read_query(
+        crossing
+            .apply(
+                &me,
+                Op::List {
+                    model: "library.Book".into(),
+                    query: raw(tags),
+                },
+            )
+            .unwrap(),
+    );
+    let tag_rule = library::tag::BOOKS
+        .via(book::AUTHOR_ID.exact(1))
+        .into_cond();
     assert_eq!(
-        crossing.apply(
-            &me,
-            Op::List {
-                model: "library.Book".into(),
-                query: raw(tags)
+        planned.filter,
+        Some(Cond::And(vec![
+            book::AUTHOR_ID.exact(1).into_cond(),
+            Cond::Via {
+                relation: "tags".into(),
+                cond: Box::new(tag_rule)
             }
-        ),
-        Err(refused("library.Tag"))
+        ]))
     );
 }
 

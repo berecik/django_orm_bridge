@@ -167,6 +167,21 @@ async fn the_policy_on_the_database() {
     assert_eq!((before, after), (0, 0));
     assert_eq!(store.count(by_title("renamed")).await.unwrap(), 1);
 
+    // a narrowing that crosses a relation itself (a product is mine through its shop) composes
+    // inside a step: shops counted by their products, on the database
+    let through_shop = Policy::<Staff>::deny_all()
+        .read::<shop::Model, _>(|_| Some(Q::all()))
+        .read::<product::Model, _>(|s: &Staff| Some(product::fields::SHOP.via(shop::fields::ID.exact(s.shop))));
+    let mine_title = store.list(Query::<product::Model>::all().filter(product::fields::SHOP_ID.exact(mine)).unwrap()).await.unwrap()[0].title.clone();
+    let found = through(&store, &through_shop, me.clone(), async |r| r.count(by_title(&mine_title)).await).await.unwrap();
+    assert_eq!(found, 1);
+    let other_now = store.get::<product::Model>(other.id).await.unwrap().unwrap();
+    let hidden = through(&store, &through_shop, me.clone(), async |r| r.count(by_title(&other_now.title)).await).await.unwrap();
+    assert_eq!(hidden, 0);
+    store.update::<product::Model>(other.id, serde_json::from_value(json!({"title": "renamed twice"})).unwrap()).await.unwrap();
+    let hidden = through(&store, &through_shop, me.clone(), async |r| r.count(by_title("renamed twice")).await).await.unwrap();
+    assert_eq!(hidden, 0);
+
     // Review Focus 2: a product moved to the other shop is refused, and rolled back
     let refused = Err(StoreError::Refused("shop.Product: not allowed".into()));
     let a_product = store.list(Query::<product::Model>::all().filter(product::fields::SHOP_ID.exact(mine)).unwrap()).await.unwrap()[0].clone();

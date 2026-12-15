@@ -156,11 +156,13 @@ mod membership {
 mod todo_list {
     use super::*;
     pub const FAMILY_ID: Field<TodoList, i64> = Field::new("family_id");
+    pub const TITLE: Field<TodoList, String> = Field::new("title");
     pub const TODOS: Rel<TodoList, Todo> = Rel::new("todos");
 }
 mod todo {
     use super::*;
     pub const DONE: Field<Todo, bool> = Field::new("done");
+    pub const TITLE: Field<Todo, String> = Field::new("title");
     pub const LIST: Rel<Todo, TodoList> = Rel::new("list");
     pub const CREATED_BY_ID: Field<Todo, Option<i64>> = Field::new("created_by_id");
 }
@@ -361,25 +363,6 @@ async fn a_list_is_deleted_with_its_todos_another_familys_not_at_all() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_condition_into_the_todos_is_refused_their_narrowing_crosses_a_relation() {
-    let remote = ada(Arc::new(store())).await;
-    // the lists with an open todo: the todos' read rule is one relation away already, and a
-    // condition crosses one relation only, so it cannot be put inside this step
-    let lists = Query::<TodoList>::all()
-        .filter(todo_list::TODOS.via(todo::DONE.exact(false)))
-        .unwrap();
-    assert_eq!(
-        remote.count(lists).await.unwrap_err(),
-        not_allowed("todos.Todo")
-    );
-    // the same question asked from the todos' side is answered
-    let open = Query::<Todo>::all()
-        .filter(todo::DONE.exact(false))
-        .unwrap();
-    assert_eq!(remote.count(open).await.unwrap(), 1);
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn nothing_else_is_allowed() {
     let remote = ada(Arc::new(store())).await;
     // the families are read only
@@ -395,4 +378,98 @@ async fn nothing_else_is_allowed() {
     // a model the policy does not name at all is refused alike, whatever the row
     let gone = remote.delete::<Membership>(1).await;
     assert_eq!(gone.unwrap_err(), not_allowed("families.Membership"));
+}
+
+// --- narrowing through relations composes (a todo's rule crosses into its list) -----------------
+
+/// Lists filtered and counted by their todos: inside the step into `Todo`, Todo's own read rule
+/// applies, though it crosses a relation itself (todo → list → family): two hops.
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_by_their_todos_and_todos_by_their_lists() {
+    let store = Arc::new(store());
+    let remote = ada(store.clone()).await;
+    let lists = |cond| Query::<TodoList>::all().filter(cond).unwrap();
+    let open = lists(todo_list::TODOS.via(todo::DONE.exact(false)));
+    assert_eq!(ids(remote.list(open.clone()).await.unwrap()), [1]);
+    assert_eq!(remote.count(open).await.unwrap(), 1);
+    // Bob's todo "Dishes" is on Bob's list: no list of Ada's has it
+    let dishes = lists(todo_list::TODOS.via(todo::TITLE.exact("Dishes")));
+    assert_eq!(remote.count(dishes).await.unwrap(), 0);
+    // lists with no todo of hers at all (exclude across the step)
+    let empty = Query::<TodoList>::all()
+        .exclude(todo_list::TODOS.exists())
+        .unwrap();
+    assert_eq!(remote.count(empty).await.unwrap(), 0);
+    // todos by their list's fields (one hop, into a list whose rule does not cross)
+    let shopping = Query::<Todo>::all()
+        .filter(todo::LIST.via(todo_list::TITLE.exact("Shopping")))
+        .unwrap();
+    assert_eq!(ids(remote.list(shopping).await.unwrap()), [1, 2]);
+    let chores = Query::<Todo>::all()
+        .filter(todo::LIST.via(todo_list::TITLE.exact("Chores")))
+        .unwrap();
+    assert_eq!(remote.count(chores).await.unwrap(), 0);
+}
+
+/// The oracle again on this shape: a todo rule narrower than the list's (only the todos one
+/// created), so a list of Ada's holds a todo she may not read. Counting her lists by a condition
+/// on their todos tells nothing about that todo, whatever its data.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_condition_into_todos_is_no_oracle() {
+    let store = Arc::new(store());
+    // a todo on Ada's list, created by someone else
+    store
+        .load_json(
+            "todos.Todo",
+            [json!({"id": 9, "list_id": 1, "title": "Secret", "done": false, "created_by_id": 3})],
+        )
+        .unwrap();
+    let mine_only = |m: &Member| {
+        Some(
+            todo::LIST.via(todo_list::FAMILY_ID.is_in(m.families.clone()))
+                & todo::CREATED_BY_ID.exact(m.user),
+        )
+    };
+    let policy = Policy::deny_all()
+        .read::<TodoList, _>(|m: &Member| Some(todo_list::FAMILY_ID.is_in(m.families.clone())))
+        .read::<Todo, _>(mine_only);
+    let (near, far) = loopback();
+    let served = store.clone();
+    tokio::spawn(async move {
+        serve(
+            far,
+            &*served,
+            &Models,
+            &policy,
+            Member {
+                user: 1,
+                families: vec![1],
+            },
+            Limits::default(),
+        )
+        .await
+    });
+    let (remote, driver) = RemoteStore::connect(near, "family-todo").await.unwrap();
+    tokio::spawn(driver);
+    let by = |title: &'static str| {
+        Query::<TodoList>::all()
+            .filter(todo_list::TODOS.via(todo::TITLE.exact(title)))
+            .unwrap()
+    };
+    assert_eq!(remote.count(by("Secret")).await.unwrap(), 0);
+    store
+        .update::<Todo>(9, new(json!({"title": "Milk2"})))
+        .await
+        .unwrap();
+    assert_eq!(remote.count(by("Milk2")).await.unwrap(), 0);
+    // her own todo is found
+    assert_eq!(remote.count(by("Milk")).await.unwrap(), 1);
+    // without the narrowing the same count tells (what the policy prevents)
+    assert_eq!(store.count(by("Milk2")).await.unwrap(), 1);
+}
+
+fn ids<M: BridgeModel<Pk = i64>>(rows: Vec<M>) -> Vec<i64> {
+    let mut keys: Vec<i64> = rows.iter().map(BridgeModel::pk).collect();
+    keys.sort();
+    keys
 }
