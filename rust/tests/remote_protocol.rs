@@ -561,3 +561,46 @@ async fn a_dropped_receive_loses_no_message() {
     a.send("kept".into()).await.unwrap();
     assert_eq!(b.recv().await.unwrap().as_deref(), Some("kept"));
 }
+
+#[test]
+fn keys_cross_exactly_through_a_request() {
+    // the request is read through `flatten`, which buffers: big integers must stay integers
+    for (pk, text) in [
+        (json!(i64::MAX), "9223372036854775807"),
+        (json!(u64::MAX), "18446744073709551615"),
+        (json!(i64::MIN), "-9223372036854775808"),
+        (json!((1_i64 << 53) + 1), "9007199254740993"),
+        (json!("9.50"), "\"9.50\""),
+        (
+            json!("4f9c2a52-7b2e-4c55-9d2e-0b1c2d3e4f50"),
+            "\"4f9c2a52-7b2e-4c55-9d2e-0b1c2d3e4f50\"",
+        ),
+        (json!(1.5), "1.5"),
+    ] {
+        round_trip(
+            &Request {
+                id: u64::MAX,
+                op: Op::Get {
+                    model: "shop.Product".into(),
+                    pk: pk.clone(),
+                },
+            },
+            &format!(
+                r#"{{"id":18446744073709551615,"op":"get","model":"shop.Product","pk":{text}}}"#
+            ),
+        );
+        round_trip(
+            &Request {
+                id: 1,
+                op: Op::ExpressionValues {
+                    model: "shop.Product".into(),
+                    name: "n".into(),
+                    pks: vec![pk],
+                },
+            },
+            &format!(
+                r#"{{"id":1,"op":"expression_values","model":"shop.Product","name":"n","pks":[{text}]}}"#
+            ),
+        );
+    }
+}

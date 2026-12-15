@@ -713,3 +713,215 @@ async fn a_secret_never_leaves_the_process() {
     });
     assert_eq!(got.unwrap(), not_read);
 }
+
+// --- a hostile or broken peer -------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_answer_with_an_unknown_id_is_dropped() {
+    let (store, mut peer, _driver) = connected().await;
+    answer(&mut peer, 999, json!({"row": book_json(1, "nobody's")})).await;
+    let (got, ()) = tokio::join!(store.get::<Book>(1), async {
+        let (id, _) = request(&mut peer).await;
+        answer(&mut peer, 998, json!({"row": book_json(1, "nobody's")})).await;
+        answer(&mut peer, id, json!({"row": book_json(1, "mine")})).await;
+    });
+    assert_eq!(got.unwrap(), Some(a_book(1, "mine")));
+    assert_eq!(store.in_flight(), 0);
+}
+
+#[tokio::test]
+async fn a_second_answer_for_one_request_reaches_no_one() {
+    let (store, mut peer, _driver) = connected().await;
+    let (got, ()) = tokio::join!(store.get::<Book>(1), async {
+        let (id, _) = request(&mut peer).await;
+        answer(&mut peer, id, json!({"row": book_json(1, "first")})).await;
+        answer(&mut peer, id, json!({"row": book_json(1, "second")})).await;
+    });
+    assert_eq!(got.unwrap(), Some(a_book(1, "first")));
+    // the next call (another id) gets its own answer, not the duplicate
+    let (got, ()) = tokio::join!(store.get::<Book>(2), async {
+        let (id, _) = request(&mut peer).await;
+        answer(&mut peer, id, json!({"row": book_json(2, "own")})).await;
+        answer(&mut peer, id - 1, json!({"row": book_json(1, "third")})).await;
+    });
+    assert_eq!(got.unwrap(), Some(a_book(2, "own")));
+    assert_eq!(store.in_flight(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_waiters_all_fail_when_the_connection_closes() {
+    let (store, mut peer, driver) = connected().await;
+    let calls: Vec<_> = (0..50)
+        .map(|pk| {
+            let store = store.clone();
+            tokio::spawn(async move { store.get::<Book>(pk).await })
+        })
+        .collect();
+    for _ in 0..50 {
+        request(&mut peer).await;
+    }
+    assert_eq!(store.in_flight(), 50);
+    drop(peer);
+    for call in calls {
+        let err = call.await.unwrap().unwrap_err();
+        assert!(matches!(err, StoreError::Unavailable(_)), "{err:?}");
+    }
+    assert_eq!(store.in_flight(), 0);
+    assert!(driver.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn without_a_running_driver_calls_end_by_their_timeout() {
+    let (client, _peer) = loopback();
+    let (store, _driver) = RemoteStore::new(client, SCHEMA);
+    let store = store.with_timeout(Duration::from_millis(30));
+    let err = store.get::<Book>(1).await.unwrap_err();
+    assert!(
+        matches!(&err, StoreError::Unavailable(m) if m.contains("no answer")),
+        "{err:?}"
+    );
+    assert_eq!(store.in_flight(), 0);
+}
+
+/// A message the client cannot place closes the connection: every call ends, none hangs.
+async fn closes_on(message: &str) {
+    let (store, mut peer, driver) = connected().await;
+    let (got, ()) = tokio::join!(store.get::<Book>(1), async {
+        request(&mut peer).await;
+        peer.send(message.to_owned()).await.unwrap();
+    });
+    let err = got.unwrap_err();
+    assert!(
+        matches!(&err, StoreError::Unavailable(m) if m.contains("protocol")),
+        "{message}: {err:?}"
+    );
+    assert_eq!(store.in_flight(), 0);
+    assert!(driver.await.unwrap().is_err(), "{message}");
+    assert_eq!(peer.recv().await.unwrap(), None, "{message}");
+}
+
+#[tokio::test]
+async fn garbage_closes_the_connection() {
+    for message in [
+        "not json",
+        "",
+        "[1,2,3]",
+        "{\"id\":-1,\"ok\":{\"count\":1}}",
+        "{\"id\":1.5,\"ok\":{\"count\":1}}",
+        "{\"id\":\"1\",\"ok\":{\"count\":1}}",
+        // beyond u64
+        "{\"id\":18446744073709551616,\"ok\":{\"count\":1}}",
+        "{\"id\":1e300,\"ok\":{\"count\":1}}",
+        // a second welcome
+        "{\"welcome\":{\"protocol\":1,\"schema\":\"0123abcd\"}}",
+        // deeply nested
+        &format!("{}{}", "[".repeat(10_000), "]".repeat(10_000)),
+    ] {
+        closes_on(message).await;
+    }
+}
+
+#[tokio::test]
+async fn an_answer_before_the_welcome_closes_the_connection() {
+    let (client, mut peer) = loopback();
+    let (store, driver) = RemoteStore::new(client, SCHEMA);
+    let driver = tokio::spawn(driver);
+    let call = tokio::spawn({
+        let store = store.clone();
+        async move { store.get::<Book>(1).await }
+    });
+    next(&mut peer).await; // the hello
+    send(&mut peer, json!({"id": 1, "ok": {"row": null}})).await;
+    let err = call.await.unwrap().unwrap_err();
+    assert!(
+        matches!(&err, StoreError::Unavailable(m) if m.contains("protocol")),
+        "{err:?}"
+    );
+    assert!(driver.await.unwrap().is_err());
+    assert_eq!(store.in_flight(), 0);
+}
+
+#[tokio::test]
+async fn keys_round_trip_exactly() {
+    let (store, mut peer, _driver) = connected().await;
+    // beyond 2^53, where a float would round
+    for pk in [i64::MAX, (1_i64 << 53) + 1, i64::MIN] {
+        let (got, ()) = tokio::join!(store.get::<Book>(pk), async {
+            let text = peer.recv().await.unwrap().unwrap();
+            assert!(text.contains(&format!("\"pk\":{pk}")), "{text}");
+            let id: Value = serde_json::from_str(&text).unwrap();
+            let id = id["id"].as_u64().unwrap();
+            peer.send(format!(
+                r#"{{"id":{id},"ok":{{"row":{{"id":{pk},"author_id":1,"title":"t","pages":null,"price":null}}}}}}"#
+            ))
+            .await
+            .unwrap();
+        });
+        assert_eq!(got.unwrap().unwrap().id, pk);
+    }
+    // a text key (a tag's slug)
+    let (got, ()) = tokio::join!(store.get::<library::Tag>("rust-🦀".to_owned()), async {
+        let (id, op) = request(&mut peer).await;
+        assert_eq!(op["pk"], "rust-🦀");
+        answer(&mut peer, id, json!({"row": {"slug": "rust-🦀"}})).await;
+    });
+    assert_eq!(got.unwrap().unwrap().slug, "rust-🦀");
+}
+
+#[tokio::test]
+async fn a_timeout_beyond_a_browser_timer_does_not_fire_at_once() {
+    // `Duration::MAX` as "no timeout": the call waits for its answer
+    let (store, mut peer, _driver) = connected().await;
+    let store = store.with_timeout(Duration::MAX);
+    let (got, ()) = tokio::join!(store.get::<Book>(1), async {
+        let (id, _) = request(&mut peer).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        answer(&mut peer, id, json!({"row": null})).await;
+    });
+    assert_eq!(got.unwrap(), None);
+}
+
+#[tokio::test]
+async fn connect_waits_for_the_welcome_as_long_as_asked() {
+    let (client, mut peer) = loopback();
+    let silent = tokio::spawn(async move {
+        next(&mut peer).await;
+        peer
+    });
+    let started = std::time::Instant::now();
+    let err = RemoteStore::connect_with_timeout(client, SCHEMA, Duration::from_millis(40))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, StoreError::Unavailable(m) if m.contains("no welcome")),
+        "{err:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    drop(silent.await.unwrap());
+
+    // the store keeps that timeout for its calls
+    let (client, mut peer) = loopback();
+    let server = tokio::spawn(async move {
+        welcome(&mut peer).await;
+        // kept open until the client is connected
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        peer
+    });
+    let (store, _driver) =
+        RemoteStore::connect_with_timeout(client, SCHEMA, Duration::from_millis(300))
+            .await
+            .unwrap();
+    assert_eq!(store.timeout(), Duration::from_millis(300));
+    drop(server.await.unwrap());
+}
+
+#[tokio::test]
+async fn a_change_naming_a_secret_is_refused_even_as_null() {
+    let (store, _peer, _driver) = connected().await;
+    let err = store
+        .update::<Token>(1, row(json!({"hash": null})))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Refused(_)), "{err:?}");
+    assert_eq!(store.in_flight(), 0);
+}

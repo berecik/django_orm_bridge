@@ -95,7 +95,9 @@ impl Transport for Loopback {
             ));
         }
         queue.messages.push_back(text);
-        if let Some(waker) = queue.receiver.take() {
+        let receiver = queue.receiver.take();
+        drop(queue);
+        if let Some(waker) = receiver {
             waker.wake();
         }
         Ok(())
@@ -121,9 +123,12 @@ impl Transport for Loopback {
 impl Drop for Loopback {
     fn drop(&mut self) {
         for queue in [&self.inbox, &self.outbox] {
-            let mut queue = lock(queue);
-            queue.closed = true;
-            if let Some(waker) = queue.receiver.take() {
+            let receiver = {
+                let mut queue = lock(queue);
+                queue.closed = true;
+                queue.receiver.take()
+            };
+            if let Some(waker) = receiver {
                 waker.wake();
             }
         }

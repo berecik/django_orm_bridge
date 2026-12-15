@@ -49,5 +49,5 @@ uuid = { version = "1.29.3", default-features = false, features = ["js"] }
 futures-timer = { version = "3.0.3", optional = true, features = ["wasm-bindgen"] }
 
 [dev-dependencies]
-tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "time"] }
 trybuild = "1.0.127"

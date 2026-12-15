@@ -134,23 +134,24 @@ impl Shared {
     /// Closes the connection (once): every waiting call fails with `error`, and so will every later
     /// one.
     fn close(&self, error: StoreError) {
-        let mut state = self.lock();
-        if state.closed.is_some() {
-            return;
-        }
-        state.outgoing.clear();
-        for slot in state.pending.values_mut() {
-            if slot.answer.is_none() {
-                slot.answer = Some(Err(error.clone()));
+        let mut wake = Vec::new();
+        {
+            let mut state = self.lock();
+            if state.closed.is_some() {
+                return;
             }
-            if let Some(waker) = slot.waker.take() {
-                waker.wake();
+            state.outgoing.clear();
+            for slot in state.pending.values_mut() {
+                if slot.answer.is_none() {
+                    slot.answer = Some(Err(error.clone()));
+                }
+                wake.extend(slot.waker.take());
             }
+            wake.extend(state.ready.take());
+            state.closed = Some(error);
         }
-        if let Some(waker) = state.ready.take() {
-            waker.wake();
-        }
-        state.closed = Some(error);
+        // woken outside the lock: an executor that polls on `wake` finds it free
+        wake.into_iter().for_each(Waker::wake);
     }
 }
 
@@ -191,8 +192,19 @@ impl RemoteStore {
         transport: T,
         schema: &str,
     ) -> Result<(RemoteStore, Driver), StoreError> {
+        RemoteStore::connect_with_timeout(transport, schema, DEFAULT_TIMEOUT).await
+    }
+
+    /// [`RemoteStore::connect`] waiting at most `timeout` for the welcome; the store's calls then
+    /// wait as long for their answers ([`RemoteStore::with_timeout`]).
+    pub async fn connect_with_timeout<T: Transport + 'static>(
+        transport: T,
+        schema: &str,
+        timeout: Duration,
+    ) -> Result<(RemoteStore, Driver), StoreError> {
         let (store, mut driver) = RemoteStore::new(transport, schema);
-        let mut timer = pin!(Delay::new(DEFAULT_TIMEOUT));
+        let store = store.with_timeout(timeout);
+        let mut timer = pin!(Timer::new(timeout));
         let shared = store.shared.clone();
         poll_fn(|cx| {
             if let Poll::Ready(ended) = Pin::new(&mut driver).poll(cx) {
@@ -212,7 +224,7 @@ impl RemoteStore {
             }
             if timer.as_mut().poll(cx).is_ready() {
                 return Poll::Ready(Err(unavailable(format!(
-                    "no welcome from the server within {DEFAULT_TIMEOUT:?}"
+                    "no welcome from the server within {timeout:?}"
                 ))));
             }
             Poll::Pending
@@ -221,7 +233,9 @@ impl RemoteStore {
         Ok((store, driver))
     }
 
-    /// The same store whose calls wait at most `timeout` for their answer.
+    /// The same store whose calls wait at most `timeout` for their answer. Any duration works,
+    /// `Duration::MAX` as "no timeout" included (a browser's timer, at most about 24.8 days, is
+    /// re-armed until the whole duration has passed).
     pub fn with_timeout(mut self, timeout: Duration) -> RemoteStore {
         self.timeout = timeout;
         self
@@ -250,22 +264,23 @@ impl RemoteStore {
         let name = op.name();
         let text = serde_json::to_string(&Request { id, op })
             .map_err(|e| json_error(&format!("the request {name}"), &e))?;
-        {
+        let driver = {
             let mut state = self.shared.lock();
             if let Some(error) = &state.closed {
                 return Err(error.clone());
             }
             state.pending.insert(id, Slot::default());
             state.outgoing.push_back((id, text));
-            if let Some(waker) = state.driver.take() {
-                waker.wake();
-            }
+            state.driver.take()
+        };
+        if let Some(waker) = driver {
+            waker.wake();
         }
         let _forget = Forget {
             shared: &self.shared,
             id,
         };
-        let mut timer = pin!(Delay::new(self.timeout));
+        let mut timer = pin!(Timer::new(self.timeout));
         let timeout = self.timeout;
         poll_fn(|cx| {
             {
@@ -301,11 +316,16 @@ impl Clone for RemoteStore {
 
 impl Drop for RemoteStore {
     fn drop(&mut self) {
-        let mut state = self.shared.lock();
-        state.handles -= 1;
-        if state.handles == 0
-            && let Some(waker) = state.driver.take()
-        {
+        let driver = {
+            let mut state = self.shared.lock();
+            state.handles -= 1;
+            if state.handles == 0 {
+                state.driver.take()
+            } else {
+                None
+            }
+        };
+        if let Some(waker) = driver {
             waker.wake();
         }
     }
@@ -317,6 +337,52 @@ impl fmt::Debug for RemoteStore {
             .field("timeout", &self.timeout)
             .field("in_flight", &self.in_flight())
             .finish()
+    }
+}
+
+/// A timeout of any length. A browser's `setTimeout` takes at most `i32::MAX` milliseconds
+/// (about 24.8 days; `futures-timer` truncates a longer one, which would fire at once), so a longer
+/// duration is waited in steps of at most that.
+struct Timer {
+    delay: Delay,
+    /// What is left to wait after the step running now.
+    left: Duration,
+    step: Duration,
+}
+
+/// The longest step: `i32::MAX` milliseconds.
+const MAX_STEP: Duration = Duration::from_millis(i32::MAX as u64);
+
+impl Timer {
+    fn new(total: Duration) -> Timer {
+        Timer::with_step(total, MAX_STEP)
+    }
+
+    fn with_step(total: Duration, step: Duration) -> Timer {
+        let first = total.min(step);
+        Timer {
+            delay: Delay::new(first),
+            left: total - first,
+            step,
+        }
+    }
+}
+
+impl Future for Timer {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        loop {
+            if Pin::new(&mut self.delay).poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            if self.left.is_zero() {
+                return Poll::Ready(());
+            }
+            let next = self.left.min(self.step);
+            self.left -= next;
+            self.delay.reset(next);
+        }
     }
 }
 
@@ -367,6 +433,7 @@ async fn drive<T: Transport>(
         .await
         .map_err(|e| unavailable(format!("the connection failed: {e}")))?;
     let mut welcomed = false;
+    let mut read: u64 = 0;
     loop {
         // send what is queued, once welcomed
         if welcomed {
@@ -415,13 +482,39 @@ async fn drive<T: Transport>(
         } else {
             greeted(&schema, &text)?;
             welcomed = true;
-            let mut state = shared.lock();
-            state.welcomed = true;
-            if let Some(waker) = state.ready.take() {
+            let ready = {
+                let mut state = shared.lock();
+                state.welcomed = true;
+                state.ready.take()
+            };
+            if let Some(waker) = ready {
                 waker.wake();
             }
         }
+        // a peer that floods: let the executor run other tasks now and then
+        read += 1;
+        if read.is_multiple_of(YIELD_EVERY) {
+            yield_now().await;
+        }
     }
+}
+
+/// How many messages the driver reads before it lets the executor run something else.
+const YIELD_EVERY: u64 = 64;
+
+/// Returns `Pending` once (waking itself): other tasks of a single-threaded executor run.
+async fn yield_now() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await
 }
 
 /// The server's first message: a welcome of the same protocol and schema, or why not.
@@ -474,15 +567,19 @@ fn answered(shared: &Shared, text: &str) -> Result<(), StoreError> {
             &e,
         )),
     };
-    let mut state = shared.lock();
-    // no one waits for it (a timeout, a dropped call): dropped
-    if let Some(slot) = state.pending.get_mut(&id)
-        && slot.answer.is_none()
-    {
-        slot.answer = Some(result);
-        if let Some(waker) = slot.waker.take() {
-            waker.wake();
+    let waker = {
+        let mut state = shared.lock();
+        // no one waits for it (a timeout, a dropped call), or it was answered: dropped
+        match state.pending.get_mut(&id) {
+            Some(slot) if slot.answer.is_none() => {
+                slot.answer = Some(result);
+                slot.waker.take()
+            }
+            _ => None,
         }
+    };
+    if let Some(waker) = waker {
+        waker.wake();
     }
     Ok(())
 }
@@ -509,8 +606,14 @@ fn unexpected(op: &str, answer: &Answer) -> StoreError {
     ))
 }
 
-/// The secret fields `value` sets (present and not null, its secrets serialised): none may leave.
-fn refuse_secrets<M: BridgeModel, T: Serialize>(value: &T, what: &str) -> Result<(), StoreError> {
+/// The secret fields `value` names (its secrets serialised): none may leave. A row names a secret
+/// it has (not null: `None` is "not read", and saved without it); a change names one by its key,
+/// even set to null (a secret is never NULL).
+fn refuse_secrets<M: BridgeModel, T: Serialize>(
+    value: &T,
+    what: &str,
+    null_counts: bool,
+) -> Result<(), StoreError> {
     if !M::FIELDS.iter().any(|f| f.secret) {
         return Ok(());
     }
@@ -518,7 +621,12 @@ fn refuse_secrets<M: BridgeModel, T: Serialize>(value: &T, what: &str) -> Result
         with_secrets(|| serde_json::to_value(value)).map_err(|e| json_error(M::LABEL, &e))?;
     let set: Vec<&str> = M::FIELDS
         .iter()
-        .filter(|f| f.secret && json.get(f.name).is_some_and(|v| !v.is_null()))
+        .filter(|f| {
+            f.secret
+                && json
+                    .get(f.name)
+                    .is_some_and(|v| null_counts || !v.is_null())
+        })
         .map(|f| f.name)
         .collect();
     if set.is_empty() {
@@ -596,7 +704,7 @@ impl Store for RemoteStore {
         pk: M::Pk,
         changes: M::Changes,
     ) -> Result<M, StoreError> {
-        refuse_secrets::<M, _>(&changes, "change")?;
+        refuse_secrets::<M, _>(&changes, "change", true)?;
         let op = Op::Update {
             model: M::LABEL.to_owned(),
             pk: encode(M::LABEL, &pk)?,
@@ -609,7 +717,7 @@ impl Store for RemoteStore {
     }
 
     async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
-        refuse_secrets::<M, _>(&row, "save")?;
+        refuse_secrets::<M, _>(&row, "save", false)?;
         let op = Op::Save {
             model: M::LABEL.to_owned(),
             row: encode(M::LABEL, &row)?,
@@ -660,7 +768,7 @@ impl Store for RemoteStore {
     ) -> Result<u64, StoreError> {
         unsliced(&query, UPDATE_SLICED)?;
         let query = query_of(query)?;
-        refuse_secrets::<M, _>(&changes, "change")?;
+        refuse_secrets::<M, _>(&changes, "change", true)?;
         let op = Op::UpdateWhere {
             model: M::LABEL.to_owned(),
             query,
@@ -690,3 +798,33 @@ const _: fn() = || {
     fn store<S: Store + Clone + MaybeSend>() {}
     store::<RemoteStore>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A timeout longer than one step (a browser's timer) is waited in steps, never cut short.
+    #[test]
+    fn a_long_timer_waits_its_whole_duration_in_steps() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let started = std::time::Instant::now();
+            Timer::with_step(Duration::from_millis(60), Duration::from_millis(15)).await;
+            assert!(started.elapsed() >= Duration::from_millis(60));
+            // the first step is not the whole timer
+            let mut timer = pin!(Timer::with_step(
+                Duration::from_millis(200),
+                Duration::from_millis(10)
+            ));
+            let early = tokio::time::timeout(Duration::from_millis(50), timer.as_mut()).await;
+            assert!(early.is_err(), "fired after one step");
+            timer.await;
+        });
+        // `Duration::MAX` is accepted: the first step is the longest one
+        let timer = Timer::new(Duration::MAX);
+        assert_eq!(timer.left, Duration::MAX - MAX_STEP);
+    }
+}
