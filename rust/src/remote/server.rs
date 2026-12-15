@@ -39,7 +39,32 @@ pub struct Limits {
     /// back. Requests already started run on while an answer waits: no unit ever waits on the
     /// peer.
     pub send_timeout: std::time::Duration,
+    /// The operator's hook (default none): called with every error of a request, whole, before it
+    /// is reduced for the wire, and the request's id. What reaches it may hold what never goes to
+    /// a client: a database driver's text, a statement, a row's values, a constraint's name, the
+    /// caller's own values. Log it on the server; never send it to a client.
+    pub on_error: Option<ErrorHook>,
 }
+
+/// The operator's error hook ([`Limits::on_error`]): a plain function, so the limits stay `Copy`
+/// and the hook is `Send` and `Sync` (and builds for wasm32). It logs through a global logger
+/// (`log`, `tracing`).
+#[derive(Clone, Copy)]
+pub struct ErrorHook(pub fn(u64, &StoreError));
+
+impl std::fmt::Debug for ErrorHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ErrorHook")
+    }
+}
+
+impl PartialEq for ErrorHook {
+    fn eq(&self, other: &ErrorHook) -> bool {
+        std::ptr::fn_addr_eq(self.0, other.0)
+    }
+}
+
+impl Eq for ErrorHook {}
 
 impl Default for Limits {
     fn default() -> Limits {
@@ -47,6 +72,7 @@ impl Default for Limits {
             in_flight: 32,
             message_bytes: 1 << 20,
             send_timeout: std::time::Duration::from_secs(30),
+            on_error: None,
         }
     }
 }
@@ -61,6 +87,13 @@ impl Limits {
     /// The same limits with an answer waiting at most `timeout` for the peer.
     pub fn send_timeout(mut self, timeout: std::time::Duration) -> Limits {
         self.send_timeout = timeout;
+        self
+    }
+
+    /// The same limits with `hook` called on every error of a request, before it is reduced for
+    /// the wire ([`Limits::on_error`]).
+    pub fn on_error(mut self, hook: fn(u64, &StoreError)) -> Limits {
+        self.on_error = Some(ErrorHook(hook));
         self
     }
 
@@ -261,7 +294,15 @@ where
         }
         match serde_json::from_str::<Request>(&text) {
             Ok(Request { id, op }) => {
-                running.push(Box::pin(answer(checked, models, policy, ctx, id, op)));
+                running.push(Box::pin(answer(
+                    checked,
+                    models,
+                    policy,
+                    ctx,
+                    id,
+                    op,
+                    limits.on_error,
+                )));
             }
             Err(error) => {
                 let id = serde_json::from_str::<Value>(&text)
@@ -278,6 +319,9 @@ where
                     "not a request of protocol {PROTOCOL}: {}",
                     crate::store::json_text(&error)
                 ));
+                if let Some(ErrorHook(hook)) = limits.on_error {
+                    hook(id, &error);
+                }
                 outbox.push_back(response(id, Err(error)));
             }
         }
@@ -493,6 +537,7 @@ async fn answer<S: Store, D: Dispatch, C>(
     ctx: &C,
     id: u64,
     op: super::protocol::Op,
+    on_error: Option<ErrorHook>,
 ) -> String {
     let result = async {
         let planned = policy.apply(ctx, op)?;
@@ -510,6 +555,9 @@ async fn answer<S: Store, D: Dispatch, C>(
         }
     }
     .await;
+    if let (Err(error), Some(ErrorHook(hook))) = (&result, on_error) {
+        hook(id, error);
+    }
     response(id, result)
 }
 

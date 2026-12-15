@@ -1147,3 +1147,73 @@ async fn an_update_where_without_changes_answers_zero() {
         0
     );
 }
+
+/// A store whose `count` fails with a backend's text holding a value.
+struct Failing;
+
+impl Store for Failing {
+    async fn get<M: BridgeModel>(&self, _: M::Pk) -> Result<Option<M>, StoreError> {
+        Ok(None)
+    }
+    async fn list<M: BridgeModel>(&self, _: Query<M>) -> Result<Vec<M>, StoreError> {
+        Ok(Vec::new())
+    }
+    async fn count<M: BridgeModel>(&self, _: Query<M>) -> Result<u64, StoreError> {
+        Err(StoreError::Backend(
+            "database error 23514: value 's3cr3t' violates check".into(),
+        ))
+    }
+    async fn insert<M: BridgeModel>(&self, _: M::New) -> Result<M, StoreError> {
+        Err(StoreError::Refused("no".into()))
+    }
+    async fn update<M: BridgeModel>(&self, _: M::Pk, _: M::Changes) -> Result<M, StoreError> {
+        Err(StoreError::Refused("no".into()))
+    }
+    async fn save<M: BridgeModel>(&self, _: M) -> Result<M, StoreError> {
+        Err(StoreError::Refused("no".into()))
+    }
+    async fn delete<M: BridgeModel>(&self, _: M::Pk) -> Result<Deleted, StoreError> {
+        Ok(Deleted::default())
+    }
+    async fn expression_values<M: BridgeModel>(
+        &self,
+        _: &str,
+        _: Vec<M::Pk>,
+    ) -> Result<Vec<(M::Pk, Value)>, StoreError> {
+        Ok(Vec::new())
+    }
+    async fn update_where<M: BridgeModel>(
+        &self,
+        _: Query<M>,
+        _: M::Changes,
+    ) -> Result<u64, StoreError> {
+        Ok(0)
+    }
+}
+
+static LOGGED: std::sync::Mutex<Vec<(u64, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn log_error(id: u64, error: &StoreError) {
+    LOGGED.lock().unwrap().push((id, error.to_string()));
+}
+
+/// The operator's hook gets the whole error; the client gets the request's id only.
+#[tokio::test]
+async fn the_operators_hook_sees_what_the_client_does_not() {
+    let limits = Limits::default().on_error(log_error);
+    let (remote, _server) =
+        client(Arc::new(Failing), allow_all(), Reader { author: 1 }, limits).await;
+    let err = remote.count(Query::<Book>::all()).await.unwrap_err();
+    assert_eq!(
+        err,
+        StoreError::Backend("request 1 failed on the server".into())
+    );
+    let logged = LOGGED.lock().unwrap().clone();
+    assert_eq!(
+        logged,
+        [(
+            1,
+            "database error 23514: value 's3cr3t' violates check".to_owned()
+        )]
+    );
+}
