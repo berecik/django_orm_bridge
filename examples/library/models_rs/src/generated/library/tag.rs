@@ -79,7 +79,8 @@ impl django_orm_bridge::BridgeModel for Model {
                     "library_book_tags",
                     ("tag_id", "tag_id"),
                     ("book_id", "book_id"),
-                ),
+                )
+                .auto_created(),
             ),
     ];
     const EXPRESSIONS: &'static [django_orm_bridge::ExpressionMeta] = &[];

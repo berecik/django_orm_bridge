@@ -628,8 +628,9 @@ impl<M: BridgeModel, D: Dispatch> AtomicUnit for DeleteUnit<'_, M, D> {
             return Ok(Deleted::default());
         }
         let key = key_of::<M>(&self.pk)?;
-        within_cascade(store, self.models, &self.cascade, M::LABEL, vec![key]).await?;
+        let set = within_cascade(store, self.models, &self.cascade, M::LABEL, vec![key]).await?;
         let deleted = store.delete::<M>(self.pk).await?;
+        still_within(store, self.models, M::LABEL, set).await?;
         Ok(readable(deleted, &self.cascade))
     }
 }
@@ -658,19 +659,20 @@ async fn within_cascade<S: Store, D: Dispatch>(
     cascade: &Cascade,
     root: &'static str,
     keys: Vec<Value>,
-) -> Result<(), StoreError> {
+) -> Result<Vec<SetRows>, StoreError> {
     use crate::model::{OnDelete, RelationKind};
 
     let refused = || not_allowed(root);
-    let through: std::collections::HashSet<&str> = models
+    // the link tables Django created: their rows follow the rows they link, unless the policy
+    // names the table (then its delete rule applies, as to any model)
+    let links: std::collections::HashSet<&str> = models
         .models()
         .iter()
-        .flat_map(|m| {
-            m.relations
-                .iter()
-                .filter_map(|r| r.through.map(|t| t.label))
-        })
+        .flat_map(|m| m.relations.iter().filter_map(|r| r.through))
+        .filter(|t| t.auto_created)
+        .map(|t| t.label)
         .collect();
+    let mut set_rows = Vec::new();
     let mut seen: std::collections::HashSet<(&'static str, String)> = Default::default();
     let mut reached = 0usize;
     let mut work = vec![(root, keys)];
@@ -722,7 +724,7 @@ async fn within_cascade<S: Store, D: Dispatch>(
                     return Err(refused());
                 }
                 let rule = if deletes {
-                    if through.contains(meta.label) {
+                    if links.contains(meta.label) && !cascade.named(meta.label) {
                         // the link rows of a many-to-many follow the rows they link
                         work.push((meta.label, found));
                         continue;
@@ -758,8 +760,60 @@ async fn within_cascade<S: Store, D: Dispatch>(
                 }
                 if deletes {
                     work.push((meta.label, found));
+                } else {
+                    set_rows.push(SetRows {
+                        label: meta.label,
+                        pk: meta.pk,
+                        keys: found,
+                        rule: rule.clone(),
+                    });
                 }
             }
+        }
+    }
+    Ok(set_rows)
+}
+
+/// Rows a delete sets to NULL or to a default, and the update rule they must still satisfy.
+struct SetRows {
+    label: &'static str,
+    pk: &'static str,
+    keys: Vec<Value>,
+    rule: Cond,
+}
+
+/// After the delete, in the same atomic unit: every row set to NULL or its default still within
+/// the caller's update rule, as after any update; otherwise refused (and the unit undone).
+async fn still_within<S: Store, D: Dispatch>(
+    store: &S,
+    models: &D,
+    root: &'static str,
+    set: Vec<SetRows>,
+) -> Result<(), StoreError> {
+    for rows in set {
+        let these = Cond::Lookup {
+            field: rows.pk.to_owned(),
+            op: Lookup::In,
+            value: Value::Array(rows.keys),
+        };
+        // a row the same delete removed too (a chain of SET_NULL inside the deleted rows) is gone:
+        // only the rows still there are checked
+        let n = visited(models, rows.label, Count { store, filter: these.clone() })
+            .ok_or_else(|| not_allowed(root))?
+            .await?;
+        let within = Cond::And(vec![rows.rule, these]);
+        let kept = visited(
+            models,
+            rows.label,
+            Count {
+                store,
+                filter: within,
+            },
+        )
+        .ok_or_else(|| not_allowed(root))?
+        .await?;
+        if kept != n {
+            return Err(not_allowed(root));
         }
     }
     Ok(())
@@ -877,7 +931,10 @@ impl<M: BridgeModel, D: Dispatch> AtomicUnit for DeleteWhereUnit<'_, M, D> {
                 .iter()
                 .map(|r| key_of::<M>(&r.pk()))
                 .collect::<Result<Vec<_>, _>>()?;
-            within_cascade(store, self.models, &self.cascade, M::LABEL, keys).await?;
+            let set = within_cascade(store, self.models, &self.cascade, M::LABEL, keys).await?;
+            let deleted = store.delete_where(self.query).await?;
+            still_within(store, self.models, M::LABEL, set).await?;
+            return Ok(readable(deleted, &self.cascade));
         }
         // a sliced query: the store refuses it, with Django's message
         let deleted = store.delete_where(self.query).await?;

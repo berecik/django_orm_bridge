@@ -555,6 +555,8 @@ def _model(model, connection, labels, migrated, secret_columns_) -> dict:
         "shared": is_shared_model(model),
         "table": meta.db_table,
         "managed": meta.managed,
+        # a many-to-many's link table that Django created (not an explicit `through=` model)
+        "auto_created": bool(meta.auto_created),
         "pk": meta.pk.attname,
         "fields": [{**_field(f, connection, f"{meta.label}.{f.name}", f.name in secrets),
                     # the smoke test's sample of ORM_BRIDGE['SAMPLES'], None for the invented one

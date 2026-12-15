@@ -222,8 +222,46 @@ async fn the_policy_on_the_database() {
     // the answer counts the models the caller may read: not the products, not the links
     assert_eq!(deleted, django_orm_bridge::Deleted::from_counts([("shop.Shop".to_owned(), 1)]));
     assert_eq!(store.count(products_of(theirs)).await.unwrap(), 0);
+
+    // a SET_NULL that moves a row out of the caller's update rule is refused and rolled back: a
+    // category's children get their parent set to NULL by its delete
+    use django_models::shop::category;
+    let parent = store
+        .list(Query::<category::Model>::all().filter(category::fields::PARENT_ID.isnull(false)).unwrap())
+        .await
+        .unwrap()[0]
+        .parent_id
+        .clone()
+        .expect("a child category");
+    let children = || Query::<category::Model>::all().filter(category::fields::PARENT_ID.exact(parent.as_str())).unwrap();
+    let held = store.count(children()).await.unwrap();
+    let categories = Policy::<()>::deny_all()
+        .delete::<category::Model, _>(|_| Some(Q::all()))
+        .update::<category::Model, _>(|_| Some(category::fields::PARENT_ID.isnull(false)));
+    let deleted = through(&store, &categories, (), async |r| r.delete::<category::Model>(parent.clone()).await).await;
+    assert_eq!(deleted, Err(StoreError::Refused("shop.Category: not allowed".into())));
+    assert!(store.get::<category::Model>(parent.clone()).await.unwrap().is_some());
+    assert_eq!(store.count(children()).await.unwrap(), held);
+
+    // an explicit model pointing with CASCADE (a membership) needs its delete rule; the link rows
+    // of a many-to-many Django made (a club's fans) follow the club
+    use django_models::shapes::{club, membership};
+    let memberships = store.list(Query::<membership::Model>::all()).await.unwrap();
+    if let Some(member) = memberships.first() {
+        let of_club = || Query::<membership::Model>::all().filter(membership::fields::CLUB_ID.exact(member.club_id)).unwrap();
+        let held = store.count(of_club()).await.unwrap();
+        let clubs = || Policy::<()>::deny_all().delete::<club::Model, _>(|_| Some(Q::all()));
+        let deleted = through(&store, &clubs(), (), async |r| r.delete::<club::Model>(member.club_id).await).await;
+        assert_eq!(deleted, Err(StoreError::Refused("shapes.Club: not allowed".into())));
+        assert_eq!(store.count(of_club()).await.unwrap(), held);
+        let with_members = clubs().delete::<membership::Model, _>(|_| Some(Q::all()));
+        through(&store, &with_members, (), async |r| r.delete::<club::Model>(member.club_id).await).await.unwrap();
+        assert_eq!(store.count(of_club()).await.unwrap(), 0);
+    } else {
+        panic!("the rows have a membership");
+    }
     store.rollback().await.unwrap();
-    println!("remote policy: the via oracle, a moved row on both stores, an unnamed member, a cascade");
+    println!("remote policy: the via oracle, a moved row on both stores, an unnamed member, cascades");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -196,3 +196,199 @@ async fn delete_where_follows_the_same_rules() {
     );
     assert_eq!(store.count(tea()).await.unwrap(), 0);
 }
+
+/// Review: a SET_NULL that moves a row out of the caller's narrowing is refused and undone.
+#[tokio::test]
+async fn a_set_null_that_leaves_the_update_rule_is_undone() {
+    const REVIEW_BOOK: Field<Review, Option<i64>> = Field::new("book_id");
+    let store = Arc::new(library::store());
+    let before = rows(&store).await;
+    // reviews may be updated while they point to a book: the delete would null book 1's review
+    let policy = Policy::deny_all()
+        .delete::<Book, _>(|_| all())
+        .delete::<Note, _>(|_| all())
+        .update::<Review, _>(|_| Some(REVIEW_BOOK.isnull(false)));
+    let remote = client(store.clone(), policy).await;
+    assert_eq!(
+        remote.delete::<Book>(1).await.unwrap_err(),
+        refused("library.Book")
+    );
+    assert_eq!(rows(&store).await, before);
+}
+
+// --- an explicit through model --------------------------------------------------------------------
+
+mod clubs {
+    use django_orm_bridge::{
+        BridgeModel, DefaultOrdering, FieldKind, FieldMeta, OnDelete, RelationKind, RelationMeta,
+        Through,
+    };
+    use serde_json::{Map, Value};
+
+    const INT: FieldKind = FieldKind::Int { bits: 64 };
+
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct Club {
+        pub id: i64,
+    }
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct Person {
+        pub id: i64,
+    }
+    /// An explicit through model: a membership with a role of its own.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    pub struct Membership {
+        pub id: i64,
+        pub club_id: i64,
+        pub person_id: i64,
+        pub role: String,
+    }
+
+    const CLUB_FIELDS: &[FieldMeta] = &[FieldMeta::new("id", "id", INT, false)];
+    const PERSON_FIELDS: &[FieldMeta] = &[FieldMeta::new("id", "id", INT, false)];
+    const MEMBERSHIP_FIELDS: &[FieldMeta] = &[
+        FieldMeta::new("id", "id", INT, false),
+        FieldMeta::new("club_id", "club_id", INT, false),
+        FieldMeta::new("person_id", "person_id", INT, false),
+        FieldMeta::new("role", "role", FieldKind::Text, false),
+    ];
+
+    macro_rules! model {
+        ($name:ident, $label:literal, $fields:expr, $relations:expr) => {
+            impl BridgeModel for $name {
+                type Pk = i64;
+                type New = Map<String, Value>;
+                type Changes = Map<String, Value>;
+                const LABEL: &'static str = $label;
+                const TABLE: &'static str = $label;
+                const PK: &'static str = "id";
+                const FIELDS: &'static [FieldMeta] = $fields;
+                const RELATIONS: &'static [RelationMeta] = $relations;
+                const ORDERING: DefaultOrdering = DefaultOrdering::Keys(&[]);
+                fn pk(&self) -> i64 {
+                    self.id
+                }
+            }
+        };
+    }
+
+    model!(
+        Club,
+        "clubs.Club",
+        CLUB_FIELDS,
+        &[RelationMeta::new(
+            "members",
+            RelationKind::ManyToMany,
+            "clubs.Person",
+            PERSON_FIELDS
+        )
+        .on("id", "id", "id", "id")
+        .through(Through::new(
+            "clubs.Membership",
+            "clubs_membership",
+            ("club_id", "club_id"),
+            ("person_id", "person_id")
+        ))]
+    );
+    model!(Person, "clubs.Person", PERSON_FIELDS, &[]);
+    model!(
+        Membership,
+        "clubs.Membership",
+        MEMBERSHIP_FIELDS,
+        &[
+            RelationMeta::new("club", RelationKind::ForeignKey, "clubs.Club", CLUB_FIELDS)
+                .on("club_id", "club_id", "id", "id")
+                .on_delete(OnDelete::Cascade),
+            RelationMeta::new(
+                "person",
+                RelationKind::ForeignKey,
+                "clubs.Person",
+                PERSON_FIELDS
+            )
+            .on("person_id", "person_id", "id", "id")
+            .on_delete(OnDelete::Cascade),
+        ]
+    );
+
+    pub static REGISTRY: &[django_orm_bridge::ModelMeta] =
+        &[Club::META, Person::META, Membership::META];
+}
+
+struct Clubs;
+
+static CLUB_MODELS: std::sync::LazyLock<Vec<&'static ModelMeta>> =
+    std::sync::LazyLock::new(|| clubs::REGISTRY.iter().collect());
+
+impl Dispatch for Clubs {
+    fn visit<V: ModelVisitor>(&self, label: &str, visitor: V) -> Result<V::Output, V> {
+        Ok(match label {
+            "clubs.Club" => visitor.visit::<clubs::Club>(),
+            "clubs.Person" => visitor.visit::<clubs::Person>(),
+            "clubs.Membership" => visitor.visit::<clubs::Membership>(),
+            _ => return Err(visitor),
+        })
+    }
+    fn schema(&self) -> &'static str {
+        "clubs"
+    }
+    fn model(&self, label: &str) -> Option<&'static ModelMeta> {
+        clubs::REGISTRY.iter().find(|m| m.label == label)
+    }
+    fn models(&self) -> &'static [&'static ModelMeta] {
+        &CLUB_MODELS
+    }
+}
+
+/// Review: only an auto-created link table follows its rows without a rule; an explicit through
+/// model (a membership with a role) needs the caller's delete rule like any CASCADE child.
+#[tokio::test]
+async fn an_explicit_through_model_needs_its_delete_rule() {
+    let store = Arc::new(MemoryStore::new(clubs::REGISTRY));
+    store
+        .load_json("clubs.Club", [serde_json::json!({"id": 1})])
+        .unwrap();
+    store
+        .load_json("clubs.Person", [serde_json::json!({"id": 1})])
+        .unwrap();
+    store
+        .load_json(
+            "clubs.Membership",
+            [serde_json::json!({"id": 1, "club_id": 1, "person_id": 1, "role": "chair"})],
+        )
+        .unwrap();
+    store.mark_all_complete().unwrap();
+    let connect = |policy: Policy<()>| {
+        let store = store.clone();
+        async move {
+            let (near, far) = loopback();
+            tokio::spawn(async move {
+                serve(far, &*store, &Clubs, &policy, (), Limits::default()).await
+            });
+            let (remote, driver) = RemoteStore::connect(near, "clubs").await.unwrap();
+            tokio::spawn(driver);
+            remote
+        }
+    };
+    let clubs_only = || Policy::deny_all().delete::<clubs::Club, _>(|_| all());
+    let remote = connect(clubs_only()).await;
+    assert_eq!(
+        remote.delete::<clubs::Club>(1).await.unwrap_err(),
+        refused("clubs.Club")
+    );
+    assert_eq!(
+        store
+            .count(Query::<clubs::Membership>::all())
+            .await
+            .unwrap(),
+        1
+    );
+    let remote = connect(clubs_only().delete::<clubs::Membership, _>(|_| all())).await;
+    assert_eq!(remote.delete::<clubs::Club>(1).await.unwrap().total, 0); // nothing readable
+    assert_eq!(
+        store
+            .count(Query::<clubs::Membership>::all())
+            .await
+            .unwrap(),
+        0
+    );
+}

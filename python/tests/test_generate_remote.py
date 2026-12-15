@@ -121,3 +121,15 @@ def test_a_crate_of_0_4_regenerated_by_0_5_stops_with_our_message(tmp_path):
             "Cargo.toml (see docs/upgrading.md, Upgrading from 0.4)")):
         call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path))
     assert "remote_module" not in (tmp_path / "src/lib.rs").read_text()   # nothing written
+
+
+def test_a_link_table_django_created_is_marked(crate):
+    """A remote delete lets the rows of a link table Django created follow the rows they link;
+    an explicit through model needs its own rule: the metadata says which is which."""
+    from django_orm_bridge.export import describe
+
+    desc = describe()
+    assert next(m for m in desc["models"] if m["name"] == "Shop_categories")["auto_created"] is True
+    assert next(m for m in desc["models"] if (m["app"], m["name"]) == ("shop", "Shop"))["auto_created"] is False
+    shop = (crate / "src/generated/shop/shop.rs").read_text()
+    assert re.search(r'Through::new\(\s*"shop\.Shop_categories",[^;]*?\)\s*\.auto_created\(\)', shop), shop

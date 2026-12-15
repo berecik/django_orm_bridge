@@ -172,7 +172,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert (f"parity: {len(database)} of them use the database, each answered by SeaOrmStore, by MemoryStore and "
             "by RemoteStore") in result.stdout, result.stdout
     assert result.stdout.count(f"parity: compared {len(entries)} values, skipped 0 where Python raised") == 2
-    assert "remote policy: the via oracle, a moved row on both stores, an unnamed member, a cascade" in result.stdout
+    assert "remote policy: the via oracle, a moved row on both stores, an unnamed member, cascades" in result.stdout
     assert re.search(r"deny all: \d+ operations refused on \d+ models", result.stdout), result.stdout
 
     # then everything, against the database (the parity file of the pure members: the others ran above)

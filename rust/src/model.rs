@@ -333,6 +333,9 @@ pub struct Through {
     pub target_field: &'static str,
     /// The through table's column pointing to the target.
     pub target_column: &'static str,
+    /// Whether Django created the through model (`through._meta.auto_created`): a bare link table,
+    /// whose rows follow the rows they link. An explicit `through=` model is a model of its own.
+    pub auto_created: bool,
 }
 
 // The metadata structs are `#[non_exhaustive]`, so a later version may add to them: generated
@@ -455,7 +458,14 @@ impl Through {
             source_column: source.1,
             target_field: target.0,
             target_column: target.1,
+            auto_created: false,
         }
+    }
+
+    /// The same through model, created by Django (a bare link table).
+    pub const fn auto_created(mut self) -> Through {
+        self.auto_created = true;
+        self
     }
 }
 

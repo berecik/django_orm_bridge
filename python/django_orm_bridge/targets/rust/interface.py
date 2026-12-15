@@ -116,7 +116,10 @@ def _through(through_entity, source: dict, target: dict) -> dict:
     target_f = _field_by_column(through_entity, target["column"])
     return {"label": through_entity.label, "table": through_entity.desc["table"],
             "source_field": source_f["name"], "source_column": source_f["column"],
-            "target_field": target_f["name"], "target_column": target_f["column"]}
+            "target_field": target_f["name"], "target_column": target_f["column"],
+            # a description without the key (before 0.5): not created by Django, so its rows
+            # need a delete rule of their own in a remote delete (the safe side)
+            "auto_created": bool(through_entity.desc.get("auto_created", False))}
 
 
 def relations(entity, entities) -> list[dict]:
@@ -196,6 +199,8 @@ def _relation_meta(rel: dict, entities) -> str:
             _string(t["label"]), _string(t["table"]),
             f"({_string(t['source_field'])}, {_string(t['source_column'])})",
             f"({_string(t['target_field'])}, {_string(t['target_column'])})"], indent + "        ", "")
+        if t.get("auto_created"):
+            through += f"\n{indent}        .auto_created()"
         lines.append(f"{indent}    .through(\n{through},\n{indent}    )")
     return "\n".join(lines) + ","
 

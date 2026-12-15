@@ -34,9 +34,11 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
   over `max_rows` refused, a message over 1 MiB closing the connection with the reason
   (`{"closing": ...}`, which `RemoteStore` reports). A delete (and `delete_where`) checks, in the
   same atomic unit and before it deletes, every row its `on_delete` rules reach (CASCADE: within
-  that model's delete rule; SET_NULL/SET_DEFAULT: its update rule, the field not fixed; the link
-  rows of a many-to-many follow): one row outside refuses the whole request with the standard
-  text; the answer counts only the models the caller may read. `Policy::allow_all` (tests, trusted
+  that model's delete rule; SET_NULL/SET_DEFAULT: its update rule before and after, the field not
+  fixed; the link rows of a many-to-many table Django created follow, unless the policy names
+  that table; an explicit `through=` model is a model like any other): one row outside refuses
+  the whole request with the standard text, nothing changed; the answer counts only the models
+  the caller may read. `Through::auto_created` (`"auto_created"` in the description). `Policy::allow_all` (tests, trusted
   callers).
   `Dispatch` is now implemented by `visit` (a `ModelVisitor` gets the model's type) and lists
   `models()`;

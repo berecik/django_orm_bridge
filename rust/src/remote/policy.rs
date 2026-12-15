@@ -255,6 +255,11 @@ impl Cascade {
             .is_some_and(|r| r.fixed.contains(&field))
     }
 
+    /// Whether the policy has any rule on `label` (then its link rows need its delete rule too).
+    pub fn named(&self, label: &str) -> bool {
+        self.models.contains_key(label)
+    }
+
     /// Whether the caller may read `label`.
     pub fn readable(&self, label: &str) -> bool {
         self.models.get(label).is_some_and(|r| r.read)
