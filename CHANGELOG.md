@@ -66,6 +66,19 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
 - `generate` warns on stderr about the custom file of each model no longer exported (it was a
   `kept: ... (its model is gone)` line on stdout); the file is still kept.
 
+### Hardened (review of `serve`)
+- `serve` keeps driving the requests in flight while an answer waits for the peer, reads no more
+  at `Limits::in_flight` (requests running plus answers not taken), and closes a peer that takes
+  no answer within `Limits::send_timeout` (30 s); when a connection ends, its requests still
+  running are cancelled at their next store call and their units rolled back: no transaction
+  stays open because of a peer.
+- A write's answer shows the row only within the caller's read rule, checked in the write's own
+  unit (`{"row":null}` otherwise; `RemoteStore` gives `NotCached`); `update_where` and deletes
+  count only rows the caller may read. `delete_where` deletes the keys it checked.
+- `MemoryStore::atomic` journals its writes (undone on failure, panic or drop); every write takes
+  the units' gate; a nested unit is a savepoint, as on `SeaOrmStore`. Its RESTRICT refusal names
+  no row key.
+
 ### Documented
 - The description's `"sample"` ([docs/generated-tests.md](docs/generated-tests.md)); a many-to-many
   left out by `EXCLUDE_FIELDS` keeps its link rows on a delete through the crate
