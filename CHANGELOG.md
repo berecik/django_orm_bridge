@@ -34,6 +34,9 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
   column without a relation accessor; a many-to-many or reverse relation is left out; `explain`
   says so, the description lists `"left_out"`, and `ensure_schema` checks only the exported apps.
   `auth.User` no longer needs `Group`, `Permission` and `ContentType`.
+- **Typed expression values**: `QuerySet::expression_values(handle)` and
+  `Expression::values(&store, pks)` return `Vec<(Pk, T)>`, `T` the handle's Rust type
+  (`Store::expression_values` stays).
 - The description marks a model `"shared": true` (additive: format 2 stays; an older description
   reads as `false`); `explain --format json` has `"shared"`.
 
