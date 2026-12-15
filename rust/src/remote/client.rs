@@ -59,6 +59,9 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 ///   from the server has no secret (`None`, "not read"), and `save` of such a row is sent
 ///   without it, so the server keeps the stored one.
 ///
+/// It does not limit its own requests in flight: a server's limit (`serve`, 32 at once by default)
+/// holds the rest back by not reading them (back-pressure); a call then waits, within its timeout.
+///
 /// A query is sent in its canonical JSON form ([`Query::canonical`]) after [`Query::check`].
 /// Cloning the store gives another handle on the same connection.
 pub struct RemoteStore {
