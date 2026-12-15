@@ -71,6 +71,21 @@ mod geography_spike {
 
 use geo_spike::{ActiveModel, Entity};
 
+/// `create extension if not exists postgis`, as the tests of this binary run it at once on a
+/// database without PostGIS: the one that loses the race gets a unique violation (23505) on
+/// `pg_extension` because the other has just created it, which is what it asked for.
+async fn with_postgis(db: &sea_orm::DatabaseConnection) -> Result<(), sea_orm::DbErr> {
+    match db
+        .execute_unprepared("create extension if not exists postgis")
+        .await
+    {
+        Err(sea_orm::DbErr::Exec(sea_orm::RuntimeErr::SqlxError(
+            sea_orm::sqlx::Error::Database(e),
+        ))) if e.code().as_deref() == Some("23505") => Ok(()),
+        other => other.map(|_| ()),
+    }
+}
+
 fn database_url() -> String {
     std::env::var("BRIDGE_DATABASE_URL")
         .unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1:5444/bridge".to_owned())
@@ -79,9 +94,9 @@ fn database_url() -> String {
 #[tokio::test]
 async fn point_round_trips_through_seaorm() -> Result<(), Box<dyn std::error::Error>> {
     let db = Database::connect(database_url()).await?;
+    with_postgis(&db).await?;
     db.execute_unprepared(
-        "create extension if not exists postgis;
-         drop table if exists geo_spike;
+        "drop table if exists geo_spike;
          create table geo_spike (
              id bigserial primary key,
              location geometry(Point, 4326) not null,
@@ -119,9 +134,9 @@ async fn geography_round_trips_through_seaorm() -> Result<(), Box<dyn std::error
     use geography_spike::{ActiveModel, Entity};
 
     let db = Database::connect(database_url()).await?;
+    with_postgis(&db).await?;
     db.execute_unprepared(
-        "create extension if not exists postgis;
-         drop table if exists geography_spike;
+        "drop table if exists geography_spike;
          create table geography_spike (
              id bigserial primary key,
              location geography(Point, 4326) not null,
