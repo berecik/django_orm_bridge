@@ -159,10 +159,15 @@ fn backend(error: impl std::fmt::Display) -> StoreError {
     StoreError::Backend(error.to_string())
 }
 
+/// A JSON value of the store that does not read: the kind found, never the value.
+fn json(error: serde_json::Error) -> StoreError {
+    crate::store::json_error("MemoryStore", &error)
+}
+
 /// A value in the JSON form the store holds rows in: secret fields included, as the rows are
 /// this process's ([`crate::secret::with_secrets`]).
 fn held_json<T: serde::Serialize>(value: &T) -> Result<Value, StoreError> {
-    crate::secret::with_secrets(|| serde_json::to_value(value)).map_err(backend)
+    crate::secret::with_secrets(|| serde_json::to_value(value)).map_err(json)
 }
 
 /// A row loaded from JSON without its secret fields (as `parity --rows` writes it): each is
@@ -240,8 +245,13 @@ fn check_row(meta: &ModelMeta, index: usize, row: Value) -> Result<Row, StoreErr
             crate::query::value_fits(field.kind, value)
         };
         if !fits {
+            let shown = if field.secret {
+                "<secret>".to_owned()
+            } else {
+                value.to_string()
+            };
             return Err(refused(format!(
-                "{label}: row {index}, field {}: {value} is not a value of kind {}{}",
+                "{label}: row {index}, field {}: {shown} is not a value of kind {}{}",
                 field.name,
                 field.kind,
                 if field.nullable { " or null" } else { "" }
@@ -340,7 +350,7 @@ impl MemoryStore {
     ) -> Result<(), StoreError> {
         let values: Result<Vec<(Value, Value)>, StoreError> = values
             .into_iter()
-            .map(|(pk, v)| Ok((serde_json::to_value(pk).map_err(backend)?, v)))
+            .map(|(pk, v)| Ok((serde_json::to_value(pk).map_err(json)?, v)))
             .collect();
         self.load_expression_json(M::LABEL, name, values?)
     }
@@ -501,7 +511,7 @@ impl MemoryStore {
 }
 
 fn typed<M: BridgeModel>(row: Row) -> Result<M, StoreError> {
-    serde_json::from_value(Value::Object(row)).map_err(|e| backend(format!("{}: {e}", M::LABEL)))
+    serde_json::from_value(Value::Object(row)).map_err(|e| crate::store::json_error(M::LABEL, &e))
 }
 
 /// A sort key: NULL after every value (ascending), then the value by its kind; values of kinds
@@ -792,7 +802,7 @@ impl Ctx<'_> {
         };
         let found = sortable(kind, &value).ok_or_else(|| {
             backend(format!(
-                "{}: {value} is not a value of kind {kind} to order by",
+                "{}: a value is not of kind {kind} to order by (the value is left out)",
                 self.label
             ))
         })?;
@@ -802,7 +812,7 @@ impl Ctx<'_> {
 
 /// The great-circle distance in metres between a stored point and a point.
 fn distance(stored: &Value, point: &Geometry) -> Result<f64, StoreError> {
-    let stored: Geometry = serde_json::from_value(stored.clone()).map_err(backend)?;
+    let stored: Geometry = serde_json::from_value(stored.clone()).map_err(json)?;
     let (Some(x1), Some(y1), Some(x2), Some(y2)) = (stored.x(), stored.y(), point.x(), point.y())
     else {
         return Err(refused(
@@ -946,8 +956,7 @@ fn lookup(kind: FieldKind, op: Op, actual: &Value, wanted: &Value) -> Result<boo
             _ => false,
         },
         Op::Dwithin | Op::DistanceLte => {
-            let point: Geometry =
-                serde_json::from_value(wanted["point"].clone()).map_err(backend)?;
+            let point: Geometry = serde_json::from_value(wanted["point"].clone()).map_err(json)?;
             let metres = wanted["metres"].as_f64().unwrap_or(-1.0);
             distance(actual, &point)? <= metres
         }
@@ -1054,7 +1063,7 @@ impl MemoryStore {
                                 .map(|k| (model.label, k, rel.field, Value::Null)),
                         ),
                         OnDelete::SetDefault(Some(json)) => {
-                            let value: Value = serde_json::from_str(json).map_err(backend)?;
+                            let value: Value = serde_json::from_str(json).map_err(self::json)?;
                             plan.updates.extend(
                                 their
                                     .into_iter()
@@ -1142,7 +1151,7 @@ impl MemoryStore {
     fn pk_key<M: BridgeModel>(pk: &M::Pk) -> Result<String, StoreError> {
         Ok(key_of(
             kind_of(M::FIELDS, M::PK),
-            &serde_json::to_value(pk).map_err(backend)?,
+            &serde_json::to_value(pk).map_err(json)?,
         ))
     }
 
@@ -1256,7 +1265,7 @@ impl Store for MemoryStore {
     /// and a new row with one is refused ([`crate::secret`]).
     async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
         let key = Self::pk_key::<M>(&row.pk())?;
-        let withheld = crate::secret::withheld(&row).map_err(backend)?;
+        let withheld = crate::secret::withheld(&row).map_err(json)?;
         let mut json = held_json(&row)?;
         if !withheld.is_empty() {
             let state = self.read()?;

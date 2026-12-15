@@ -324,7 +324,44 @@ pub fn db_error(error: DbErr) -> StoreError {
     match error.sql_err() {
         Some(SqlErr::UniqueConstraintViolation(message)) => StoreError::Conflict(message),
         Some(SqlErr::ForeignKeyConstraintViolation(message)) => StoreError::ForeignKey(message),
-        _ => StoreError::Backend(error.to_string()),
+        _ => StoreError::Backend(database_message(&error)),
+    }
+}
+
+/// The text of a database failure, without the values the database quoted: a data error
+/// (SQLSTATE class 22, `invalid input syntax for type integer: "..."`) and a column that did not
+/// decode carry their code or position only; any other error keeps the database's message (which
+/// names tables, columns and constraints) with its SQLSTATE. SQL text and parameters are never in
+/// a `DbErr`'s message.
+fn database_message(error: &DbErr) -> String {
+    use sea_orm::{RuntimeErr, sqlx};
+    let sqlx_error = match error {
+        DbErr::Conn(RuntimeErr::SqlxError(e))
+        | DbErr::Exec(RuntimeErr::SqlxError(e))
+        | DbErr::Query(RuntimeErr::SqlxError(e)) => Some(e),
+        DbErr::Json(_) => return "a JSON value did not read (the value is left out)".to_owned(),
+        _ => None,
+    };
+    match sqlx_error {
+        Some(sqlx::Error::Database(db)) => {
+            let code = db.code().map(|c| c.into_owned()).unwrap_or_default();
+            let mut text = if code.starts_with("22") {
+                format!(
+                    "database error {code}: a data error (the database's message, which quotes the value, is left out)"
+                )
+            } else {
+                format!("database error {code}: {}", db.message())
+            };
+            if let Some(constraint) = db.constraint() {
+                text.push_str(&format!(" (constraint {constraint})"));
+            }
+            text
+        }
+        Some(sqlx::Error::ColumnDecode { index, .. }) => {
+            format!("the column {index} did not decode (its value is left out)")
+        }
+        Some(sqlx::Error::Decode(_)) => "a value did not decode (it is left out)".to_owned(),
+        _ => error.to_string(),
     }
 }
 

@@ -82,7 +82,8 @@ the model, leaving out what is not given.
 
 ## Errors
 
-`StoreError`: `DoesNotExist`, `MultipleObjectsReturned`, `Backend`, `Conflict` (a unique
+`StoreError`: `DoesNotExist`, `MultipleObjectsReturned`, `Backend` (the store's own failure;
+what it carries is in [stores.md](stores.md#what-storeerrorbackend-carries)), `Conflict` (a unique
 constraint, the key included: a conflict, not a failure), `ForeignKey` (a key pointing to no
 row; with Django's deferred keys, at commit), `Refused` (a protected row, a write the store
 cannot apply, a key change), `NotCached` (an `@expression` value, or every row of a model, that

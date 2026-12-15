@@ -1471,7 +1471,8 @@ the model, leaving out what is not given.
 
 ## Errors
 
-`StoreError`: `DoesNotExist`, `MultipleObjectsReturned`, `Backend`, `Conflict` (a unique
+`StoreError`: `DoesNotExist`, `MultipleObjectsReturned`, `Backend` (the store's own failure;
+what it carries is in [stores.md](stores.md#what-storeerrorbackend-carries)), `Conflict` (a unique
 constraint, the key included: a conflict, not a failure), `ForeignKey` (a key pointing to no
 row; with Django's deferred keys, at commit), `Refused` (a protected row, a write the store
 cannot apply, a key change), `NotCached` (an `@expression` value, or every row of a model, that
@@ -1610,6 +1611,26 @@ key `StoreError::ForeignKey` (Django's keys are deferred: in a transaction, at i
 generated model implements `SeaOrmModel` (its entity, `New`/`Changes` as active models, its
 write-time values, its members' SQL, its delete), which `BridgeModel::SEA_ORM` makes reachable from
 code that knows only `M: BridgeModel`.
+
+## What `StoreError::Backend` carries
+
+`Backend` is the store's own failure, as text for a log. **It never carries a SQL parameter, a row
+value or a secret** (a value a log would leak): each store writes it so.
+
+- **`SeaOrmStore`**: `database error <SQLSTATE>: <the database's message>` (PostgreSQL's primary
+  message names tables, columns and constraints, not values; its detail, which quotes the row, is
+  never read) and ` (constraint <name>)` when there is one. A data error (SQLSTATE class 22,
+  `invalid input syntax for type integer: "..."`) quotes the value it refused, so only its code
+  goes in. A column that did not decode gives its position, a JSON value that did not read
+  nothing of the value. Connection and pool failures keep SeaORM's text (no values in it). SQL text
+  is never part of it. A unique violation is `Conflict` and a foreign key `ForeignKey`, each with
+  the database's primary message.
+- **`MemoryStore`**: a poisoned lock, or a JSON value of its rows that does not read as the model:
+  `<label>: invalid type: string, expected i64` (the kind of value found, never the value; a
+  type's own message, which may echo its input, is replaced). A refused load (`Refused`) names the
+  row's index and field, and writes `<secret>` for a secret field's value.
+- **The typed helpers** (`values_list`, `Expression::values`) name the model and the field or
+  member, never the value.
 
 ## Known limits
 

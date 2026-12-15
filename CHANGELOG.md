@@ -40,6 +40,12 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
 - The description marks a model `"shared": true` (additive: format 2 stays; an older description
   reads as `false`); `explain --format json` has `"shared"`.
 
+### Fixed
+- `StoreError::Backend` no longer carries values: `SeaOrmStore` leaves out the message of a data
+  error (SQLSTATE class 22, which quotes the refused parameter) and of a column that did not
+  decode; `MemoryStore` and the typed helpers name the kind of a JSON value that does not read,
+  never the value ([docs/stores.md](docs/stores.md#what-storeerrorbackend-carries)).
+
 ### Changed (breaking for 0.3)
 - `auth.User.password` (and every user model's) is secret by default: `Option<String>` in Rust,
   not in the JSON form ([docs/upgrading.md](docs/upgrading.md)).

@@ -207,9 +207,10 @@ impl<'s, M: BridgeModel, S: Store> QuerySet<'s, M, S> {
             .map(|row| {
                 // the rows are this process's: a secret field's values too
                 let mut json = crate::secret::with_secrets(|| serde_json::to_value(row))
-                    .map_err(|e| StoreError::Backend(e.to_string()))?;
-                serde_json::from_value(json[field.name].take())
-                    .map_err(|e| StoreError::Backend(e.to_string()))
+                    .map_err(|e| crate::store::json_error(M::LABEL, &e))?;
+                serde_json::from_value(json[field.name].take()).map_err(|e| {
+                    crate::store::json_error(&format!("{}.{}", M::LABEL, field.name), &e)
+                })
             })
             .collect()
     }
