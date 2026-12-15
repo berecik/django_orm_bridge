@@ -47,6 +47,8 @@ ORM_BRIDGE = {
     # the generated smoke test: a field's sample value, and models it leaves out (generated-tests.md)
     "SAMPLES": {"accounts.AuthToken.ttl_seconds": 3600},
     "SMOKE_SKIP": ["accounts.Session"],
+    # manager classes the project declares plain: their querysets return every row (decorators.md)
+    "PLAIN_MANAGERS": ["accounts.managers.WithHelpers"],
     # per target, a field class (dotted path) -> its Rust type (one that builds without SeaORM),
     # SeaORM column attributes and a sample value, and optionally "serde_with", a module for
     # #[serde(with = ...)]. The key "seaorm" (0.1's) is read until 0.4: use "rust"
@@ -88,6 +90,18 @@ left-out nullable key to NULL and does not insert a model whose left-out key is 
 comment says so). An entry that is not a relation stops (`ORM_BRIDGE['EXCLUDE_FIELDS'] names
 '<entry>', which is not a relation of an installed model`). Proxy models are not exported (a relation to a proxy
 points to its concrete model); unmanaged ones are.
+
+**Plain managers.** A `@shared` member reads a related model through its default (or base)
+manager, as Django does, and the stores have every row: the generator accepts only managers known
+to return every row ([decorators.md](decorators.md#shared-on-a-sharedmodel-members-that-use-the-database)).
+`ORM_BRIDGE["PLAIN_MANAGERS"]` lists manager classes by dotted path that the project declares plain;
+an entry that does not import, or is not a manager class, stops (`ORM_BRIDGE['PLAIN_MANAGERS'] names
+'<entry>', which does not import: ...` / `which is not a manager class`). `explain <app.Model>` shows
+a model's manager and its verdict.
+
+> **Warning.** A manager declared plain that leaves rows out (by site, by tenant, by a `deleted`
+> flag) makes the Rust members answer differently from Django: they count, list and filter every
+> row. Declare only a manager whose querysets return every row.
 
 ## Secret fields
 

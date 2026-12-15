@@ -171,10 +171,16 @@ does not: order totally (end with a unique key, `order_by("price", "id")`) where
 row its base manager; a relation to a model whose manager is a custom one (one that leaves rows
 out) is refused, as `Model.objects` with a custom manager is (`self.<relation> reads <app.Model>
 through its default manager <Manager>, a custom manager whose rows Rust does not know
-(<Class>.<method>): use <Model>.shared.filter(...)`). A manager is plain when neither its class nor
-the QuerySet class it builds (`from_queryset`, `as_manager`) overrides `get_queryset` or a method
-of the shared interface (`all`, `filter`, `count`...); a method of its own that changes nothing
-the interface reads is fine. `<Model>.shared` is always every row.
+(<Class>.<name>): use <Model>.shared.filter(...), or declare the manager in
+ORM_BRIDGE['PLAIN_MANAGERS'] if it returns every row`). A manager is plain only when that is known:
+Django's own classes from an allowlist (`Manager`, `BaseManager`, `QuerySet` and their bases,
+`UserManager`, `BaseUserManager`; anything else of Django, such as `CurrentSiteManager`, is not),
+and a class of the project or of another package, in the manager's or its QuerySet class's
+ancestry, only when it defines nothing a plain one has: no name of Django's `Manager` or `QuerySet`
+(`get_queryset`, `all`, `filter`, `_clone`, ...), no `__init__`, `__new__`, `__getattr__`, no
+`_iterable_class`; methods and attributes of its own and `use_in_migrations` are fine. A manager
+the tool cannot know is plain is the project's to declare: `ORM_BRIDGE["PLAIN_MANAGERS"]`
+([types-and-settings.md](types-and-settings.md)). `<Model>.shared` is always every row.
 
 **Values.** `filter(shop=self)` and `shop__in=[self]` compare with the row's key, as Django does,
 where the relation leads to the member's model (or a parent of it); elsewhere (`title=self`,

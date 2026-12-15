@@ -3,6 +3,10 @@
 Where Rust does not do what Django does, or refuses what Django accepts. Everything not listed
 here is meant to give Django's answer; a difference not listed is a bug.
 
+**Known limits.** A foreign key to the parent of a multi-table inheritance stops `generate`
+(`<app.Child>: no field id to point a relation at`): the child inherits the reverse relation, whose
+target field is the parent's key.
+
 - Signals and model validation (`clean`, `full_clean`, validators) do not run for writes from Rust.
 - A secret field is `Option<T>` in Rust, `None` meaning "not read": `save()` of a row whose secret
   is `None` keeps the stored value (Django's `save()` writes every field, and has no "not read"),
