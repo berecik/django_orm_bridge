@@ -34,6 +34,10 @@ features that are off by default.
   refused.
 - `generate` warns on stderr about the custom file of each model no longer exported (it was a
   `kept: ... (its model is gone)` line on stdout); the file is still kept.
+- `MemoryStore`: every write waits while an atomic unit is open (units journal their writes
+  and undo them; before, a unit's snapshot was restored over writes made meanwhile). Its RESTRICT
+  refusal names the relation, no longer the key of the restricting row, and a member value it
+  does not hold names no row.
 
 ### Added
 - **Support crate, feature `remote`** (plain Rust, no runtime, no SQL, builds for
@@ -55,12 +59,23 @@ features that are off by default.
     `delete` rules per model as narrowing conditions of the caller's context, `expression`,
     `readonly_fields`, `set_on_insert`, `max_rows`, `allow_all` for tests and trusted callers);
     `Policy::apply`, the pure plan of a request: reads narrowed (ANDed), the target's read rule
-    inside every relation step, `@expression` members only when named. `Q::all()`;
+    inside every relation step (a rule that itself crosses a relation composes: `serve` resolves
+    the inner step to keys first), `@expression` members only when named. Fields the server
+    owns: `set_on_insert` forces its value on an insert; a read-only field (or one set on insert)
+    may be sent unchanged on an update but not changed, and only on a row the caller may read;
+    on an insert a read-only field is the store's. `Q::all()`;
   - `serve(transport, &store, &models, &policy, ctx, Limits)`: one connection. The handshake;
-    requests planned by the policy and carried out concurrently (32 at once, then
-    back-pressure); writes in one atomic unit, checked on the stored rows and undone on refusal;
-    a row outside the narrowing answered as a missing one; a `list` over `max_rows` refused; a
-    message over 1 MiB closing the connection with the reason (`{"closing": ...}`). A delete
+    requests planned by the policy and carried out concurrently (32 at once, counting the
+    answers the peer has not taken, then back-pressure; the requests already started run on
+    while an answer waits); a peer that takes no answer within `Limits::send_timeout` (30 s)
+    loses the connection; when a connection ends, its requests still running fail at their next
+    store call and their units are rolled back. Writes in one atomic unit, checked on the stored
+    rows and undone on refusal; a write's answer shows the row only when the caller may read it,
+    checked in that unit (`{"row":null}` otherwise, `NotCached` on the client), and
+    `update_where` and deletes count only rows the caller may read; a row outside the narrowing
+    answered as a missing one; a `list` over `max_rows` refused; a message over 1 MiB closing the
+    connection with the reason (`{"closing": ...}`); `Limits::on_error`, the operator's hook for
+    every error whole, before it is reduced for the wire. A delete
     checks, in the same unit and before it deletes, every row its `on_delete` rules reach
     (CASCADE: within that model's delete rule; SET_NULL/SET_DEFAULT: its update rule before and
     after, the field not fixed; the link rows of a many-to-many table Django created follow
@@ -71,8 +86,9 @@ features that are off by default.
   `WebSocket::from_stream`, WebSocket transports on tokio-tungstenite 0.30. **Feature
   `remote-web`**: `remote::web::connect`, the browser's WebSocket, on wasm32.
 - **Support crate**: `Store::atomic(unit)` and the trait `AtomicUnit`, one atomic unit of work
-  (`SeaOrmStore`: a transaction; `MemoryStore`: a snapshot restored on failure, units one at a
-  time); the default refuses, so a store of 0.4 builds unchanged.
+  (`SeaOrmStore`: a transaction; `MemoryStore`: a journal of the unit's writes, undone on
+  failure, panic or drop, every write waiting while a unit is open; a unit nested in a unit is a
+  savepoint on both); the default refuses, so a store of 0.4 builds unchanged.
 - **The generated crate**: `src/remote.rs` behind its feature `remote` (`dispatch`, `Models`,
   `SCHEMA`, `models()`); a new `Cargo.toml` has the features `remote`, `remote-tokio` and
   `remote-web`, an existing one is told the line to add. The generated parity test has a second
@@ -83,19 +99,6 @@ features that are off by default.
 - `examples/library`: a data API `server` (on `SeaOrmStore`, under a policy, the caller
   authenticated on the WebSocket upgrade) and `client` (a `RemoteStore` running the same calls,
   then writes inside and outside the policy), run by the test suite.
-
-### Hardened (review of `serve`)
-- `serve` keeps driving the requests in flight while an answer waits for the peer, reads no more
-  at `Limits::in_flight` (requests running plus answers not taken), and closes a peer that takes
-  no answer within `Limits::send_timeout` (30 s); when a connection ends, its requests still
-  running are cancelled at their next store call and their units rolled back: no transaction
-  stays open because of a peer.
-- A write's answer shows the row only within the caller's read rule, checked in the write's own
-  unit (`{"row":null}` otherwise; `RemoteStore` gives `NotCached`); `update_where` and deletes
-  count only rows the caller may read. `delete_where` deletes the keys it checked.
-- `MemoryStore::atomic` journals its writes (undone on failure, panic or drop); every write takes
-  the units' gate; a nested unit is a savepoint, as on `SeaOrmStore`. Its RESTRICT refusal names
-  no row key.
 
 ### Documented
 - [docs/remote.md](docs/remote.md): the protocol with every message's JSON (checked against the

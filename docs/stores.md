@@ -16,7 +16,7 @@ store the right connection ([differences-from-django.md](differences-from-django
 | Rows | held in memory as the [JSON form](json-form.md), loaded by you (`load_parity_rows`, `load_json`, `load`) | a PostgreSQL database Django migrated | in a service, which answers through `serve` under a `Policy` ([remote.md](remote.md)) |
 | Writes | no defaults, no `auto_now`, no foreign-key check | Django's defaults, `auto_now(_add)`, the database's constraints | the service's store's, checked by its policy on the stored rows |
 | `@expression` members | the values you load (`load_expression_values`) | their SQL | the service's, those the policy names |
-| Transactions | none; `atomic` (a snapshot restored on failure) | `store.begin()`, `commit()`, `rollback()`; `atomic` | none (`atomic` refuses); each write is one atomic unit on the service |
+| Transactions | none; `atomic` (a journal of the unit's writes, undone on failure) | `store.begin()`, `commit()`, `rollback()`; `atomic` | none (`atomic` refuses); each write is one atomic unit on the service |
 | Use it for | the browser, offline clients, caches, tests | the service | a front (browser, mobile, another process) |
 
 The same queryset code runs on all three: [`examples/library/app`](../examples/library/README.md)
@@ -42,8 +42,10 @@ stored one for `None` (`save` of a row read from JSON), and refuses to insert a 
 `MemoryStore` has no clock and no defaults: it applies none of them (a cache in front of a server
 gets those values from the server's answer). `atomic(unit)` runs an `AtomicUnit` as one unit of
 work: its writes are kept when it succeeds and undone when it fails (`SeaOrmStore`: a transaction,
-a savepoint inside one; `MemoryStore`: a snapshot restored on failure, one unit at a time, and a
-write made outside a unit while one runs is undone with it). The default refuses, so a store of
+a savepoint inside one; `MemoryStore`: a journal of the unit's writes, undone when it fails,
+panics or is dropped; units run one at a time, and every write waits while a unit is open, so an
+undo overwrites nothing). A unit nested in a unit (on the store the outer unit is given) is a
+savepoint on both stores: its failure undoes its own writes and the outer unit goes on. The default refuses, so a store of
 0.4 builds unchanged; `serve` needs it for every write. They return
 futures that are `Send` except on `wasm32` (`MaybeSend`), so code generic over `S: Store` can be
 spawned on a multi-threaded Tokio runtime and still builds for the browser; an implementation

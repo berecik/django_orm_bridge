@@ -79,11 +79,11 @@ requests in flight; the response carries it back. Responses come in any order.
 | `get` | `model`, `pk` | `{"row":<row or null>}` |
 | `list` | `model`, `query` | `{"rows":[<row>...]}` |
 | `count` | `model`, `query` | `{"count":<n>}` |
-| `insert` | `model`, `new` | `{"row":<row as stored>}` |
-| `update` | `model`, `pk`, `changes` | `{"row":<row as stored>}` |
-| `save` | `model`, `row` | `{"row":<row as stored>}` |
+| `insert` | `model`, `new` | `{"row":<row as stored>}`, or `{"row":null}`: written, but not a row the caller may read |
+| `update` | `model`, `pk`, `changes` | the same |
+| `save` | `model`, `row` | the same |
 | `delete` | `model`, `pk` | `{"deleted":{"total":<n>,"by_model":[["<label>",<n>]...]}}` |
-| `update_where` | `model`, `query`, `changes` | `{"count":<rows matched>}` |
+| `update_where` | `model`, `query`, `changes` | `{"count":<rows changed that the caller may read>}` |
 | `delete_where` | `model`, `query` | `{"deleted":...}` |
 | `expression_values` | `model`, `name`, `pks` | `{"values":[[<pk>,<value>]...]}` |
 | `subscribe` | `model`, `query` | reserved: refused in protocol 1 |
@@ -188,14 +188,28 @@ afterwards. It starts from `Policy::deny_all()`: a model, an operation, a relati
 | `.update::<M, _>(...)` | `update`, `save` of a stored row, `update_where`: the row must meet the condition before and after |
 | `.delete::<M, _>(...)` | `delete`, `delete_where`: the row must meet the condition before; for what a delete reaches, see [Deletes](#deletes-and-what-they-reach) |
 | `.expression::<M>("name")` | the `@expression` member `name` of `M` in a condition, an ordering and `expression_values`. Panics when building the policy if `M` has no such member or the member reads a secret field |
-| `.readonly_fields::<M>(["field", ...])` | nothing: a request that sets one of these fields (in `New`, `Changes`, a `save` that changes it, `update_where`) is refused. Panics on a name `M` does not have |
-| `.set_on_insert(FIELD, \|ctx\| value)` | nothing: the server sets the field on insert from the caller (`created_by`); a request that sets it is refused |
+| `.readonly_fields::<M>(["field", ...])` | nothing: the fields are the server's (the three rules below). Panics on a name `M` does not have |
+| `.set_on_insert(FIELD, \|ctx\| value)` | nothing: the server's value of the field on insert (`created_by` from the caller), whatever the request says |
 | `.max_rows(n)` | the most rows a `list` answers (default 1 000); a query with more is refused, never cut |
 | `Policy::allow_all(&Models, models())` | every operation on every model and every member that reads no secret field. For tests, and for a caller the service trusts as itself |
 
 Each rule is a closure of the caller (`Fn(&C) -> Option<Q<M, _>>`, `Send + Sync + 'static`
 natively), run for each request. The condition is the server's own: it may name a secret field,
 and it never leaves the process.
+
+**Fields the server owns**, three rules (a typed client sends every field its `New` holds
+plainly, a required `created_by` included, and every field in a `save`):
+
+- `set_on_insert` **forces** the value on an insert and on a `save` that inserts: whatever the
+  request says is replaced by the server's, never refused; the insert rule is then checked on
+  the stored row.
+- On an update (`Changes`, `update_where`, a `save` onto a stored row) a read-only field or a
+  field set on insert may be named with its stored value, which is accepted, but not changed:
+  `<label>.<field>: not allowed`. Only on a row the caller may read: on one it may update but not
+  read, naming such a field is refused whatever its value, with the same answer after the same
+  store calls, so the stored value cannot be guessed.
+- On an insert a read-only field without `set_on_insert` is the store's: a request may leave it
+  out (or send null), and the store's default applies; naming a value is refused.
 
 ### A worked example: a member reads and writes the rows of their families
 
@@ -247,14 +261,13 @@ What each part does, each proven by a test in the same file:
   change of another family's todo is `DoesNotExist`, as for a missing row.
 - **`delete`**: deleting her list deletes its two todos too, because they are within the todos'
   delete rule. Deleting another family's list deletes nothing (`total: 0`), as for a missing row.
-- **`set_on_insert`**: a new todo gets `created_by_id` = her user. A request that sets
-  `created_by_id` itself is refused: `todos.Todo.created_by_id: not allowed`.
+- **`set_on_insert`**: a new todo gets `created_by_id` = her user, whatever the request says. An
+  update may send it unchanged; changing it is refused: `todos.Todo.created_by_id: not allowed`.
 - **No rule**: renaming a family (no update rule), joining a family (no insert rule on
   `Membership`), deleting a membership: each `<label>: not allowed`.
-- **A narrowing that crosses a relation** (the todos' rule goes through `list`) cannot go inside
-  another relation step, because a condition crosses one relation only. So "the lists with an
-  open todo" (`TodoList` filtered by `TODOS.via(...)`) is refused, `todos.Todo: not allowed`. Ask
-  it from the todos' side, or give `Todo` a column the rule can use without crossing.
+- **A narrowing that crosses a relation** (the todos' rule goes through `list`) composes: "the
+  lists with an open todo" (`TodoList` filtered by `TODOS.via(...)`) gets the todos' rule inside
+  the step, and counts only the todos she may read.
 
 The caller is built per connection, so a membership that changes while a connection is open is
 seen on the next connection. To see it at once, end the connection (below, "Authentication").
@@ -266,8 +279,11 @@ seen on the next connection. To see it at once, end the connection (below, "Auth
 - **Reads** are narrowed: the read rule's condition is ANDed in front of the caller's.
 - **Inside every relation step** (`via`) into a model `T`, `T`'s read rule is ANDed too. A
   condition is an oracle: counting authors by their books tells about the books. A step into a
-  model with no read rule for this caller is refused, and so is a step into a model whose rule
-  itself crosses a relation.
+  model with no read rule for this caller is refused. When `T`'s rule itself crosses a relation,
+  the step holds a step: `serve` first reads the keys of the `T` rows that inner step reaches and
+  puts `pk in [...]` in its place (a store's condition crosses one relation), so narrowing
+  composes through any number of relations. At most 100 000 keys per inner step; more is
+  refused.
 - **An `@expression` member** is computed in the database over rows the caller may not see (a
   count of related rows), so a condition, an ordering or `expression_values` on one is refused
   unless `.expression` names it. `expression_values` answers only the rows within the read rule.
@@ -281,8 +297,10 @@ The query of a request is checked against the model before the policy sees it
 
 ## Writes, checked on the stored rows
 
-`serve` runs every write in one atomic unit (`Store::atomic`: a transaction on `SeaOrmStore`, a
-snapshot restored on failure on `MemoryStore`) and checks the rows as stored:
+`serve` runs every write in one atomic unit (`Store::atomic`: a transaction on `SeaOrmStore`; on
+`MemoryStore` a journal of the unit's writes, undone on failure, panic or drop, every write
+waiting while a unit is open; a unit nested in a unit is a savepoint on both) and checks the rows
+as stored:
 
 - **insert**: the row after the insert, with the store's defaults and the `set_on_insert`
   values, must meet the insert rule.
@@ -294,6 +312,12 @@ snapshot restored on failure on `MemoryStore`) and checks the rows as stored:
   constraint does. Narrowing hides rows, not which keys are used.
 - **update_where**: the rows matched within the update rule (at most `max_rows`, else refused,
   nothing changed) must all meet it after.
+
+The answer of a write shows the row only when the caller may read it, checked in the same unit
+on the row written: otherwise `{"row":null}`, "written, but not a row this caller may read",
+which `RemoteStore` reports as `StoreError::NotCached` (the write was made). An `update_where`
+counts only the changed rows the caller may read (0 when the changes change nothing, as Django's
+`update()` answers).
 - **delete**, **delete_where**: below.
 
 A failed check undoes the whole unit and answers `"<label>: not allowed"`. A row outside the
@@ -315,15 +339,17 @@ A delete (and `delete_where`) first walks, inside the same atomic unit, every ro
 - **PROTECT, RESTRICT** stay the store's, as for any delete.
 
 One row outside refuses the whole request with the standard text, never naming the dependent
-rows, and nothing is changed. The answer's `by_model` and `total` count only the models the caller
-may read.
-`delete_where` matches at most 100 000 rows (`MAX_IN`); more is refused.
+rows, and nothing is changed. The answer's `by_model` and `total` count, per model, only the
+deleted rows within the caller's read rule (counted before the delete).
+`delete_where` matches at most 100 000 rows (`MAX_IN`); more is refused. It deletes the rows it
+listed and checked, and refuses a sliced query itself.
 
 ## Limits
 
 | Limit | Default | Over it |
 |---|---|---|
-| `Limits::in_flight`: requests carried out at once on a connection | 32 | `serve` reads no more messages until one is answered: the transport's buffer fills and the client waits (back-pressure). Nothing is refused |
+| `Limits::in_flight`: requests carried out at once on a connection, with the answers the peer has not taken yet | 32 | `serve` reads no more messages until an answer is taken: the transport's buffer fills and the client waits (back-pressure). Nothing is refused. The requests already started run to their end meanwhile: no unit waits on the peer |
+| `Limits::send_timeout`: how long an answer waits for the peer to take it | 30 s | the connection is closed (`ServeError::SendTimeout`); its requests still running are cancelled and rolled back |
 | `Limits::message_bytes`: the largest message | 1 MiB | `serve` sends `{"closing":"a message of <n> bytes is over the limit of <m>"}` and closes the connection |
 | `Policy::max_rows`: rows a `list` answers, rows an `update_where` changes | 1 000 | refused: `more than 1000 rows: slice the query` (`list`), `... narrow the query` (`update_where`) |
 | query size (every store) | 1 000 condition nodes, depth 32, `in` ≤ 100 000 | `QueryError::TooLarge` |
@@ -331,7 +357,11 @@ may read.
 | `RemoteStore` timeout per call | 30 s (`DEFAULT_TIMEOUT`) | `StoreError::Unavailable` |
 
 Set them with `Limits::default().in_flight(64).message_bytes(4 << 20)` and
-`policy.max_rows(5_000)`. `remote::tokio::accept_with(stream, limits)` bounds WebSocket frames at
+`policy.max_rows(5_000)`. When a connection ends, for any reason, its requests still running fail
+at their next store call and their units are rolled back: no transaction stays open because of
+what a peer does. `Limits::default().on_error(hook)` gives the operator every error of a request
+whole (`fn(request id, &StoreError)`), before it is reduced for the wire: it may hold a driver's
+text and row values, so log it and never send it to a client. `remote::tokio::accept_with(stream, limits)` bounds WebSocket frames at
 twice `message_bytes`, so a message a little over the limit reaches `serve` (which closes with the
 reason) and a much larger one is refused by the WebSocket before it is read whole. Pass the same
 limits to both. A request that does not parse is answered `refused` when it has an id; without
@@ -349,8 +379,10 @@ one, the connection is closed with `closing`.
   reads one is refused at export. Un-marking a field (`NOT_SECRET_FIELDS`) puts it on the wire.
 - [ ] **Name an `@expression` member only when its value over all rows may be seen** by every
   caller who reads the model: it is computed in the database, over rows the caller may not read.
-- [ ] **Fields the server decides** (`created_by`, an owner) are `set_on_insert` or
-  `readonly_fields`, and the write rules check the rest on the stored rows.
+- [ ] **Fields the server decides** (`created_by`, an owner) are `set_on_insert` (forced on
+  insert) or `readonly_fields` (unchanged on update), and the write rules check the rest on the
+  stored rows. A write rule wider than the read rule writes rows whose content the answer does
+  not show.
 - [ ] **Deletes reach other models**: give each model a delete reaches its own delete (CASCADE)
   or update (SET_NULL) rule, or the delete is refused.
 - [ ] **Keep the limits**, or raise them knowingly: a client can ask for whole tables, flood
