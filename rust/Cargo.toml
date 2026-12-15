@@ -11,8 +11,9 @@ homepage = "https://github.com/berecik/django_orm_bridge/blob/main/docs/README.m
 readme = "README.md"
 keywords = ["django", "seaorm", "orm", "codegen", "wasm"]
 categories = ["database", "web-programming", "wasm"]
-# The tests need a database Django migrated and the repository's fixtures: they stay in the repository.
-exclude = ["tests/"]
+# The tests need a database Django migrated and the repository's fixtures, and the example a
+# browser: they stay in the repository.
+exclude = ["tests/", "examples/"]
 
 [package.metadata.docs.rs]
 # Everything, the `seaorm` items marked as such (`doc(cfg)` under `--cfg docsrs`).
@@ -59,6 +60,18 @@ futures-timer = { version = "3.0.3", optional = true, features = ["wasm-bindgen"
 web-sys = { version = "0.3.77", optional = true, features = ["WebSocket", "MessageEvent", "CloseEvent", "Event", "BinaryType"] }
 wasm-bindgen = { version = "0.2.100", optional = true }
 
-[dev-dependencies]
+# The tests run natively; nothing runs them on wasm32 (where tokio's `net` cannot build).
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "time"] }
 trybuild = "1.0.127"
+# tests/remote_axum.rs: the adapter recipe of docs/remote.md, compiled and run (not a dependency
+# of the crate)
+axum = { version = "0.8.9", default-features = false, features = ["ws", "tokio", "http1"] }
+
+# examples/browser.rs, the browser front of docs/remote.md (checked for wasm32 with remote-web).
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-futures = "0.4.50"
+
+[[example]]
+name = "browser"
+required-features = ["remote-web"]

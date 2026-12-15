@@ -455,7 +455,8 @@ pub enum WireError {
     },
     /// [`StoreError::Backend`], without its text: read as `"request <id> failed on the server"`.
     Backend {
-        /// The id of the request that failed (the server's log has the rest).
+        /// The id of the request that failed. The text stays on the server: `serve` drops it
+        /// and logs nothing, so a service that wants it logs its store's errors itself.
         request: u64,
     },
     /// [`StoreError::Conflict`], without its text: read as

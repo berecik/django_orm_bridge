@@ -206,7 +206,8 @@ The settings read the server from `BRIDGE_DB_HOST`, `BRIDGE_DB_PORT`, `BRIDGE_DB
 
 `server` serves the models on PostgreSQL through `django_orm_bridge::remote::serve`; `client`
 holds a `RemoteStore` and runs the same `library_app::tour` on it, then a few writes. The client
-has no database and no SQL: each call is one JSON message over the WebSocket. Both are built with the feature `remote` of `app/`
+has no database and no SQL: each call is one JSON message over the WebSocket
+([docs/remote.md](../../docs/remote.md)). Both are built with the feature `remote` of `app/`
 (`library_models/remote` and the support crate's `remote-tokio`).
 
 The server knows its caller from the token on the WebSocket's upgrade request (a fixed table:

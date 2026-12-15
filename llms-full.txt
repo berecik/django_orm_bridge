@@ -1908,6 +1908,533 @@ writes (for retries and offline `save`), and subscriptions as a separate trait (
 Store`), keyed by the canonical query.
 
 ====================================================================================================
+docs/remote.md
+====================================================================================================
+
+# The data API
+
+A front holds a `RemoteStore` and uses the generated models on it as the service does; the
+service answers through `serve`, under a `Policy` that allows nothing by default.
+
+This page covers the features, the protocol with the JSON of every message, the handshake, the
+policy with a worked example, how writes and deletes are checked, the limits, what crosses the
+wire in an error, the security rules, the transports, and what `RemoteStore` does not do. The
+support crate's rustdoc (module `django_orm_bridge::remote`) has the same in full.
+
+## What it is
+
+- **One protocol**, number 1: JSON text messages whose operations are the methods of `Store`
+  (`get`, `list`, `count`, `insert`, `update`, `save`, `delete`, `update_where`, `delete_where`,
+  `expression_values`), the model named by its label (`"library.Book"`).
+- **The client**, `RemoteStore`: a `Store` whose rows are in a service. Querysets, relation
+  accessors and `@shared` members that take the store run on it unchanged.
+- **The server**, `serve(transport, &store, &models, &policy, ctx, limits)`: one connection. It
+  plans each request with the `Policy` for the caller `ctx`, carries it out on `store` (a
+  `SeaOrmStore` in practice) through the generated dispatcher `models`, and answers.
+- **The generated dispatcher**: `src/remote.rs` of the generated crate, behind its feature
+  `remote`. It has `Models` (what `serve` takes), `SCHEMA` (the hash the handshake compares) and
+  `models()`. Nothing per model is written by hand.
+
+The features, all off by default:
+
+| Feature | Of | What it adds |
+|---|---|---|
+| `remote` | support crate | the protocol, `Transport`, `transport::loopback()`, `RemoteStore`, `Dispatch`, `Policy`, `serve`. Plain Rust, no runtime, no SQL; builds for `wasm32-unknown-unknown` |
+| `remote-tokio` | support crate | `remote::tokio`: WebSocket transports on Tokio (`connect`, `accept`, `accept_with`, `WebSocket::from_stream`) |
+| `remote-web` | support crate | `remote::web::connect`: the browser's WebSocket, on `wasm32` |
+| `remote` | generated crate | `src/remote.rs`; turns on the support crate's `remote` |
+| `remote-tokio`, `remote-web` | generated crate | forward to the support crate's (a new `Cargo.toml` has them; [upgrading.md](upgrading.md#upgrading-from-04) for an old one) |
+
+A complete server and client are in [`examples/library`](../examples/library/README.md#the-data-api-a-server-and-a-client),
+run by the test suite.
+
+## The handshake
+
+The client's first message is `hello`: its protocol and the schema hash of its generated crate
+(`<crate>::remote::SCHEMA`, the hash of the migrations the crate was generated from). The server
+answers `welcome` when both match its own, and `refused` otherwise, then closes.
+
+- Another protocol: `this server speaks protocol 1, the client protocol 2`.
+- Another schema: `schema mismatch: the server's models are schema <a>, the client's schema <b>;
+  regenerate the client's crate from the service's models`.
+- A first message that is not a `hello`: the server sends `closing` and closes.
+
+Both sides learn the other's protocol and schema, so `RemoteStore::connect` returns
+`StoreError::Refused` with both named. The client also checks an accepted welcome itself. Calls
+made on a store before the welcome wait for it.
+
+## The messages
+
+Every message is one JSON object with one fixed form: keys in a fixed order, and an unknown
+operation, an unknown key or a missing key is an error, never ignored. Rows, keys, `New` and
+`Changes` are in the model's [JSON form](json-form.md), their keys in alphabetical order (the
+order carries no meaning); a query is in its [JSON form](queries.md#the-json-form-of-a-query). A
+secret field is never in any of them.
+
+The lines below are checked by `rust/tests/remote_docs.rs`: each reads as a message of protocol 1
+and is written back byte for byte, and every operation, answer and error kind has a line.
+
+The handshake, and the server's last message before it closes a connection:
+
+<!-- wire -->
+```json
+{"hello":{"protocol":1,"schema":"9f2c41d07b"}}
+{"welcome":{"protocol":1,"schema":"9f2c41d07b"}}
+{"refused":{"protocol":1,"schema":"9f2c41d07b","reason":"schema mismatch: the server's models are schema 9f2c41d07b, the client's schema 5e1a; regenerate the client's crate from the service's models"}}
+{"closing":"a message of 2097152 bytes is over the limit of 1048576"}
+```
+
+A request is `{"id":<n>,"op":"<operation>",<its keys>}`. The id is the client's, unique among its
+requests in flight; the response carries it back. Responses come in any order.
+
+| `op` | Keys | Answer |
+|---|---|---|
+| `get` | `model`, `pk` | `{"row":<row or null>}` |
+| `list` | `model`, `query` | `{"rows":[<row>...]}` |
+| `count` | `model`, `query` | `{"count":<n>}` |
+| `insert` | `model`, `new` | `{"row":<row as stored>}` |
+| `update` | `model`, `pk`, `changes` | `{"row":<row as stored>}` |
+| `save` | `model`, `row` | `{"row":<row as stored>}` |
+| `delete` | `model`, `pk` | `{"deleted":{"total":<n>,"by_model":[["<label>",<n>]...]}}` |
+| `update_where` | `model`, `query`, `changes` | `{"count":<rows matched>}` |
+| `delete_where` | `model`, `query` | `{"deleted":...}` |
+| `expression_values` | `model`, `name`, `pks` | `{"values":[[<pk>,<value>]...]}` |
+| `subscribe` | `model`, `query` | reserved: refused in protocol 1 |
+| `unsubscribe` | `subscription` | reserved: refused in protocol 1 |
+
+<!-- wire -->
+```json
+{"id":1,"op":"get","model":"library.Book","pk":3}
+{"id":2,"op":"list","model":"library.Book","query":{"filter":{"lookup":{"field":"price","op":"lt","value":"20.00"}},"order":[{"field":{"name":"published","desc":true}}],"limit":10}}
+{"id":3,"op":"count","model":"library.Author","query":{"filter":{"via":{"relation":"books","cond":"all"}}}}
+{"id":4,"op":"insert","model":"library.Book","new":{"author_id":2,"price":"14.50","title":"The Cyberiad"}}
+{"id":5,"op":"update","model":"library.Book","pk":5,"changes":{"price":"15.00"}}
+{"id":6,"op":"save","model":"library.Tag","row":{"id":1,"name":"sf"}}
+{"id":7,"op":"delete","model":"library.Book","pk":5}
+{"id":8,"op":"update_where","model":"library.Book","query":{"filter":{"lookup":{"field":"author_id","op":"exact","value":2}}},"changes":{"subtitle":null}}
+{"id":9,"op":"delete_where","model":"library.Book","query":{"filter":{"lookup":{"field":"title","op":"startswith","value":"Draft"}}}}
+{"id":10,"op":"expression_values","model":"library.Author","name":"book_count","pks":[1,2]}
+{"id":11,"op":"subscribe","model":"library.Book","query":{}}
+{"id":12,"op":"unsubscribe","subscription":1}
+```
+
+A response is `{"id":<n>,"ok":<answer>}` or `{"id":<n>,"error":<error>}`, exactly one of the two:
+
+<!-- wire -->
+```json
+{"id":1,"ok":{"row":{"author_id":2,"id":3,"price":"11.00","published":"1961-06-01T00:00:00+00:00","subtitle":null,"title":"Solaris"}}}
+{"id":1,"ok":{"row":null}}
+{"id":2,"ok":{"rows":[{"author_id":2,"id":3,"price":"11.00","published":"1961-06-01T00:00:00+00:00","subtitle":null,"title":"Solaris"}]}}
+{"id":3,"ok":{"count":2}}
+{"id":7,"ok":{"deleted":{"total":1,"by_model":[["library.Book",1]]}}}
+{"id":10,"ok":{"values":[[1,2],[2,2]]}}
+```
+
+An error is `{"kind":"<kind>",<its keys>}`, one kind per `StoreError` variant:
+
+<!-- wire -->
+```json
+{"id":1,"error":{"kind":"does_not_exist","model":"library.Book"}}
+{"id":1,"error":{"kind":"multiple_objects_returned","model":"library.Book","at_least":2}}
+{"id":1,"error":{"kind":"backend","request":1}}
+{"id":4,"error":{"kind":"conflict","request":4}}
+{"id":4,"error":{"kind":"foreign_key","request":4}}
+{"id":7,"error":{"kind":"refused","message":"library.Author: not allowed"}}
+{"id":1,"error":{"kind":"unavailable","message":"the database is restarting"}}
+{"id":1,"error":{"kind":"not_cached","model":"library.Book","what":"every row of library.Book"}}
+{"id":5,"error":{"kind":"stale","model":"library.Book","pk":"5"}}
+{"id":2,"error":{"kind":"query","error":{"kind":"unknown_field","model":"library.Book","name":"pages"}}}
+```
+
+The `query` kind carries a `QueryError` by its fields, a field's kind as its text (`"int32"`,
+`"decimal(2)"`, `"geography(4326)"`):
+
+<!-- wire -->
+```json
+{"id":2,"error":{"kind":"query","error":{"kind":"secret","model":"auth.User","field":"password"}}}
+{"id":2,"error":{"kind":"query","error":{"kind":"sliced","message":"Cannot filter a query once a slice has been taken."}}}
+{"id":2,"error":{"kind":"query","error":{"kind":"unknown_relation","model":"library.Book","name":"reviews"}}}
+{"id":2,"error":{"kind":"query","error":{"kind":"unknown_member","model":"library.Book","name":"rating"}}}
+{"id":2,"error":{"kind":"query","error":{"kind":"op_not_for_kind","model":"library.Book","name":"price","op":"icontains","field_kind":"decimal(2)"}}}
+{"id":2,"error":{"kind":"query","error":{"kind":"bad_value","model":"library.Book","name":"price","op":"lt","value":"\"cheap\"","expected":"a decimal"}}}
+{"id":2,"error":{"kind":"query","error":{"kind":"null_value","model":"library.Book","name":"title","op":"exact"}}}
+{"id":2,"error":{"kind":"query","error":{"kind":"projected","model":"geo.Parcel","name":"shape","srid":2180}}}
+{"id":2,"error":{"kind":"query","error":{"kind":"nested_via","model":"library.Author","relation":"books","inner":"tags"}}}
+{"id":2,"error":{"kind":"query","error":{"kind":"member_across_relation","model":"library.Author","relation":"books"}}}
+{"id":2,"error":{"kind":"query","error":{"kind":"empty_group","group":"or"}}}
+{"id":2,"error":{"kind":"query","error":{"kind":"ordering_not_carried","model":"library.Book","reason":"Meta.ordering names an expression"}}}
+{"id":2,"error":{"kind":"query","error":{"kind":"too_large","message":"more than 100000 values in an in list"}}}
+{"id":2,"error":{"kind":"query","error":{"kind":"not_orderable","model":"library.Book","name":"cover","field_kind":"bytes"}}}
+{"id":4,"error":{"kind":"query","error":{"kind":"bad_json","model":"library.Book","what":"missing field `title`"}}}
+```
+
+## What crosses the wire in an error
+
+- **`backend`, `conflict`, `foreign_key`** carry only their kind and the request's id, never
+  their text: a database driver's message may quote a statement, a row's value or a secret
+  (`Key (email)=(ada@example.com) already exists`). The client reads them as
+  `Backend("request 1 failed on the server")`,
+  `Conflict("request 4: a unique constraint refused the write (the server's message is left out)")`
+  and the same text for a foreign key. `serve` keeps no log: the text is dropped. To see it,
+  log the errors of the store you give `serve` (a wrapper of your own around it).
+- **Every other text** (`refused`, `unavailable`, `not_cached`'s `what`, `stale`'s `pk`, a
+  `query` error) quotes only the caller's own request: a label, a field, a lookup, a value the
+  caller sent. Never a stored value, a value the server set (a default, a policy's narrowing),
+  or a row the caller may not read.
+- **A refusal never says whether a row exists**: `"<label>: not allowed"` is the same text for
+  a missing row and a row outside the caller's rules.
+
+A response whose answer does not read as the model's fails that one call with `Backend` (naming
+the kind of value, never the value); the connection stays.
+
+## The policy
+
+`Policy<C>` says what a caller may do. `C` is what the application knows about the caller of a
+connection (its user), given to `serve` as `ctx`. A policy is built once and is immutable
+afterwards. It starts from `Policy::deny_all()`: a model, an operation, a relation step, an
+`@expression` member or a field that no rule names is refused.
+
+| Builder | What it allows |
+|---|---|
+| `.read::<M, _>(\|ctx\| -> Option<Q<M>>)` | reads of `M` (`get`, `list`, `count`, `expression_values`, and every relation step into `M`), narrowed by the condition. `None` refuses them to this caller; `Q::all()` is every row |
+| `.insert::<M, _>(...)` | inserts of `M` (and a `save` of a new key): the stored row must meet the condition |
+| `.update::<M, _>(...)` | `update`, `save` of a stored row, `update_where`: the row must meet the condition before and after |
+| `.delete::<M, _>(...)` | `delete`, `delete_where`: the row must meet the condition before; for what a delete reaches, see [Deletes](#deletes-and-what-they-reach) |
+| `.expression::<M>("name")` | the `@expression` member `name` of `M` in a condition, an ordering and `expression_values`. Panics when building the policy if `M` has no such member or the member reads a secret field |
+| `.readonly_fields::<M>(["field", ...])` | nothing: a request that sets one of these fields (in `New`, `Changes`, a `save` that changes it, `update_where`) is refused. Panics on a name `M` does not have |
+| `.set_on_insert(FIELD, \|ctx\| value)` | nothing: the server sets the field on insert from the caller (`created_by`); a request that sets it is refused |
+| `.max_rows(n)` | the most rows a `list` answers (default 1 000); a query with more is refused, never cut |
+| `Policy::allow_all(&Models, models())` | every operation on every model and every member that reads no secret field. For tests, and for a caller the service trusts as itself |
+
+Each rule is a closure of the caller (`Fn(&C) -> Option<Q<M, _>>`, `Send + Sync + 'static`
+natively), run for each request. The condition is the server's own: it may name a secret field,
+and it never leaves the process.
+
+### A worked example: a member reads and writes the rows of their families
+
+A family to-do app has `Family`, `Membership` (a user in a family), `TodoList` (in one family)
+and `Todo` (in one list). A member reads and writes the rows of their families, and nothing
+else. The caller is the user of the connection and the families they are in, read from
+`Membership` when the connection is opened:
+
+<!-- from: rust/tests/remote_family.rs -->
+```rust
+/// The caller of a connection: the user the session belongs to, and the families they are a
+/// member of (read from `Membership` when the connection is opened).
+struct Member {
+    user: i64,
+    families: Vec<i64>,
+}
+
+/// A member reads and writes the rows of their families, and nothing else.
+fn policy() -> Policy<Member> {
+    let families = |m: &Member| m.families.clone();
+    Policy::deny_all()
+        // the families themselves, and who is in them: read only
+        .read::<Family, _>(move |m| Some(family::ID.is_in(families(m))))
+        .read::<Membership, _>(move |m| Some(membership::FAMILY_ID.is_in(families(m))))
+        // the lists of their families: read, write, delete (with their todos)
+        .read::<TodoList, _>(move |m| Some(todo_list::FAMILY_ID.is_in(families(m))))
+        .insert::<TodoList, _>(move |m| Some(todo_list::FAMILY_ID.is_in(families(m))))
+        .update::<TodoList, _>(move |m| Some(todo_list::FAMILY_ID.is_in(families(m))))
+        .delete::<TodoList, _>(move |m| Some(todo_list::FAMILY_ID.is_in(families(m))))
+        .expression::<TodoList>("open_count")
+        // the todos of those lists: one relation away
+        .read::<Todo, _>(move |m| Some(todo::LIST.via(todo_list::FAMILY_ID.is_in(families(m)))))
+        .insert::<Todo, _>(move |m| Some(todo::LIST.via(todo_list::FAMILY_ID.is_in(families(m)))))
+        .update::<Todo, _>(move |m| Some(todo::LIST.via(todo_list::FAMILY_ID.is_in(families(m)))))
+        .delete::<Todo, _>(move |m| Some(todo::LIST.via(todo_list::FAMILY_ID.is_in(families(m)))))
+        // who created a todo is the server's to say
+        .set_on_insert(todo::CREATED_BY_ID, |m| Some(m.user))
+}
+```
+
+What each part does, each proven by a test in the same file:
+
+- **`read`**: Ada (family 1) lists her todos and gets those of family 1 only. A `get` of a todo
+  of another family answers `None`, as a missing row. Her own condition (`done = false`) is
+  ANDed with the narrowing, never put in its place.
+- **`insert`**: a todo inserted into another family's list is stored, checked, found outside
+  the rule, undone, and refused: `todos.Todo: not allowed`.
+- **`update`**: moving her todo to another family's list is undone and refused the same way. A
+  change of another family's todo is `DoesNotExist`, as for a missing row.
+- **`delete`**: deleting her list deletes its two todos too, because they are within the todos'
+  delete rule. Deleting another family's list deletes nothing (`total: 0`), as for a missing row.
+- **`set_on_insert`**: a new todo gets `created_by_id` = her user. A request that sets
+  `created_by_id` itself is refused: `todos.Todo.created_by_id: not allowed`.
+- **No rule**: renaming a family (no update rule), joining a family (no insert rule on
+  `Membership`), deleting a membership: each `<label>: not allowed`.
+- **A narrowing that crosses a relation** (the todos' rule goes through `list`) cannot go inside
+  another relation step, because a condition crosses one relation only. So "the lists with an
+  open todo" (`TodoList` filtered by `TODOS.via(...)`) is refused, `todos.Todo: not allowed`. Ask
+  it from the todos' side, or give `Todo` a column the rule can use without crossing.
+
+The caller is built per connection, so a membership that changes while a connection is open is
+seen on the next connection. To see it at once, end the connection (below, "Authentication").
+
+### What the policy does to a request
+
+`Policy::apply(&ctx, op)` is the pure part, with no store. It gives the `Planned` operation:
+
+- **Reads** are narrowed: the read rule's condition is ANDed in front of the caller's.
+- **Inside every relation step** (`via`) into a model `T`, `T`'s read rule is ANDed too. A
+  condition is an oracle: counting authors by their books tells about the books. A step into a
+  model with no read rule for this caller is refused, and so is a step into a model whose rule
+  itself crosses a relation.
+- **An `@expression` member** is computed in the database over rows the caller may not see (a
+  count of related rows), so a condition, an ordering or `expression_values` on one is refused
+  unless `.expression` names it. `expression_values` answers only the rows within the read rule.
+- **A `list`** asks the store for one row more than `max_rows`, so a larger answer is seen and
+  refused (`more than 1000 rows: slice the query`), never cut.
+- **Writes** carry the conditions the stored rows must meet; `serve` checks them.
+
+The query of a request is checked against the model before the policy sees it
+(`RawQuery::validate`): an unknown field, a secret field and a query over the
+[limits](queries.md#limits) are refused first.
+
+## Writes, checked on the stored rows
+
+`serve` runs every write in one atomic unit (`Store::atomic`: a transaction on `SeaOrmStore`, a
+snapshot restored on failure on `MemoryStore`) and checks the rows as stored:
+
+- **insert**: the row after the insert, with the store's defaults and the `set_on_insert`
+  values, must meet the insert rule.
+- **update**: the row must meet the update rule before (else `DoesNotExist`, as for a missing
+  row) and after.
+- **save**: a stored row within the update rule is updated (its read-only and set-on-insert
+  fields unchanged); a new key is inserted, under the insert rule. A key taken by a row outside
+  the update rule is refused: a key the caller chooses can tell whether it is taken, as a unique
+  constraint does. Narrowing hides rows, not which keys are used.
+- **update_where**: the rows matched within the update rule (at most `max_rows`, else refused,
+  nothing changed) must all meet it after.
+- **delete**, **delete_where**: below.
+
+A failed check undoes the whole unit and answers `"<label>: not allowed"`. A row outside the
+update or delete rule is answered as a missing one after the same store calls as a missing row.
+The store must implement `Store::atomic`; both stores of the crate do, and a store without it
+refuses every write through `serve`.
+
+## Deletes, and what they reach
+
+A delete (and `delete_where`) first walks, inside the same atomic unit, every row its
+`on_delete` rules reach, recursively, as the models' metadata describes them:
+
+- **CASCADE**: each row reached must be within its model's delete rule.
+- **SET_NULL, SET_DEFAULT**: each row reached must be within its model's update rule, before
+  and after the delete, and the field must not be read-only or set on insert.
+- **The link rows of a many-to-many** table Django created follow the rows they link, unless the
+  policy names that table. An explicit `through=` model is a model like any other: it needs its
+  own delete rule.
+- **PROTECT, RESTRICT** stay the store's, as for any delete.
+
+One row outside refuses the whole request with the standard text, never naming the dependent
+rows, and nothing is changed. The answer's `by_model` and `total` count only the models the caller
+may read.
+`delete_where` matches at most 100 000 rows (`MAX_IN`); more is refused.
+
+## Limits
+
+| Limit | Default | Over it |
+|---|---|---|
+| `Limits::in_flight`: requests carried out at once on a connection | 32 | `serve` reads no more messages until one is answered: the transport's buffer fills and the client waits (back-pressure). Nothing is refused |
+| `Limits::message_bytes`: the largest message | 1 MiB | `serve` sends `{"closing":"a message of <n> bytes is over the limit of <m>"}` and closes the connection |
+| `Policy::max_rows`: rows a `list` answers, rows an `update_where` changes | 1 000 | refused: `more than 1000 rows: slice the query` (`list`), `... narrow the query` (`update_where`) |
+| query size (every store) | 1 000 condition nodes, depth 32, `in` ≤ 100 000 | `QueryError::TooLarge` |
+| keys of one `expression_values` | 100 000 | `QueryError::TooLarge` |
+| `RemoteStore` timeout per call | 30 s (`DEFAULT_TIMEOUT`) | `StoreError::Unavailable` |
+
+Set them with `Limits::default().in_flight(64).message_bytes(4 << 20)` and
+`policy.max_rows(5_000)`. `remote::tokio::accept_with(stream, limits)` bounds WebSocket frames at
+twice `message_bytes`, so a message a little over the limit reaches `serve` (which closes with the
+reason) and a much larger one is refused by the WebSocket before it is read whole. Pass the same
+limits to both. A request that does not parse is answered `refused` when it has an id; without
+one, the connection is closed with `closing`.
+
+## The security rules
+
+- [ ] **Nothing is allowed by default.** Name each model, operation and member the caller needs.
+- [ ] **Authenticate before `serve`**, on the upgrade request (a token, a cookie), and build the
+  caller `ctx` from it. `serve` trusts `ctx`. A refused upgrade never reaches the protocol.
+- [ ] **Narrow by the caller, not by the request**: a rule's condition comes from `ctx`, never
+  from what the client sends.
+- [ ] **Secret fields never leave and never enter**, whatever the policy: a query, an ordering
+  or a write that names one is refused before the policy sees it, and an `@expression` that
+  reads one is refused at export. Un-marking a field (`NOT_SECRET_FIELDS`) puts it on the wire.
+- [ ] **Name an `@expression` member only when its value over all rows may be seen** by every
+  caller who reads the model: it is computed in the database, over rows the caller may not read.
+- [ ] **Fields the server decides** (`created_by`, an owner) are `set_on_insert` or
+  `readonly_fields`, and the write rules check the rest on the stored rows.
+- [ ] **Deletes reach other models**: give each model a delete reaches its own delete (CASCADE)
+  or update (SET_NULL) rule, or the delete is refused.
+- [ ] **Keep the limits**, or raise them knowingly: a client can ask for whole tables, flood
+  requests, or send large messages.
+- [ ] **Use `wss://`** outside one machine (below), and a token in a URL only if the server's
+  logs do not keep URLs.
+- [ ] **`Policy::allow_all`** only in tests and for a caller the service trusts as itself.
+- [ ] **End a connection when its session ends** (below): `ctx` is fixed for the connection.
+
+## Authentication and sessions
+
+`serve` has no notion of a session: the caller is fixed for the connection. The application:
+
+- checks the token or cookie on the WebSocket's upgrade request and refuses the upgrade (HTTP
+  401) for an unknown caller. The client's `connect` then fails with a `TransportError`
+  (`HTTP error: 401 Unauthorized`), before any `RemoteStore` exists;
+- ends the connection when the session ends (expiry, logout, a changed password) by dropping
+  the `serve` future (aborting its task, or a `select!` with the session's end). The client's
+  calls then fail with `StoreError::Unavailable`, and its next `connect` gets the 401.
+
+There is no `StoreError` for "not authenticated" in 0.5. A front tells "logged out" from "the
+network is down" by connecting again: a 401 on the upgrade is the first, a connection error the
+second.
+
+## The transports
+
+A `Transport` carries text messages both ways, in order: `send(text)`, `recv() -> Option<text>`
+(`None` when the other side closed), and `close()` (default: nothing). `recv` must be
+cancel-safe: the client's driver drops a pending `recv` to send a request, so dropping its future
+must lose no message (a channel's or a WebSocket stream's `next()` is). `transport::loopback()`
+gives two transports joined in one process, for tests and for a client and a server in one
+program.
+
+### Tokio (feature `remote-tokio`)
+
+`remote::tokio::connect(url, headers)` opens a client's WebSocket (`ws://`; for `wss://` enable a
+TLS feature of `tokio-tungstenite` in the application, `rustls-tls-webpki-roots` say, which Cargo
+unifies). `accept(stream)` and `accept_with(stream, limits)` upgrade an accepted `TcpStream` on
+the server. `WebSocket::from_stream` wraps a WebSocket the application opened itself, for
+example to read the upgrade request's headers, as the example's server does:
+
+<!-- from: examples/library/app/src/bin/server.rs -->
+```rust
+            let Ok(socket) =
+                tokio_tungstenite::accept_hdr_async_with_config(stream, check, Some(config)).await
+            else {
+                return;
+            };
+            let Some(me) = found else { return };
+            let transport = WebSocket::from_stream(socket);
+            if let Err(error) = serve(transport, &*store, &Models, &*policy, me, limits).await {
+                eprintln!("a connection ended: {error}");
+            }
+```
+
+A native client:
+
+<!-- from: examples/library/app/src/bin/client.rs -->
+```rust
+    let transport = connect(&url, [("Authorization", "Bearer lem")]).await?;
+    let (store, driver) = RemoteStore::connect(transport, library_models::remote::SCHEMA).await?;
+    tokio::spawn(driver);
+```
+
+The crate depends on no runtime: `RemoteStore::connect` (or `RemoteStore::new`) gives the store
+and its `Driver`, the future that sends the requests and reads the answers. Spawn it on the
+runtime you have. It ends when every clone of the store is dropped, or with the reason the
+connection closed.
+
+### The browser (feature `remote-web`, on wasm32)
+
+A browser sets no headers on a WebSocket: the caller is a cookie, or a token in the URL's query.
+
+<!-- from: rust/examples/browser.rs -->
+```rust
+    /// A store whose rows are in the service at `url` (`wss://example.org/data?token=...`), for
+    /// models of the schema hash `schema` (a generated crate's `remote::SCHEMA`).
+    pub async fn open(url: &str, schema: &str) -> Result<RemoteStore, StoreError> {
+        // a browser sets no headers on a WebSocket: the caller is a cookie, or a token in the URL
+        let transport = django_orm_bridge::remote::web::connect(url)
+            .await
+            .map_err(|e| StoreError::Unavailable(e.to_string()))?;
+        let (store, driver) = RemoteStore::connect(transport, schema).await?;
+        // when the connection closes, every call of the store fails with `Unavailable`
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = driver.await;
+        });
+        Ok(store)
+    }
+```
+
+### axum (no dependency of the crate)
+
+A server on another WebSocket library adapts it in a few lines. With axum, the adapter and the
+route, from a test that runs them (`rust/tests/remote_axum.rs`):
+
+<!-- from: rust/tests/remote_axum.rs -->
+```rust
+/// axum's WebSocket as a `Transport`.
+struct Axum(WebSocket);
+
+impl Transport for Axum {
+    async fn send(&mut self, text: String) -> Result<(), TransportError> {
+        let sent = self.0.send(Message::Text(text.into())).await;
+        sent.map_err(|e| TransportError::new(e.to_string()))
+    }
+
+    // cancel-safe: one `recv` of the socket per step
+    async fn recv(&mut self) -> Result<Option<String>, TransportError> {
+        loop {
+            match self.0.recv().await {
+                None | Some(Ok(Message::Close(_))) => return Ok(None),
+                Some(Ok(Message::Text(text))) => return Ok(Some(text.to_string())),
+                Some(Ok(Message::Binary(_))) => {
+                    return Err(TransportError::new("a binary message"));
+                }
+                Some(Ok(_)) => continue, // ping, pong
+                Some(Err(e)) => return Err(TransportError::new(e.to_string())),
+            }
+        }
+    }
+
+    async fn close(&mut self) {
+        let _ = self.0.send(Message::Close(None)).await;
+    }
+}
+
+/// `GET /data`: the caller is checked on the upgrade request, then served on the WebSocket.
+async fn data(ws: WebSocketUpgrade, headers: HeaderMap, State(app): State<Arc<App>>) -> Response {
+    let token = headers.get("authorization").and_then(|v| v.to_str().ok());
+    let Some(caller) = token.and_then(|t| app.caller(t)) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let limits = Limits::default();
+    ws.max_message_size(2 * limits.message_bytes)
+        .on_upgrade(move |socket| async move {
+            let (store, policy) = (&app.store, &app.policy);
+            let served = serve(Axum(socket), store, &Models, policy, caller, limits);
+            if let Err(error) = served.await {
+                eprintln!("a connection ended: {error}");
+            }
+        })
+}
+```
+
+## What `RemoteStore` does not do
+
+- **It does not limit its own requests in flight.** The server's limit (32) holds the rest back
+  by not reading them; a call then waits, within its timeout.
+- **A timed-out write may have been applied.** A call with no answer within its timeout fails
+  with `Unavailable`, which does not say whether the server carried the write out. Read the row
+  again before retrying. (Idempotency keys are planned.)
+- **It does not reconnect.** A closed connection fails every waiting and every later call with
+  `Unavailable`; make a new store.
+- **No transactions across calls**: `Store::atomic` on a `RemoteStore` refuses. Each write is
+  one atomic unit on the server.
+- **No insert of a model with a secret field** (its `New` would carry the secret, or lack it):
+  refused locally. `update`, `update_where` and `save` are refused only when they set a secret;
+  `save` of a row read from the server (secret `None`) is sent without it, and the server keeps
+  the stored one.
+- **No cache**: every call is one round trip.
+- **No subscriptions**: `subscribe` and `unsubscribe` are reserved, refused in protocol 1.
+- **A field `New` holds plainly cannot be `set_on_insert` or `readonly_fields`** for a typed
+  client: its `New` always carries the field, which the server refuses. Use those for fields that
+  are `Option` in `New` (nullable, or with a default), and let an insert rule check a required
+  one (the example's server: the insert rule says `author_id` is the caller's).
+
+A call on a closed connection, a server that sent `closing`, or a refused handshake fail with
+the server's reason in the error's text.
+
+====================================================================================================
 docs/writes.md
 ====================================================================================================
 

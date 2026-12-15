@@ -14,6 +14,7 @@ overview is the [README](../README.md); a complete, tested program is
 | [queries.md](queries.md) | `Query<M>`: every lookup, Django's rules, the store contract, limits, lookups across relations, the JSON form |
 | [django-interface.md](django-interface.md) | `Model::objects(&store)`, querysets, relation accessors, `save`/`delete`, `New`/`Changes`, errors |
 | [stores.md](stores.md) | The `Store` trait and its contract, `MemoryStore`, `SeaOrmStore`, known limits, planned additions |
+| [remote.md](remote.md) | The data API: `RemoteStore`, `serve` and the `Policy`; the protocol with every message, limits, security rules, transports |
 | [writes.md](writes.md) | Django's write-time defaults, `auto_now` and `on_delete` in the generated SeaORM functions |
 | [schema-check.md](schema-check.md) | `ensure_schema`: refuse a database whose migrations differ from the crate's |
 | [types-and-settings.md](types-and-settings.md) | The Rust type of each Django field, and the `ORM_BRIDGE` setting |
