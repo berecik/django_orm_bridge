@@ -35,13 +35,14 @@
 //! | `unsubscribe` | `subscription` | reserved: refused in protocol 1 |
 //!
 //! An error ([`WireError`]) is `{"kind":"<kind>",<its keys>}`: `does_not_exist` (`model`),
-//! `multiple_objects_returned` (`model`, `at_least`), `backend` (`request`), `conflict`,
-//! `foreign_key`, `refused`, `unavailable` (`message`), `not_cached` (`model`, `what`), `stale`
+//! `multiple_objects_returned` (`model`, `at_least`), `backend`, `conflict`, `foreign_key`
+//! (`request`), `refused`, `unavailable` (`message`), `not_cached` (`model`, `what`), `stale`
 //! (`model`, `pk`) and `query` (`error`: a [`QueryError`] as `{"kind":"<kind>",...}` with its
 //! fields by name, a field's kind as its text, `"int32"`, `"geography(4326)"`).
-//! [`StoreError::Backend`] never crosses: the server's text may hold a statement, a value or a
-//! secret, so only the request's id goes, and the client reads it as
-//! `Backend("request <id> failed on the server")`.
+//! The text of [`StoreError::Backend`], [`StoreError::Conflict`] and [`StoreError::ForeignKey`]
+//! never crosses: it may hold a statement, a row's value or a secret, so only the kind and the
+//! request's id go, and the client reads them as `Backend("request <id> failed on the server")`
+//! and fixed texts naming the request.
 
 use std::fmt;
 
@@ -409,8 +410,14 @@ impl TryFrom<ResponseWire> for Response {
 }
 
 /// A [`StoreError`] on the wire: every variant, with the data a caller branches on
-/// (`{"kind":"does_not_exist","model":"shop.Product"}`). [`StoreError::Backend`] is the exception:
-/// only the id of the request goes ([`WireError::from_store`]).
+/// (`{"kind":"does_not_exist","model":"shop.Product"}`).
+///
+/// Three variants keep only their kind and the request's id, never their text
+/// ([`WireError::from_store`]): [`StoreError::Backend`] (a statement, a value, a secret),
+/// [`StoreError::Conflict`] and [`StoreError::ForeignKey`] (a database driver's message may quote
+/// the row, `Key (email)=(ada@example.com) already exists`, and the text is free: the constraint's
+/// name is not a separate, value-free part of it). The client reads them as fixed texts naming the
+/// request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
@@ -432,15 +439,17 @@ pub enum WireError {
         /// The id of the request that failed (the server's log has the rest).
         request: u64,
     },
-    /// [`StoreError::Conflict`].
+    /// [`StoreError::Conflict`], without its text: read as
+    /// `"request <id>: a unique constraint refused the write (the server's message is left out)"`.
     Conflict {
-        /// The message.
-        message: String,
+        /// The id of the request that was refused.
+        request: u64,
     },
-    /// [`StoreError::ForeignKey`].
+    /// [`StoreError::ForeignKey`], without its text: read as
+    /// `"request <id>: a foreign key refused the write (the server's message is left out)"`.
     ForeignKey {
-        /// The message.
-        message: String,
+        /// The id of the request that was refused.
+        request: u64,
     },
     /// [`StoreError::Refused`].
     Refused {
@@ -476,7 +485,8 @@ pub enum WireError {
 
 impl WireError {
     /// The wire form of a store's error in answer to the request `request`. The text of
-    /// [`StoreError::Backend`] is dropped: it may hold a statement, a row's value or a secret.
+    /// [`StoreError::Backend`], [`StoreError::Conflict`] and [`StoreError::ForeignKey`] is dropped:
+    /// it may hold a statement, a row's value or a secret.
     pub fn from_store(error: StoreError, request: u64) -> WireError {
         match error {
             StoreError::DoesNotExist { model } => WireError::DoesNotExist { model },
@@ -484,8 +494,8 @@ impl WireError {
                 WireError::MultipleObjectsReturned { model, at_least }
             }
             StoreError::Backend(_) => WireError::Backend { request },
-            StoreError::Conflict(message) => WireError::Conflict { message },
-            StoreError::ForeignKey(message) => WireError::ForeignKey { message },
+            StoreError::Conflict(_) => WireError::Conflict { request },
+            StoreError::ForeignKey(_) => WireError::ForeignKey { request },
             StoreError::Refused(message) => WireError::Refused { message },
             StoreError::NotCached { model, what } => WireError::NotCached { model, what },
             StoreError::Unavailable(message) => WireError::Unavailable { message },
@@ -505,8 +515,12 @@ impl From<WireError> for StoreError {
             WireError::Backend { request } => {
                 StoreError::Backend(format!("request {request} failed on the server"))
             }
-            WireError::Conflict { message } => StoreError::Conflict(message),
-            WireError::ForeignKey { message } => StoreError::ForeignKey(message),
+            WireError::Conflict { request } => StoreError::Conflict(format!(
+                "request {request}: a unique constraint refused the write (the server's message is left out)"
+            )),
+            WireError::ForeignKey { request } => StoreError::ForeignKey(format!(
+                "request {request}: a foreign key refused the write (the server's message is left out)"
+            )),
             WireError::Refused { message } => StoreError::Refused(message),
             WireError::NotCached { model, what } => StoreError::NotCached { model, what },
             WireError::Unavailable { message } => StoreError::Unavailable(message),

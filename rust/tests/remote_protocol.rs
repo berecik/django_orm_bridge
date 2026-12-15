@@ -396,8 +396,6 @@ fn every_store_error_crosses_the_wire_with_its_variant_and_data() {
             model: s("shop.Product"),
             at_least: 2,
         },
-        StoreError::Conflict(s("duplicate key value violates unique constraint \"x\"")),
-        StoreError::ForeignKey(s("violates foreign key constraint \"y\"")),
         StoreError::Refused(s(
             "cannot delete shop.Shop: shop.Product.shop still points to it",
         )),
@@ -418,6 +416,47 @@ fn every_store_error_crosses_the_wire_with_its_variant_and_data() {
         let back: WireError = serde_json::from_str(&text).unwrap();
         assert_eq!(back, wire, "{text}");
         assert_eq!(StoreError::from(back), error, "{text}");
+    }
+}
+
+#[test]
+fn a_conflict_and_a_foreign_key_cross_without_their_text() {
+    // a driver's message may quote the row (`Key (email)=(ada@example.com) already exists`)
+    let value = "ada@example.com";
+    let cases = [
+        (
+            StoreError::Conflict(format!(
+                "duplicate key value violates unique constraint \"users_email\": Key (email)=({value}) already exists"
+            )),
+            r#"{"kind":"conflict","request":7}"#,
+            StoreError::Conflict(
+                "request 7: a unique constraint refused the write (the server's message is left out)"
+                    .into(),
+            ),
+        ),
+        (
+            StoreError::ForeignKey(format!(
+                "insert or update violates foreign key constraint \"fk\": Key (owner)=({value}) is not present"
+            )),
+            r#"{"kind":"foreign_key","request":7}"#,
+            StoreError::ForeignKey(
+                "request 7: a foreign key refused the write (the server's message is left out)"
+                    .into(),
+            ),
+        ),
+    ];
+    for (error, wire_text, arrives) in cases {
+        let text = serde_json::to_string(&WireError::from_store(error, 7)).unwrap();
+        assert_eq!(text, wire_text);
+        assert!(!text.contains(value));
+        let back = StoreError::from(serde_json::from_str::<WireError>(&text).unwrap());
+        assert_eq!(back, arrives);
+    }
+    for wrong in [
+        r#"{"kind":"conflict","message":"Key (email)=(x) already exists"}"#,
+        r#"{"kind":"foreign_key","request":7,"message":"x"}"#,
+    ] {
+        assert!(serde_json::from_str::<WireError>(wrong).is_err(), "{wrong}");
     }
 }
 
