@@ -12,6 +12,7 @@ Each page below is one topic and can be read alone. All of them in one file: [ll
 
 - [README](https://raw.githubusercontent.com/berecik/django_orm_bridge/main/README.md): what it is, install, the whole workflow on one page, supported versions
 - [Quickstart](https://raw.githubusercontent.com/berecik/django_orm_bridge/main/docs/quickstart.md): from a Django project to Rust that queries its models like Django, in eight steps
+- [The three layers](https://raw.githubusercontent.com/berecik/django_orm_bridge/main/docs/layers.md): Django, the Rust service and a front, what is written once in each, what 0.5 gives and 0.6 plans, what a front still writes by hand
 - [The generated crate](https://raw.githubusercontent.com/berecik/django_orm_bridge/main/docs/generated-crate.md): files, the plain and `seaorm` builds, the two-file rule, WebAssembly, the interface trait, metadata and field handles
 - [The JSON form](https://raw.githubusercontent.com/berecik/django_orm_bridge/main/docs/json-form.md): how a model serialises, Django's own text for every field kind
 - [Decorators](https://raw.githubusercontent.com/berecik/django_orm_bridge/main/docs/decorators.md): `@shared` (the accepted Python subset and every refusal message; on a `SharedModel`, members that use querysets, relations and other members, printed as Rust that takes the store), `@expression`, `rust="native"`

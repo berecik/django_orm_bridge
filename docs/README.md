@@ -7,6 +7,7 @@ overview is the [README](../README.md); a complete, tested program is
 | Page | What it covers |
 |---|---|
 | [quickstart.md](quickstart.md) | From a Django project to Rust that queries its models like Django, in eight steps |
+| [layers.md](layers.md) | The three layers of an application (Django, the Rust service, a front), what is written once in each, and what is still hand-written on a front |
 | [generated-crate.md](generated-crate.md) | The crate `generate` writes: files, the plain and `seaorm` builds, the two-file rule, WebAssembly, the interface, metadata and field handles |
 | [json-form.md](json-form.md) | How a model serialises: Django's own text for every field kind |
 | [decorators.md](decorators.md) | `@shared` (the accepted Python subset and every refusal), `@expression`, `rust="native"` |
