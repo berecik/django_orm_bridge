@@ -1,0 +1,50 @@
+# The generated tests
+
+The three tests every generated crate has: `serde.rs` (Django's rows read and written back,
+without a database), `smoke.rs` and `parity.rs` (with the feature `seaorm` and a database).
+
+`tests/serde.rs` runs in the plain build; the other two need the feature and the database of
+`DATABASE_URL`. A CI job for a generated crate, with `rows.json` and `parity.json` written by
+`manage.py orm_bridge parity --rows rows.json --out parity.json` on the same database:
+
+```sh
+BRIDGE_ROWS_FILE=rows.json cargo test                     # plain: serde.rs
+DATABASE_URL=... BRIDGE_PARITY_FILE=parity.json BRIDGE_MEDIA_URL=... cargo test --features seaorm
+cargo check --target wasm32-unknown-unknown               # the plain build for the browser
+```
+
+`parity --rows` is what the serde test reads: the rows Django holds, in the JSON form, so the
+test proves that Rust reads Django's data and writes it as Django would, without a database. Each
+entry is `{"model": "app.Model", "row": {...}}`; a model with `FloatField` columns also gets
+`"floats"`, the exact bits of each as hex (`{"value": "0x3fb999999999999a", "maybe": null}`), which
+the test compares with `f64::to_bits()` of the field read: comparing JSON numbers as numbers
+would not catch a lossy parse, nor tell `-0.0` from `0.0`.
+
+- **`tests/serde.rs`** reads every row of `manage.py orm_bridge parity --rows rows.json` as its
+  model and writes it back, comparing the JSON exactly: `BRIDGE_ROWS_FILE=rows.json cargo test
+  --test serde`. A datetime is written in Django's current time zone; a naive one (`USE_TZ =
+  False`) stops `parity --rows`, as the JSON form needs an offset. It fails on a model the
+  crate does not have, on a row that differs or does not read, and on a file with entries none of
+  which it compared. Without `BRIDGE_ROWS_FILE` it is skipped.
+
+- **`tests/smoke.rs`** first calls `ensure_schema`, then inserts one row of every managed model,
+  parents first, from the type map's samples, reads it back and compares every column it set,
+  updates one column and compares it, and deletes its rows children first through
+  `delete_cascade`. It runs in a transaction with constraints checked immediately and rolls it
+  back, so it leaves no rows behind even when it fails (sequences of auto-increment keys still
+  advance). Unmanaged models are not inserted.
+  A model that needs a row of itself, or a cycle of non-nullable relations, stops generation:
+  `smoke test: cycle of required relations through <models>`.
+- **`tests/parity.rs`** checks that the generated bodies compute what Python computes. Write the
+  Python values with `manage.py orm_bridge parity --out parity.json` on a database with rows, then
+  run `BRIDGE_PARITY_FILE=parity.json BRIDGE_MEDIA_URL=<MEDIA_URL> DATABASE_URL=<same database>
+  cargo test --features seaorm --test parity`. Two integers compare as integers; any other two
+  numbers compare as `f64` with `==`, so a float compares exactly (the file holds the shortest
+  text of each double, read back exactly), `-0.0` equals `0.0`, and an int equals a float of the
+  same value (an int beyond 2^53 is rounded to `f64` first). Infinities and NaN are written
+  `{"float": "inf"}`, `{"float": "-inf"}`, `{"float": "nan"}` and compare by that text, so NaN
+  equals NaN. A row on which the Python member raised `ZeroDivisionError` or `OverflowError`, the
+  accepted differences below, is skipped and counted; any other exception stops `orm_bridge
+  parity`, naming model, pk and member, and so does a primary key with no JSON form (only ints,
+  strings and UUIDs have one). The test fails on a member the crate does not have, and on a file
+  with entries none of which it compared. Without `BRIDGE_PARITY_FILE` it is skipped.

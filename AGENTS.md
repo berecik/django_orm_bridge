@@ -11,7 +11,10 @@ crate has one plain, serialisable struct per Django model (serde; builds for WAS
 feature `seaorm` the same structs are SeaORM entities. Model logic marked with `@shared` or
 `@expression` on the Django model is carried to Rust.
 
-`README.md` is the complete reference. `llms.txt` is its index.
+The reference is in [`docs/`](docs/README.md), one page per topic; the rules below in detail are
+[docs/for-agents.md](docs/for-agents.md). [`llms.txt`](llms.txt) indexes the pages with raw URLs,
+[`llms-full.txt`](llms-full.txt) holds the README and every page in one file, and
+[`examples/library`](examples/library/README.md) is a complete, tested program.
 
 ## In a project that uses it
 
@@ -35,12 +38,13 @@ feature `seaorm` the same structs are SeaORM entities. Model logic marked with `
   Rust method, the SQL, or the refusal) without generating anything. The commands need a
   database migrated by Django; use a local or throw-away one.
 - A refusal names the file, line and construct. Rewrite the member inside the accepted subset
-  (README, "Decorators"), or mark it `rust="native"` and write it in the custom file. Do not
+  ([docs/decorators.md](docs/decorators.md)), or mark it `rust="native"` and write it in the custom file. Do not
   approximate.
 - Use the models like Django on a store: `Model::objects(&store).filter(..).order_by(..).to_vec()`,
   relation accessors, `create`/`update`/`delete`, `model.save(&store)`; `SeaOrmStore` (feature
   `seaorm`) on the database, `MemoryStore` without one. The generated crate's own `AGENTS.md`
-  repeats these rules; the README's "Cookbook" has the recipes.
+  repeats these rules; [docs/cookbook.md](docs/cookbook.md) has the recipes,
+  [docs/stores.md](docs/stores.md) how to choose a store.
 - Verify: `makemigrations --check --dry-run`; `export --check` and `generate --check`; in the
   crate `cargo test`, `cargo test --features seaorm` (with `DATABASE_URL`), and
   `cargo check --target wasm32-unknown-unknown`.
@@ -52,9 +56,10 @@ Claude Code users can install the skill that carries these workflows:
 ## Working on this repository
 
 Layout: `python/` is the Django package (`django_orm_bridge/`: decorators, export, the
-translator, targets and their Django templates, the management command) with its tests and the
-example project; `rust/` is the support crate; `skills/` and `.claude-plugin/` are the Claude
-Code plugin.
+translator, targets and their Django templates, the management command) with its tests, the test
+project (`tests/example/`) and `scripts/build_llms_full.py`; `rust/` is the support crate;
+`examples/library/` is the runnable example; `docs/` is the documentation; `skills/` and
+`.claude-plugin/` are the Claude Code plugin. Details: [docs/developing.md](docs/developing.md).
 
 ```sh
 docker compose up -d db                     # throw-away PostGIS on 127.0.0.1:5444
@@ -62,6 +67,7 @@ cd python && uv run pytest -W error         # -m "not rust" skips the tests that
 cd rust && cargo test --no-default-features && cargo test --features seaorm
 cd rust && cargo clippy --all-targets --features seaorm -- -D warnings
 cd rust && cargo check --target wasm32-unknown-unknown --no-default-features
+python3 python/scripts/build_llms_full.py   # after editing README.md or docs/: rewrites llms-full.txt
 ```
 
 Rules of the code base:
@@ -75,6 +81,10 @@ Rules of the code base:
 - Behaviour is proven end to end: `python/tests/test_e2e.py` generates a crate from the example
   project and runs it against Django's own results (rows, member values) in three builds. A
   change of generated code needs such a proof, not only a test of the rendered text.
+- Documentation is part of a change: the docs page of the behaviour, `llms-full.txt` (by the
+  script), and, when the example's models or the generated code change, `examples/library`
+  (regenerate as its README says). `python/tests/test_docs.py` and
+  `python/tests/test_example_library.py` fail otherwise.
 - Version floors (Python 3.13, Django 5.2, Rust 1.94) are tested by the CI floor jobs; do not
   use newer language features.
 - Only throw-away databases. Never read or write `.env` files.

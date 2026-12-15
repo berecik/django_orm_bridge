@@ -13,7 +13,7 @@ from pathlib import Path
 from ...generate import CUSTOM_DIR
 
 NO_FEATURE = ('Cargo.toml has no feature "seaorm": add the [features] block and make sea-orm optional '
-              "(see README, Upgrading from 0.1)")
+              "(see docs/upgrading.md, Upgrading from 0.1)")
 _GATE = re.compile(r'#\[cfg\(\s*feature\s*=\s*"seaorm"\s*\)\]')
 _FILE_GATE = re.compile(r'#!\[cfg\(\s*feature\s*=\s*"seaorm"\s*\)\]')
 # What a generated model module has only with the feature: SeaORM's derive output, the Relation
@@ -67,4 +67,4 @@ def after_write(out: Path) -> list[str]:
     if not files:
         return []
     return [f'these custom files name SeaORM outside #[cfg(feature = "seaorm")], so the plain build fails '
-            f"until they are gated (see README, Upgrading from 0.1): {', '.join(files)}"]
+            f"until they are gated (see docs/upgrading.md, Upgrading from 0.1): {', '.join(files)}"]

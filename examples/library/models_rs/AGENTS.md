@@ -39,6 +39,17 @@ let products = shops[0].products(&store).count().await?;
 ```
 
 `store` is a `django_orm_bridge::Store`: `MemoryStore::new(<crate>::registry())` (plain, in memory,
-WebAssembly) or, with the feature `seaorm`, `SeaOrmStore::new(db)` on a database Django migrated
-(`store.begin()` for a transaction). The tool's README has the whole interface and a cookbook:
-https://github.com/berecik/django_orm_bridge#readme
+WebAssembly; call `mark_all_complete()` after loading every row, so relation steps may read them)
+or, with the feature `seaorm`, `SeaOrmStore::new(db)` on a database Django migrated
+(`store.begin()` for a transaction).
+
+## Documentation
+
+One page per topic, with raw URLs for tools in https://raw.githubusercontent.com/berecik/django_orm_bridge/main/llms.txt:
+
+- the interface (objects, querysets, relations, errors): https://github.com/berecik/django_orm_bridge/blob/main/docs/django-interface.md
+- lookups and their rules: https://github.com/berecik/django_orm_bridge/blob/main/docs/queries.md
+- the stores: https://github.com/berecik/django_orm_bridge/blob/main/docs/stores.md
+- `@shared`, `@expression` and every refusal: https://github.com/berecik/django_orm_bridge/blob/main/docs/decorators.md
+- recipes: https://github.com/berecik/django_orm_bridge/blob/main/docs/cookbook.md
+- the rules for coding agents: https://github.com/berecik/django_orm_bridge/blob/main/docs/for-agents.md

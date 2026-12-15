@@ -142,7 +142,7 @@ use crate::model::{
 };
 use crate::types::{Date, DateTime, Decimal, IpNetwork, Json, Time, Uuid};
 
-/// A value in a condition, in the JSON form of a model's field (the README's table): a decimal is
+/// A value in a condition, in the JSON form of a model's field (the table in docs/json-form.md): a decimal is
 /// a string at the field's scale, a datetime ISO 8601 with its offset, a geometry
 /// `{"srid", "wkt"}`.
 pub type Value = serde_json::Value;

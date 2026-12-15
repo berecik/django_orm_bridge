@@ -36,7 +36,7 @@ HEADER_GENERATED = GENERATED_HEADER
 HEADER_ONCE = "// Created once by django_orm_bridge. This file is yours; it is never overwritten."
 
 # The oldest Rust release the generated crate builds on, as the support crate's `rust-version`:
-# two releases before the newest one in use (see the README's supported versions).
+# two releases before the newest one in use (see the supported versions in the README).
 RUST_VERSION = "1.94"
 # The SeaORM line and features of the support crate (`rust/Cargo.toml`), plus decimals.
 SEA_ORM_VERSION = "1.1.20"

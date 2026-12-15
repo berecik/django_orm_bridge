@@ -104,6 +104,13 @@ def test_the_library_example_is_current_and_prints_what_its_readme_says(example,
     offline = expected_output("offline").split("\n", 1)[1]
     assert offline in done.stdout
 
+    # the repository README's miniature (the same code, test_docs.py): prints what its comments say
+    done = example.cargo(APP, "run", "--locked", "--quiet", "--bin", "readme")
+    assert done.returncode == 0, done.stderr
+    block = re.search(r"```rust\n(.*?)```", (REPO / "README.md").read_text(encoding="utf-8"), re.DOTALL)[1]
+    said = [line.rsplit("// ", 1)[1] for line in block.splitlines() if "println!" in line and "// " in line]
+    assert done.stdout == "".join(f"{line}\n" for line in said), done.stdout
+
     # the generated crate's own tests: serde without a database, smoke and parity with one
     done = example.cargo(CRATE, "test", env={"BRIDGE_ROWS_FILE": str(rows)})
     assert done.returncode == 0, done.stdout + done.stderr

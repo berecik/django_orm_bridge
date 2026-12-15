@@ -22,6 +22,8 @@ cd rust && cargo clippy --all-targets --features seaorm -- -D warnings
 cd rust && cargo check --target wasm32-unknown-unknown --no-default-features
 ```
 
+The full list of checks, and what each test needs, is in [docs/developing.md](docs/developing.md).
+
 ## What a change needs
 
 - **A proof against Django** for anything that changes generated code or a store: the
@@ -32,4 +34,9 @@ cd rust && cargo check --target wasm32-unknown-unknown --no-default-features
 - **The plain build stays database-free** and compiles for WASM; SeaORM stays behind the
   `seaorm` feature.
 - **The supported floors hold**: Python 3.13, Django 5.2, Rust 1.94.
-- An entry in [CHANGELOG.md](CHANGELOG.md), and the README section it touches.
+- An entry in [CHANGELOG.md](CHANGELOG.md), and the page of [docs/](docs/README.md) it touches;
+  then `python3 python/scripts/build_llms_full.py` to rewrite `llms-full.txt` (a test fails when
+  it is not current, or when a link between the docs breaks).
+- When the example's models or the generated code change, regenerate
+  [examples/library](examples/library/README.md) as its README says: its test compares the
+  committed crate, rows and program output.

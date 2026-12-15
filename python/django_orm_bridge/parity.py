@@ -30,8 +30,8 @@ from django.utils import timezone
 from .export import describe
 
 
-# What the translated subset can raise where Rust gives another result instead (see the README's
-# differences from Django): `/`, `//` and `%` by zero, and an integer too large for a float in
+# What the translated subset can raise where Rust gives another result instead (see
+# docs/differences-from-django.md): `/`, `//` and `%` by zero, and an integer too large for a float in
 # float arithmetic. Not comparing such a row is an accepted difference; anything else is a bug.
 ACCEPTED = (ZeroDivisionError, OverflowError)
 

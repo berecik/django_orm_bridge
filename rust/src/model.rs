@@ -150,7 +150,7 @@ impl OrderMeta {
     }
 }
 
-/// What a column holds, as the JSON form of a model writes it (see the README's table).
+/// What a column holds, as the JSON form of a model writes it (the table in docs/json-form.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum FieldKind {

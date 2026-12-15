@@ -611,7 +611,7 @@ def test_the_crate_is_clippy_clean(crate):
 DATA = Path(__file__).parent / "data"
 ALIAS = 'the target "seaorm" is now "rust" (SeaORM is its feature "seaorm"); this name goes away in 0.3'
 NO_FEATURE = ('Cargo.toml has no feature "seaorm": add the [features] block and make sea-orm optional '
-              "(see README, Upgrading from 0.1)")
+              "(see docs/upgrading.md, Upgrading from 0.1)")
 
 
 def test_seaorm_alias_works_and_says_so(tmp_path, capsys):
@@ -628,7 +628,7 @@ def files_of(crate) -> dict[str, bytes]:
 
 
 def upgrade_cargo_toml(crate, bridge=None):
-    """The `Cargo.toml` change of the README's "Upgrading from 0.1"."""
+    """The `Cargo.toml` change of "Upgrading from 0.1" in docs/upgrading.md."""
     manifest = crate / "Cargo.toml"
     text = manifest.read_text()
     text = text.replace("[dependencies]\n", '[features]\ndefault = []\nseaorm = ["dep:sea-orm", '
@@ -665,7 +665,7 @@ def test_a_crate_generated_by_0_1_is_upgraded_in_place(tmp_path, capsys):
     # the custom files of 0.1 name SeaORM ungated: the plain build fails until their owner gates them
     err = capsys.readouterr().err
     assert ('warning: these custom files name SeaORM outside #[cfg(feature = "seaorm")], so the plain build fails '
-            "until they are gated (see README, Upgrading from 0.1): src/custom/auth/group.rs, ") in err
+            "until they are gated (see docs/upgrading.md, Upgrading from 0.1): src/custom/auth/group.rs, ") in err
     assert "src/custom/shop/product.rs" in err and "src/custom/shapes/reading.rs" not in err   # created by 0.2
     generate(tmp_path, "--check")
 
@@ -678,7 +678,7 @@ def test_gated_custom_files_are_not_reported(tmp_path, capsys):
     new = render(describe()).once["src/custom/shop/product.rs"]
     assert not names_seaorm_ungated(new)
     assert not names_seaorm_ungated('#![cfg(feature = "seaorm")]\n' + old)
-    # the README's one-line gate, on each item that names SeaORM
+    # the one-line gate of docs/upgrading.md, on each item that names SeaORM
     gated = re.sub(r"(?m)^(use sea_orm|#\[async_trait\])", '#[cfg(feature = "seaorm")]\n\\1', old)
     gated = gated.replace('#[cfg(feature = "seaorm")]\n#[async_trait]', '#[cfg(feature = "seaorm")]\n#[async_trait]')
     assert not names_seaorm_ungated(gated.replace(

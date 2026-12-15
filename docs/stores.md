@@ -1,0 +1,117 @@
+# Stores
+
+Where the rows are: the `Store` trait a queryset runs on, the contract a store implements, and the
+two stores, `MemoryStore` (plain Rust, WebAssembly) and `SeaOrmStore` (PostgreSQL, feature `seaorm`).
+
+## Choosing a store
+
+| | `MemoryStore` | `SeaOrmStore` |
+|---|---|---|
+| Build | plain (no feature), builds for `wasm32-unknown-unknown` | the feature `seaorm` |
+| Rows | held in memory as the [JSON form](json-form.md), loaded by you (`load_parity_rows`, `load_json`, `load`) | a PostgreSQL database Django migrated |
+| Writes | no defaults, no `auto_now`, no foreign-key check | Django's defaults, `auto_now(_add)`, the database's constraints |
+| `@expression` members | the values you load (`load_expression_values`) | their SQL |
+| Transactions | none | `store.begin()`, `commit()`, `rollback()` |
+| Use it for | the browser, offline clients, caches, tests | the service |
+
+The same queryset code runs on both: [`examples/library/app`](../examples/library/README.md) runs
+one function on each and prints the same answers.
+
+## The `Store` trait
+
+`django_orm_bridge::Store` is the trait every store implements: `get`, `list`, `count`, `insert`,
+`update`, `save`, `delete` and `expression_values`, each generic over the model, and the bulk
+`update_where(query, changes)` and `delete_where(query)`, whose default bodies go row by row
+through the others (so a store need not write them; the SQL store makes them one statement and one
+transaction). Each write is a Django operation: `insert` is `objects.create` (a SQL store applies
+the defaults, `auto_now_add` and `auto_now`); `save` is `save()` (`auto_now` set); `update(pk,
+changes)` is `save(update_fields=...)` (`auto_now` set; no changes, nothing written);
+`update_where` is `QuerySet.update` (no `auto_now`, no defaults; no changes: 0, nothing touched);
+`delete`/`delete_where` are `delete()` and return `Deleted { total, by_model }`, Django's `(total,
+{label: n})`. `update_where` and `delete_where` refuse a sliced query with Django's messages.
+`MemoryStore` has no clock and no defaults: it applies none of them (a cache in front of a server
+gets those values from the server's answer). They return
+futures that are `Send` except on `wasm32` (`MaybeSend`), so code generic over `S: Store` can be
+spawned on a multi-threaded Tokio runtime and still builds for the browser; an implementation
+writes them as `async fn`. A store implements the query contract of `django_orm_bridge::query`
+(summarised in [queries.md](queries.md#what-a-store-implements); in full in the documentation of the
+module [`django_orm_bridge::query`](https://docs.rs/django_orm_bridge/latest/django_orm_bridge/query/index.html),
+and of the writes in [`django_orm_bridge::store`](https://docs.rs/django_orm_bridge/latest/django_orm_bridge/store/index.html))
+and calls `query.check()` first.
+
+A store of your own (a remote one, say) implements the eight required methods as `async fn`s
+with these semantics; the end-to-end test proves the two stores here against Django's own answers
+(`python/tests/e2e/queries.py`), which is the standard a new store should meet.
+
+## `MemoryStore`
+
+`MemoryStore` (plain, WASM-clean, `Send + Sync`) holds the rows in memory as the models' JSON form
+and evaluates every query in plain Rust: lookups, `and`/`or`/`not`, relation steps through the
+registry's metadata (forward, reverse, many-to-many through the through table's rows), ordering
+with NULLs as PostgreSQL places them, slices, and distances on a sphere of radius 6371008.8 m
+(between points; other geometries are refused). Rows are indexed by primary key (compared by kind:
+`"9.5"` and `"9.50"` are one key), a relation step is a hash set of related keys built once per
+query, and a cascading delete walks a work list: loading 20 000 rows takes about 10 ms and a
+relation step over 20 000 × 20 000 rows about 7 ms in a release build, and a chain of 100 000
+cascades needs no deep stack. Text orders by code point. `MemoryStore::new(
+models::registry())` takes the generated crate's metadata by label; `load`, `load_json` and
+`load_parity_rows` (the output of `parity --rows`) fill it, `load_expression_values` holds the
+values of `@expression` members, which a filter or an order by a member reads (a row without
+one: `NotCached`). A relation step and a cascade read only the models the store has been told
+it holds in full: `mark_complete::<M>()` (or `mark_complete_label(label)`) for one model,
+`mark_all_complete()` after loading a whole `parity --rows`; without it they answer
+`StoreError::NotCached { model, what }`, never a result computed from part of the rows.
+`rows_json(label)` gives the rows a model holds. It applies no defaults: a field `New` leaves out is NULL when the field is
+nullable, an integer key is the largest one plus 1, anything else missing is refused (the SQL
+store applies Django's defaults). `delete` follows `on_delete`: CASCADE, PROTECT (refused even when
+the same delete would remove the protecting row), RESTRICT (refused unless that row goes too),
+SET_NULL, SET_DEFAULT (with a constant default), DO_NOTHING; the database-level forms likewise.
+The end-to-end test runs a list of Django querysets on the example apps against it and against the
+SQL store, and compares what Django answered: the pks and their order, `count`, `exists`,
+`first`, `last`, `get` and its errors, `values_list` and the number of rows a `delete` removes
+(`tests/e2e/queries.py`).
+
+## `SeaOrmStore`
+
+`SeaOrmStore` (feature `seaorm`) is the store of a PostgreSQL database Django migrated, through
+SeaORM: `SeaOrmStore::new(db)` wraps a `DatabaseConnection` (`connection()` lends it back for
+SeaORM code, `into_inner()` returns it), or a `DatabaseTransaction` for writes that must be
+atomic:
+
+```rust
+let store = SeaOrmStore::new(Database::connect(url).await?);
+let tx = store.begin().await?;                         // SeaOrmStore<DatabaseTransaction>
+let shop = shop::Model::objects(&tx).create(new_shop).await?;
+product::Model::objects(&tx).create(product::New { shop_id: shop.id, ..new_product }).await?;
+tx.commit().await?;                                    // or rollback(), or drop it: nothing is written
+```
+
+A query becomes one `SELECT` on the model's entity, every value a bound parameter, names taken from
+the generated metadata only. A relation step is an `EXISTS (…)` subquery (never a join, so a row
+comes once; no `DISTINCT` is written), the case-insensitive lookups `UPPER(col) LIKE UPPER($1)
+ESCAPE '\'`, a negated field lookup `NOT (… AND col IS NOT NULL)` as Django writes `exclude`, the
+geographic ones `ST_DWithin` on a geography column and `ST_DistanceSphere` on a geometry one, an
+`@expression` member its generated SQL; `store.select_sql(query)` gives the statement. Writes go
+through the generated functions, so Django's defaults, `auto_now(_add)` and a `FileField`'s empty
+name hold on `create` and `save`; a queryset's `update` is one `UPDATE` (without `auto_now`, as
+Django), `delete` the generated `delete_cascade_many` (one collector, `PROTECT` refused with
+`StoreError::Refused`). Each write runs in a transaction of its own (a savepoint inside one). The
+store never creates or alters a table. A unique violation is `StoreError::Conflict`, a dangling
+key `StoreError::ForeignKey` (Django's keys are deferred: in a transaction, at its commit). Every
+generated model implements `SeaOrmModel` (its entity, `New`/`Changes` as active models, its
+write-time values, its members' SQL, its delete), which `BridgeModel::SEA_ORM` makes reachable from
+code that knows only `M: BridgeModel`.
+
+## Known limits
+
+For later versions: `MemoryStore` checks no foreign key on a write (the SQL
+store gets the database's error); stores read and write whole rows only (a remote store that hides
+a column has no partial form yet), and keys `MemoryStore` assigns offline (the largest plus one)
+will collide with keys the server assigns.
+
+## Planned additions
+
+Additive, so not breaking: an atomic batch of write operations on the
+`Store` trait (with a default that runs them in sequence), idempotency keys and row versions on
+writes (for retries and offline `save`), and subscriptions as a separate trait (`WatchStore:
+Store`), keyed by the canonical query.
