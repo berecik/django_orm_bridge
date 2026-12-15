@@ -382,7 +382,7 @@ def test_orderings_resolved_one_after_another_are_all_checked(monkeypatch):
     from django.db.models import OuterRef, Subquery
     from tests.example.shapes.models import AccountProxy
 
-    names = [f"first_name" if n % 2 else "username" for n in range(40)] + ["password"]
+    names = ["first_name" if n % 2 else "username" for n in range(40)] + ["password"]
     first = Subquery(AccountProxy.objects.exclude(pk=OuterRef("owner")).order_by(*names).values("id")[:1])
     text = _refused(monkeypatch, Token, "ordered", first, "int")
     assert "shapes.Account.password" in text, text
