@@ -1,0 +1,139 @@
+[
+ {
+  "model": "library.Author",
+  "row": {
+   "id": 1,
+   "name": "Ursula K. Le Guin",
+   "born": "1929-10-21"
+  }
+ },
+ {
+  "model": "library.Author",
+  "row": {
+   "id": 2,
+   "name": "Stanisław Lem",
+   "born": "1921-09-12"
+  }
+ },
+ {
+  "model": "library.Author",
+  "row": {
+   "id": 3,
+   "name": "Anonymous",
+   "born": null
+  }
+ },
+ {
+  "model": "library.Book",
+  "row": {
+   "id": 1,
+   "author_id": 1,
+   "title": "A Wizard of Earthsea",
+   "subtitle": null,
+   "price": "9.99",
+   "published": "1968-11-01T00:00:00+00:00"
+  }
+ },
+ {
+  "model": "library.Book",
+  "row": {
+   "id": 2,
+   "author_id": 1,
+   "title": "The Dispossessed",
+   "subtitle": "An Ambiguous Utopia",
+   "price": "12.50",
+   "published": "1974-05-01T00:00:00+00:00"
+  }
+ },
+ {
+  "model": "library.Book",
+  "row": {
+   "id": 3,
+   "author_id": 2,
+   "title": "Solaris",
+   "subtitle": null,
+   "price": "11.00",
+   "published": "1961-06-01T00:00:00+00:00"
+  }
+ },
+ {
+  "model": "library.Book",
+  "row": {
+   "id": 4,
+   "author_id": 2,
+   "title": "Summa Technologiae",
+   "subtitle": null,
+   "price": "24.90",
+   "published": null
+  }
+ },
+ {
+  "model": "library.Book_tags",
+  "row": {
+   "id": 1,
+   "book_id": 1,
+   "tag_id": 2
+  }
+ },
+ {
+  "model": "library.Book_tags",
+  "row": {
+   "id": 2,
+   "book_id": 2,
+   "tag_id": 1
+  }
+ },
+ {
+  "model": "library.Book_tags",
+  "row": {
+   "id": 3,
+   "book_id": 2,
+   "tag_id": 2
+  }
+ },
+ {
+  "model": "library.Book_tags",
+  "row": {
+   "id": 4,
+   "book_id": 3,
+   "tag_id": 1
+  }
+ },
+ {
+  "model": "library.Book_tags",
+  "row": {
+   "id": 5,
+   "book_id": 3,
+   "tag_id": 2
+  }
+ },
+ {
+  "model": "library.Book_tags",
+  "row": {
+   "id": 6,
+   "book_id": 4,
+   "tag_id": 3
+  }
+ },
+ {
+  "model": "library.Tag",
+  "row": {
+   "id": 1,
+   "name": "sf"
+  }
+ },
+ {
+  "model": "library.Tag",
+  "row": {
+   "id": 2,
+   "name": "classic"
+  }
+ },
+ {
+  "model": "library.Tag",
+  "row": {
+   "id": 3,
+   "name": "essays"
+  }
+ }
+]

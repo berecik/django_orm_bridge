@@ -1,0 +1,12 @@
+[
+  {"model": "library.author", "pk": 1, "fields": {"name": "Ursula K. Le Guin", "born": "1929-10-21"}},
+  {"model": "library.author", "pk": 2, "fields": {"name": "Stanisław Lem", "born": "1921-09-12"}},
+  {"model": "library.author", "pk": 3, "fields": {"name": "Anonymous", "born": null}},
+  {"model": "library.tag", "pk": 1, "fields": {"name": "sf"}},
+  {"model": "library.tag", "pk": 2, "fields": {"name": "classic"}},
+  {"model": "library.tag", "pk": 3, "fields": {"name": "essays"}},
+  {"model": "library.book", "pk": 1, "fields": {"author": 1, "title": "A Wizard of Earthsea", "subtitle": null, "price": "9.99", "published": "1968-11-01T00:00:00Z", "tags": [2]}},
+  {"model": "library.book", "pk": 2, "fields": {"author": 1, "title": "The Dispossessed", "subtitle": "An Ambiguous Utopia", "price": "12.50", "published": "1974-05-01T00:00:00Z", "tags": [1, 2]}},
+  {"model": "library.book", "pk": 3, "fields": {"author": 2, "title": "Solaris", "subtitle": null, "price": "11.00", "published": "1961-06-01T00:00:00Z", "tags": [1, 2]}},
+  {"model": "library.book", "pk": 4, "fields": {"author": 2, "title": "Summa Technologiae", "subtitle": null, "price": "24.90", "published": null, "tags": [3]}}
+]
