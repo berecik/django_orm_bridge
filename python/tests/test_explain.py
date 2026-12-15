@@ -59,6 +59,7 @@ def test_a_model(capsys):
         "member shop_lon: shared",
         "member shop_size: shared",
         "member siblings: shared",
+        "manager objects: django.db.models.manager.ManagerFromProductQuerySet (plain)",
     ]
 
 
@@ -190,4 +191,4 @@ def test_a_models_manager_and_whether_it_is_plain(capsys, settings):
     found = json.loads(explain(capsys, "shapes.Club", "--format", "json")[0])["manager"]
     assert found == {"name": "objects", "class": "tests.example.shapes.models.Named", "plain": "declared"}
     # Django's plain manager: no line
-    assert not any(line.startswith("manager ") for line in explain(capsys, "shop.Product")[0].splitlines())
+    assert not any(line.startswith("manager ") for line in explain(capsys, "shop.Shop")[0].splitlines())

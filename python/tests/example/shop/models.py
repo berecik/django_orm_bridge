@@ -214,11 +214,21 @@ class Shop(SharedModel):
     def top_price(self) -> int | None: ...
 
 
+class ProductQuerySet(models.QuerySet):
+    """A QuerySet with a method of its own only: its manager (as_manager) is plain, so the members
+    that read `self.products` go through it (the proof compares them with Django)."""
+
+    def cheap(self):
+        return self.filter(price_cents__lt=300)
+
+
 class Product(SharedModel):
     shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name="products")
     title = models.CharField(max_length=64)
     price_cents = models.IntegerField(default=0)
     note = models.TextField(null=True)
+
+    objects = ProductQuerySet.as_manager()
 
     @property
     @shared

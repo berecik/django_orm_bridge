@@ -760,3 +760,43 @@ def test_a_relation_to_a_user_model_reads_through_usermanager():
 
     assert type(Account._default_manager).__name__ == "UserManager"
     assert database(tree_of(Club, "fan_count")) == "async"
+
+
+def test_a_from_queryset_manager_is_judged_by_what_django_generated():
+    # the automated check of the third round: a name on a class that sets `_queryset_class` is
+    # exempt only when it is the proxy Django generated for that QuerySet's own method
+    from django.db import models
+
+    from django_orm_bridge.translate import plain_reason
+
+    class Extras(models.QuerySet):
+        def recent(self):
+            return self.order_by("-id")
+
+    generated = models.Manager.from_queryset(Extras)
+    assert plain_reason(generated()) is None                       # only extra methods: plain
+    assert plain_reason(Extras.as_manager()) is None
+    # a hand-written `all` on the manager class (Django's QuerySet has `all`; this is no proxy)
+    hand_all = type("HandAll", (generated,), {"__module__": "project.managers",
+                                              "all": lambda self: self.get_queryset().filter(id=1)})
+    assert plain_reason(hand_all()) == "HandAll.all"
+    # a class that sets `_queryset_class` itself and defines an interface name the QuerySet lacks
+    lacking = type("Lacking", (models.Manager,), {"__module__": "project.managers", "_queryset_class": Extras,
+                                                  "get_queryset": lambda self: super(type(self), self).get_queryset()})
+    assert plain_reason(lacking()) == "Lacking.get_queryset"
+    # a value that has `__wrapped__` but not the QuerySet's own method is no proxy either
+    def fake(self):
+        return None
+    fake.__wrapped__ = Extras.recent
+    wrapped = type("Wrapped", (models.Manager,), {"__module__": "project.managers", "_queryset_class": Extras,
+                                                  "filter": fake})
+    assert plain_reason(wrapped()) == "Wrapped.filter"
+
+
+
+def test_the_example_reads_products_through_a_genuine_as_manager():
+    from django_orm_bridge.translate import plain_reason
+
+    assert type(Product._default_manager).__name__ == "ManagerFromProductQuerySet"
+    assert plain_reason(Product._default_manager) is None
+    assert database(tree_of(Shop, "product_total")) == "async"   # in the proof

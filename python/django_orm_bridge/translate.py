@@ -382,6 +382,19 @@ def declared_plain() -> set:
     return found
 
 
+def _proxy(qs, name: str, value) -> bool:
+    """Whether `value` is the method Django's `from_queryset(qs)` generated for the QuerySet class's
+    own method `name` (judged then through the QuerySet class): a missing side is never a match."""
+    if qs is None:
+        return False
+    wrapped = getattr(value, "__wrapped__", None)
+    own = getattr(qs, name, None)
+    if wrapped is None or own is None or wrapped is not own:
+        return False
+    generated = BaseManager._get_queryset_methods(qs).get(name)
+    return generated is not None and getattr(generated, "__wrapped__", None) is own
+
+
 def plain_reason(manager) -> str | None:
     """None when the manager is plain; else `<Class>.<name>`, what disqualifies it."""
     if type(manager) in declared_plain():
@@ -392,10 +405,8 @@ def plain_reason(manager) -> str | None:
         for klass in cls.__mro__:
             if klass in plain:
                 continue
-            # a `from_queryset` class's proxies of its QuerySet's methods: judged by the QuerySet class
             qs = vars(klass).get("_queryset_class")
-            found = next((n for n, v in vars(klass).items() if n in taken
-                          and not (qs is not None and getattr(v, "__wrapped__", None) is getattr(qs, n, None))), None)
+            found = next((n for n, v in vars(klass).items() if n in taken and not _proxy(qs, n, v)), None)
             if found:
                 return f"{klass.__name__}.{found}"
             # a class of Django off the allowlist; a `from_queryset` class is made in Django's module
