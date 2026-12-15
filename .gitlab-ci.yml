@@ -117,7 +117,14 @@ rust:
       - rust/target
   script:
     - rustup target add wasm32-unknown-unknown
+    - rustup component add clippy rustfmt
     - cd rust
+    # formatted, and no Clippy warning in any feature set (wasm32 with the browser front too)
+    - cargo fmt --check
+    - cargo clippy --all-targets --no-default-features -- -D warnings
+    - cargo clippy --all-targets --features remote -- -D warnings
+    - cargo clippy --all-targets --features seaorm,remote-tokio -- -D warnings
+    - cargo clippy --target wasm32-unknown-unknown --features remote-web --example browser -- -D warnings
     - cargo test --no-default-features
     - cargo test --features seaorm
     - cargo test --features remote

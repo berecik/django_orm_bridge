@@ -618,9 +618,8 @@ fn query_of<M: BridgeModel>(query: Query<M>) -> Result<RawQuery, StoreError> {
 /// A write the server made whose row this caller may not read: the write is done, the row is not
 /// given (`Row(None)` in answer to `insert`, `update` or `save`).
 fn written_unreadable(label: &str) -> StoreError {
-    StoreError::NotCached {
+    StoreError::NotShown {
         model: label.to_owned(),
-        what: "the row written, which this caller may not read (the write was made)".to_owned(),
     }
 }
 

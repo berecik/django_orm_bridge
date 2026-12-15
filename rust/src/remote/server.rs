@@ -40,21 +40,43 @@ pub struct Limits {
     /// peer.
     pub send_timeout: std::time::Duration,
     /// The operator's hook (default none): called with every error of a request, whole, before it
-    /// is reduced for the wire, and the request's id. What reaches it may hold what never goes to
-    /// a client: a database driver's text, a statement, a row's values, a constraint's name, the
+    /// is reduced for the wire ([`ErrorEvent`]). What reaches it may hold what never goes to a
+    /// client: a database driver's text, a statement, a row's values, a constraint's name, the
     /// caller's own values. Log it on the server; never send it to a client.
     pub on_error: Option<ErrorHook>,
     /// The most relation steps (`via`) in one request, counted after the policy's narrowings are
     /// composed in (default 16): a request with more is refused before any store call, with a
     /// text naming the limit. A step into a model whose read rule crosses a relation counts two.
     pub relation_steps: usize,
+    /// How long `serve` waits for the client's hello (default 30 s): a peer that sends nothing
+    /// loses the connection.
+    pub hello_timeout: std::time::Duration,
+    /// How long a connection may stay idle, no message and no request running, before `serve`
+    /// closes it with the reason (default none: a connection lives as long as its peer).
+    pub idle_timeout: Option<std::time::Duration>,
 }
 
 /// The operator's error hook ([`Limits::on_error`]): a plain function, so the limits stay `Copy`
 /// and the hook is `Send` and `Sync` (and builds for wasm32). It logs through a global logger
 /// (`log`, `tracing`).
 #[derive(Clone, Copy)]
-pub struct ErrorHook(pub fn(u64, &StoreError));
+pub struct ErrorHook(fn(&ErrorEvent<'_>));
+
+/// What the operator's hook is called with: one error of a request.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct ErrorEvent<'a> {
+    /// The connection, numbered in this process from 1 as `serve` is called: the errors of one
+    /// connection share it (the caller is the application's to log when it calls `serve`).
+    pub connection: u64,
+    /// The request's id, as the client gave it.
+    pub request: u64,
+    /// The error, whole.
+    pub error: &'a StoreError,
+}
+
+/// The next connection's number.
+static CONNECTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl std::fmt::Debug for ErrorHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -78,6 +100,8 @@ impl Default for Limits {
             send_timeout: std::time::Duration::from_secs(30),
             on_error: None,
             relation_steps: 16,
+            hello_timeout: std::time::Duration::from_secs(30),
+            idle_timeout: None,
         }
     }
 }
@@ -97,7 +121,7 @@ impl Limits {
 
     /// The same limits with `hook` called on every error of a request, before it is reduced for
     /// the wire ([`Limits::on_error`]).
-    pub fn on_error(mut self, hook: fn(u64, &StoreError)) -> Limits {
+    pub fn on_error(mut self, hook: fn(&ErrorEvent<'_>)) -> Limits {
         self.on_error = Some(ErrorHook(hook));
         self
     }
@@ -105,6 +129,18 @@ impl Limits {
     /// The same limits with at most `n` relation steps in one request ([`Limits::relation_steps`]).
     pub fn relation_steps(mut self, n: usize) -> Limits {
         self.relation_steps = n;
+        self
+    }
+
+    /// The same limits with the hello awaited at most `timeout` ([`Limits::hello_timeout`]).
+    pub fn hello_timeout(mut self, timeout: std::time::Duration) -> Limits {
+        self.hello_timeout = timeout;
+        self
+    }
+
+    /// The same limits with an idle connection closed after `timeout` ([`Limits::idle_timeout`]).
+    pub fn idle_timeout(mut self, timeout: std::time::Duration) -> Limits {
+        self.idle_timeout = Some(timeout);
         self
     }
 
@@ -144,6 +180,13 @@ pub enum ServeError {
     /// A message that is not of protocol 1 and has no id to answer: the connection is closed.
     #[error("protocol error: {0}")]
     Protocol(String),
+    /// No hello within [`Limits::hello_timeout`], or an idle connection past
+    /// [`Limits::idle_timeout`]: the connection is closed.
+    #[error("the peer sent nothing within {after:?}")]
+    Timeout {
+        /// The limit.
+        after: std::time::Duration,
+    },
 }
 
 /// The server's side of one connection: the handshake (the client's protocol and schema hash
@@ -184,7 +227,34 @@ where
     D: Dispatch,
     C: MaybeSend + MaybeSync,
 {
-    let Some(text) = transport.recv().await? else {
+    let connection = CONNECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let hook = Hook {
+        connection,
+        hook: limits.on_error,
+        relation_steps: limits.relation_steps,
+    };
+    let first = {
+        let mut recv = pin!(transport.recv());
+        let mut timer = pin!(Timer::new(limits.hello_timeout));
+        poll_fn(|cx| {
+            if let Poll::Ready(message) = recv.as_mut().poll(cx) {
+                return Poll::Ready(Some(message));
+            }
+            if timer.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+            Poll::Pending
+        })
+        .await
+    };
+    let Some(first) = first else {
+        let error = ServeError::Timeout {
+            after: limits.hello_timeout,
+        };
+        closing(&mut transport, error.to_string(), limits, &mut Vec::new()).await;
+        return Err(error);
+    };
+    let Some(text) = first? else {
         return Ok(());
     };
     if text.len() > limits.message_bytes {
@@ -273,10 +343,18 @@ where
         }
         let event = {
             let mut recv = pin!(transport.recv());
+            let mut idle = pin!(limits.idle_timeout.map(Timer::new));
             poll_fn(|cx| {
                 drive(&mut running, &mut outbox, cx);
                 if !outbox.is_empty() {
                     return Poll::Ready(Event::Send);
+                }
+                // no message since the last one, and nothing running
+                if let Some(timer) = idle.as_mut().as_pin_mut()
+                    && timer.poll(cx).is_ready()
+                    && running.is_empty()
+                {
+                    return Poll::Ready(Event::Idle);
                 }
                 // the requests in flight and the answers not yet taken: at the limit nothing more
                 // is read (back-pressure on the peer)
@@ -291,6 +369,13 @@ where
         };
         let text = match event {
             Event::Send => continue,
+            Event::Idle => {
+                let error = ServeError::Timeout {
+                    after: limits.idle_timeout.unwrap_or_default(),
+                };
+                closing(&mut transport, error.to_string(), limits, &mut running).await;
+                break Err(error);
+            }
             Event::Message(Ok(None)) => break Ok(()),
             Event::Message(Err(error)) => break Err(error.into()),
             Event::Message(Ok(Some(text))) => text,
@@ -305,9 +390,7 @@ where
         }
         match serde_json::from_str::<Request>(&text) {
             Ok(Request { id, op }) => {
-                running.push(Box::pin(answer(
-                    checked, models, policy, ctx, id, op, limits,
-                )));
+                running.push(Box::pin(answer(checked, models, policy, ctx, id, op, hook)));
             }
             Err(error) => {
                 let id = serde_json::from_str::<Value>(&text)
@@ -324,10 +407,8 @@ where
                     "not a request of protocol {PROTOCOL}: {}",
                     crate::store::json_text(&error)
                 ));
-                if let Some(ErrorHook(hook)) = limits.on_error {
-                    hook(id, &error);
-                }
-                outbox.push_back(response(id, Err(error)));
+                hook.call(id, &error);
+                outbox.push_back(response(id, Err(error), hook));
             }
         }
         // a peer that floods: let the executor run other tasks now and then
@@ -501,6 +582,7 @@ impl<S: Store> Store for Checked<'_, S> {
 
 enum Event {
     Send,
+    Idle,
     Message(Result<Option<String>, TransportError>),
 }
 
@@ -508,15 +590,42 @@ fn json<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_string(value).expect("a message of the protocol is JSON")
 }
 
-fn response(id: u64, result: Result<Answer, StoreError>) -> String {
+/// What the requests of one connection share: its number, the operator's hook, the limit of
+/// relation steps.
+#[derive(Clone, Copy)]
+struct Hook {
+    connection: u64,
+    hook: Option<ErrorHook>,
+    relation_steps: usize,
+}
+
+impl Hook {
+    fn call(&self, request: u64, error: &StoreError) {
+        if let Some(ErrorHook(hook)) = self.hook {
+            hook(&ErrorEvent {
+                connection: self.connection,
+                request,
+                error,
+            });
+        }
+    }
+}
+
+fn response(id: u64, result: Result<Answer, StoreError>, hook: Hook) -> String {
     let result = result.map_err(|e| WireError::from_store(e, id));
     match serde_json::to_string(&Response { id, result }) {
         Ok(text) => text,
         // a value with no JSON form (a non-finite float in a row): the store's failure
-        Err(_) => json(&Response {
-            id,
-            result: Err(WireError::Backend { request: id }),
-        }),
+        Err(error) => {
+            hook.call(
+                id,
+                &StoreError::Backend(format!("the answer has no JSON form: {error}")),
+            );
+            json(&Response {
+                id,
+                result: Err(WireError::Backend { request: id }),
+            })
+        }
     }
 }
 
@@ -542,13 +651,12 @@ async fn answer<S: Store, D: Dispatch, C>(
     ctx: &C,
     id: u64,
     op: super::protocol::Op,
-    limits: Limits,
+    hook: Hook,
 ) -> String {
-    let on_error = limits.on_error;
     let result = async {
         let planned = policy.apply(ctx, op)?;
         // the cost of the request bounded before the store is asked anything
-        within_steps(&planned, limits.relation_steps)?;
+        within_steps(&planned, hook.relation_steps)?;
         let model = planned.model();
         match models.visit(
             model,
@@ -563,10 +671,10 @@ async fn answer<S: Store, D: Dispatch, C>(
         }
     }
     .await;
-    if let (Err(error), Some(ErrorHook(hook))) = (&result, on_error) {
-        hook(id, error);
+    if let Err(error) = &result {
+        hook.call(id, error);
     }
-    response(id, result)
+    response(id, result, hook)
 }
 
 /// Refuses a plan whose query holds more than `max` relation steps, the policy's included.
@@ -596,7 +704,14 @@ fn within_steps(planned: &Planned, max: usize) -> Result<(), StoreError> {
             _ => {}
         }
     }
-    Ok(())
+    // the size of the query as composed: a refusal says the narrowings count too (the request
+    // itself was checked within the limits before)
+    crate::query::check_size(query).map_err(|error| match error {
+        QueryError::TooLarge(what) => {
+            QueryError::TooLarge(format!("{what}, the policy's narrowings included")).into()
+        }
+        other => other.into(),
+    })
 }
 
 struct Execute<'a, S, D> {
@@ -832,7 +947,7 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
 
 /// A write's unit, then, in the same unit (so before it commits, on the very row it wrote): whether
 /// the caller may read the row. Only then is the row answered; otherwise `Row(None)`, "written,
-/// but not a row this caller may read" (`RemoteStore` gives `NotCached`). A write rule wider than
+/// but not a row this caller may read" (`RemoteStore` gives `NotShown`). A write rule wider than
 /// the read rule must not read past it.
 struct Shown<U> {
     unit: U,

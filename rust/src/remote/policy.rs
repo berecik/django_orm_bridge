@@ -374,7 +374,7 @@ impl<C> Policy<C> {
     }
 
     /// Inserts of `M`: the stored row must satisfy the condition. The answer shows the row only
-    /// within the read rule (otherwise: written, no row; `RemoteStore` gives `NotCached`).
+    /// within the read rule (otherwise: written, no row; `RemoteStore` gives `StoreError::NotShown`).
     pub fn insert<M: BridgeModel, D>(
         mut self,
         rule: impl Fn(&C) -> Option<Q<M, D>> + MaybeSend + MaybeSync + 'static,

@@ -172,6 +172,13 @@ pub enum StoreError {
         /// The row's key, as text.
         pk: String,
     },
+    /// A write a server made whose row this caller may not read (`RemoteStore`): the write is
+    /// done, the row is not given. Not a reason to retry: the write would be made again.
+    #[error("{model}: the write was made; the row written is not one this caller may read")]
+    NotShown {
+        /// The model's label.
+        model: String,
+    },
     /// The query does not fit the model.
     #[error(transparent)]
     Query(#[from] QueryError),

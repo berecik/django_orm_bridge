@@ -37,7 +37,7 @@
 //!
 //! A write's answer shows the row only when the caller may read it: `{"row":null}` to a write
 //! is "written, but not a row this caller may read" (`RemoteStore` reports it as
-//! `StoreError::NotCached`); `update_where` counts and `delete`'s `Deleted` count only the rows the
+//! `StoreError::NotShown`); `update_where` counts and `delete`'s `Deleted` count only the rows the
 //! caller may read.
 //!
 //! An error ([`WireError`]) is `{"kind":"<kind>",<its keys>}`: `does_not_exist` (`model`),
@@ -526,6 +526,8 @@ impl WireError {
             StoreError::Unavailable(message) => WireError::Unavailable { message },
             StoreError::Stale { model, pk } => WireError::Stale { model, pk },
             StoreError::Query(error) => WireError::Query { error },
+            // a store that is itself remote: the server's own answer is a row or none, never this
+            StoreError::NotShown { .. } => WireError::Backend { request },
         }
     }
 }

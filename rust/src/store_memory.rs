@@ -47,6 +47,34 @@ thread_local! {
     /// `MemoryStore` completes in one poll, so what it changes is recorded here, and only that
     /// (a write of another task, outside the unit, is not).
     static JOURNAL: std::cell::RefCell<Option<Journal>> = const { std::cell::RefCell::new(None) };
+    /// The store whose atomic unit is being polled on this thread, by address: a write on that
+    /// store itself (not the unit's) would wait for the unit's gate forever, so it is refused.
+    static IN_UNIT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A unit's future, polled with its store marked on this thread ([`IN_UNIT`]).
+struct Marked<'a, F> {
+    run: std::pin::Pin<Box<F>>,
+    store: &'a MemoryStore,
+}
+
+impl<F: std::future::Future> std::future::Future for Marked<'_, F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        struct Unmark(usize);
+        impl Drop for Unmark {
+            fn drop(&mut self) {
+                IN_UNIT.with(|m| m.set(self.0));
+            }
+        }
+        let outer = IN_UNIT.with(|m| m.replace(self.store as *const MemoryStore as usize));
+        let _unmark = Unmark(outer);
+        self.run.as_mut().poll(cx)
+    }
 }
 
 /// The journal of a unit: shared, never moved out, so a write that panics leaves it whole.
@@ -356,6 +384,20 @@ fn check_row(meta: &ModelMeta, index: usize, row: Value) -> Result<Row, StoreErr
 }
 
 impl MemoryStore {
+    /// The gate of the atomic units, taken by every write and unit. Refused on the thread that
+    /// polls a unit of this very store: a write there must go through the unit's store, else it
+    /// would wait for the unit to end, which waits for it.
+    async fn gate(&self) -> Result<Held<'_>, StoreError> {
+        if IN_UNIT.with(|m| m.get()) == self as *const MemoryStore as usize {
+            return Err(StoreError::Refused(
+                "MemoryStore: a write on the store inside one of its own atomic units: write \
+                 through the store the unit is given"
+                    .to_owned(),
+            ));
+        }
+        Ok(self.unit.hold().await)
+    }
+
     /// An empty store whose models are those of `registry` (a generated crate's `registry()`).
     pub fn new(registry: &'static [ModelMeta]) -> MemoryStore {
         MemoryStore {
@@ -1273,19 +1315,22 @@ impl Store for MemoryStore {
     /// `SeaOrmStore`: its failure undoes its own writes only, and the outer unit goes on. Reads
     /// do not wait.
     async fn atomic<U: crate::store::AtomicUnit>(&self, unit: U) -> Result<U::Output, StoreError> {
-        let _held = self.unit.hold().await;
+        let _held = self.gate().await?;
         let journal: Journal = Default::default();
         let mut undo = UndoOnDrop {
             store: self,
             journal: &journal,
             ended: false,
         };
-        let done = unit
-            .run(&InUnit {
-                store: self,
-                journal: &journal,
-            })
-            .await;
+        let in_unit = InUnit {
+            store: self,
+            journal: &journal,
+        };
+        let done = Marked {
+            run: Box::pin(unit.run(&in_unit)),
+            store: self,
+        }
+        .await;
         if done.is_err() {
             self.undo(&journal, 0)?;
         }
@@ -1349,7 +1394,7 @@ impl Store for MemoryStore {
     /// Takes the gate of the atomic units, as every write does: no write lands inside a unit
     /// that could be undone over it.
     async fn insert<M: BridgeModel>(&self, new: M::New) -> Result<M, StoreError> {
-        let _held = self.unit.hold().await;
+        let _held = self.gate().await?;
         self.insert_now::<M>(new).await
     }
 
@@ -1360,21 +1405,21 @@ impl Store for MemoryStore {
         pk: M::Pk,
         changes: M::Changes,
     ) -> Result<M, StoreError> {
-        let _held = self.unit.hold().await;
+        let _held = self.gate().await?;
         self.update_now::<M>(pk, changes).await
     }
 
     /// Takes the gate of the atomic units, as every write does: no write lands inside a unit
     /// that could be undone over it.
     async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
-        let _held = self.unit.hold().await;
+        let _held = self.gate().await?;
         self.save_now(row).await
     }
 
     /// Takes the gate of the atomic units, as every write does: no write lands inside a unit
     /// that could be undone over it.
     async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<Deleted, StoreError> {
-        let _held = self.unit.hold().await;
+        let _held = self.gate().await?;
         self.delete_now::<M>(pk).await
     }
 
@@ -1385,14 +1430,14 @@ impl Store for MemoryStore {
         query: Query<M>,
         changes: M::Changes,
     ) -> Result<u64, StoreError> {
-        let _held = self.unit.hold().await;
+        let _held = self.gate().await?;
         self.update_where_now(query, changes).await
     }
 
     /// Takes the gate of the atomic units, as every write does: no write lands inside a unit
     /// that could be undone over it.
     async fn delete_where<M: BridgeModel>(&self, query: Query<M>) -> Result<Deleted, StoreError> {
-        let _held = self.unit.hold().await;
+        let _held = self.gate().await?;
         self.delete_where_now(query).await
     }
 }
@@ -1553,7 +1598,13 @@ impl MemoryStore {
             let at = mark.min(journal.len());
             journal.split_off(at)
         };
-        let mut state = self.write()?;
+        // a write that panicked inside the unit poisoned the lock: the journal still holds every
+        // row as it was before the unit, so the whole unit's undo puts the store back as it was
+        // and it works on
+        let (mut state, poisoned) = match self.state.write() {
+            Ok(state) => (state, false),
+            Err(poisoned) => (poisoned.into_inner(), true),
+        };
         for before in entries.into_iter().rev() {
             let table = table_of(&mut state, &before.label);
             match before.row {
@@ -1561,6 +1612,14 @@ impl MemoryStore {
                 None => {
                     table.remove(&before.key);
                 }
+            }
+        }
+        drop(state);
+        if poisoned {
+            if mark == 0 {
+                self.state.clear_poison();
+            } else {
+                return Err(backend("the store's lock is poisoned"));
             }
         }
         Ok(())

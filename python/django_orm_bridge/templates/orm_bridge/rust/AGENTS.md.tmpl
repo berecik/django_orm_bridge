@@ -57,7 +57,7 @@ or, with the feature `seaorm`, `SeaOrmStore::new(db)` on a database Django migra
   on any store. The handshake refuses a front generated from other models: regenerate it.
 - The transports are the features `remote-tokio` (a server, a native client) and `remote-web`
   (the browser). Secret fields never cross, whatever the policy.
-- A write answers its row only when the caller may read it (a `RemoteStore` gives `NotCached`
+- A write answers its row only when the caller may read it (a `RemoteStore` gives `NotShown`
   otherwise: the write was made); `set_on_insert` fields are forced by the server, read-only ones
   may be sent unchanged but not changed.
 

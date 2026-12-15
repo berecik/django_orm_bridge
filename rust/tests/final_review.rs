@@ -1,11 +1,10 @@
-//! The worked example of `docs/remote.md`: a family to-do app's policy, "a member reads and writes
-//! the rows of their families", proven through a `RemoteStore`, `serve` and a `MemoryStore` over
-//! the loopback. The page shows the policy from this file (`<!-- from: -->`, checked by
-//! `python/tests/test_docs.py`); each claim the page makes about it is a test here.
-//!
-//! The models are written by hand as the generator writes them: `families.Family`,
-//! `families.Membership`, `todos.TodoList` and `todos.Todo`, each list in one family, each todo
-//! in one list.
+//! The final review of 0.5 (`final-0.5-review.md`): its attacks on `serve`, made permanent. The
+//! models are the to-do app's (`tests/remote_family.rs`), written by hand as the generator writes
+//! them; each test is named after the reviewer's scenario (r1-r12). Among them: no answer depends
+//! on a todo the caller may not read (r1); a narrowing that crosses a relation is evaluated by the
+//! store in the same query, no row fetched to compose it (r2); a request of many relation steps is
+//! refused before any store call (r3) and a family of 150 000 todos answers (r4); a bulk write
+//! acts only on rows the caller may read (r9); the hook, the timeouts and `MemoryStore`'s units.
 
 #![cfg(feature = "remote")]
 #![allow(dead_code, unused_imports)]
@@ -637,10 +636,15 @@ async fn r4_a_family_with_150000_todos() {
     assert_eq!(answers[3], r#"{"id":4,"ok":{"count":150002}}"#);
 }
 
-/// R5: the error hook: what it is called with.
-static HOOKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-fn hook(id: u64, error: &StoreError) {
-    HOOKED.lock().unwrap().push(format!("{id}: {error:?}"));
+/// R5 (M6): the error hook gets every error of a request whole, with the request's id and the
+/// connection's number; the wire gets the request's id only.
+static HOOKED: Mutex<Vec<(u64, u64, String)>> = Mutex::new(Vec::new());
+fn hook(event: &django_orm_bridge::remote::ErrorEvent<'_>) {
+    HOOKED.lock().unwrap().push((
+        event.connection,
+        event.request,
+        format!("{:?}", event.error),
+    ));
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn r5_the_error_hook() {
@@ -649,10 +653,24 @@ async fn r5_the_error_hook() {
         json!({"op": "get", "model": "families.Family", "pk": 1}),
         json!({"op": "nope"}),
         json!({"op": "insert", "model": "todos.Todo", "new": {"id": 1, "list_id": 1, "title": "dup", "done": false}}),
-        json!({"op": "update", "model": "todos.Todo", "pk": 9, "changes": {"done": true}}),
-        json!({"op": "get", "model": "todos.Todo", "pk": "x"}),
+        json!({"op": "get", "model": "todos.Todo", "pk": 1}),
     ]).await;
-    println!("{answers:#?}\n{:#?}", HOOKED.lock().unwrap());
+    assert_eq!(
+        answers[2],
+        r#"{"id":3,"error":{"kind":"conflict","request":3}}"#
+    );
+    let hooked = HOOKED.lock().unwrap().clone();
+    let ids: Vec<u64> = hooked.iter().map(|(_, id, _)| *id).collect();
+    assert_eq!(ids, [1, 2, 3]);
+    assert!(
+        hooked
+            .iter()
+            .all(|(connection, _, _)| *connection == hooked[0].0)
+    );
+    assert!(
+        hooked[2].2.contains("a row with the key 1 exists already"),
+        "{hooked:?}"
+    );
 }
 
 /// R6: a store that panics inside a unit: what serve does, and the state of the MemoryStore after.
@@ -672,7 +690,7 @@ impl<U: AtomicUnit> AtomicUnit for PanicUnit<U> {
     }
 }
 macro_rules! pass {
-    ($t:ty, $count:expr) => {
+    ($t:ty, $panics:expr) => {
         impl<'a, S: Store> Store for $t {
             async fn get<M: BridgeModel>(&self, pk: M::Pk) -> Result<Option<M>, StoreError> {
                 self.inner.get(pk).await
@@ -681,7 +699,9 @@ macro_rules! pass {
                 self.inner.list(query).await
             }
             async fn count<M: BridgeModel>(&self, query: Query<M>) -> Result<u64, StoreError> {
-                $count;
+                if $panics {
+                    panic!("a bug in the store, after the unit's insert");
+                }
                 self.inner.count(query).await
             }
             async fn insert<M: BridgeModel>(&self, new: M::New) -> Result<M, StoreError> {
@@ -726,14 +746,11 @@ macro_rules! pass {
         }
     };
 }
-pass!(
-    PanicIn<'a, S>,
-    panic!("a bug in the store, after the unit's insert")
-);
+pass!(PanicIn<'a, S>, true);
 struct Outer<'a, S> {
     inner: &'a S,
 }
-pass!(Outer<'a, S>, ());
+pass!(Outer<'a, S>, false);
 
 #[tokio::test(flavor = "multi_thread")]
 async fn r6_a_panic_inside_a_unit() {
@@ -772,7 +789,8 @@ async fn r6_a_panic_inside_a_unit() {
     assert!(matches!(after, Ok(Ok(_))), "the store still writes");
 }
 
-/// R7: a write made on the outer store from inside a unit on MemoryStore (a mistake Task 7 can make).
+/// R7 (M5): a write made on the outer store from inside one of its own units (a mistake an
+/// application can make) is refused at once, instead of waiting for the unit forever.
 struct Mistake<'a> {
     outer: &'a MemoryStore,
 }
@@ -798,10 +816,27 @@ async fn r7_the_outer_store_used_inside_a_unit() {
         store.atomic(Mistake { outer: &store }),
     )
     .await;
-    println!("a write on the outer store inside a unit: {done:?}");
+    match done {
+        Ok(Err(StoreError::Refused(why))) => {
+            assert!(why.contains("inside one of its own atomic units"), "{why}")
+        }
+        other => panic!("expected a refusal: {other:?}"),
+    }
+    assert_eq!(store.get::<Todo>(600).await.unwrap(), None);
+    // the store works on
+    store
+        .insert::<Todo>(
+            json!({"id": 601, "list_id": 1, "title": "next", "done": false, "created_by_id": 1})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .await
+        .unwrap();
 }
 
-/// R8: a reader during a unit that is later undone (MemoryStore): does it see the row?
+/// R8 (M5): `MemoryStore` has no isolation: a reader during a unit sees its writes, which are
+/// undone if the unit fails (docs/stores.md says so).
 struct Parked<'a> {
     seen: &'a tokio::sync::Notify,
     go: &'a tokio::sync::Notify,
@@ -830,10 +865,9 @@ async fn r8_a_reader_sees_a_unit_that_is_undone() {
         during
     };
     let (ended, during) = tokio::join!(unit, reader);
-    println!(
-        "unit: {ended:?}; a reader during it saw: {during:?}; after: {:?}",
-        store.get::<Todo>(700).await.unwrap()
-    );
+    assert!(ended.is_err());
+    assert!(during.is_some(), "a reader during the unit sees its write");
+    assert_eq!(store.get::<Todo>(700).await.unwrap(), None, "undone after");
 }
 
 /// R9: "update but not read": a member may tick any todo of the family's lists, reads only the
@@ -1129,5 +1163,103 @@ async fn r10_claims_of_the_page() {
             ]),
         )
         .await,
+    );
+}
+
+/// M4: a request within the limits whose composed query is over them is refused with a text
+/// that says the policy's narrowings count, before any store call.
+#[tokio::test(flavor = "multi_thread")]
+async fn r11_a_size_refusal_counts_the_narrowings() {
+    let store = base("Alpha", false);
+    let log = Mutex::new(Vec::new());
+    let logged = Log {
+        inner: &store,
+        log: &log,
+        prefix: "",
+    };
+    let mut parts: Vec<Value> = (0..996).map(|i| lookup("id", "exact", json!(i))).collect();
+    parts.push(via_todos(lookup("title", "exact", json!("x"))));
+    let answers = raw(
+        &logged,
+        &narrow_policy(),
+        Limits::default(),
+        &[json!({"op": "count", "model": "todos.TodoList", "query": {"filter": {"or": parts}}})],
+    )
+    .await;
+    assert!(
+        answers[0].contains("more than 1000 condition nodes, the policy's narrowings included"),
+        "{}",
+        answers[0]
+    );
+    assert!(log.lock().unwrap().is_empty());
+}
+
+/// M9: a peer that sends no hello, or stays idle, loses the connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn r12_a_silent_peer_loses_the_connection() {
+    use django_orm_bridge::remote::ServeError;
+    let store = base("Alpha", false);
+    let policy = narrow_policy();
+    let short = std::time::Duration::from_millis(50);
+    let (mut near, far) = loopback();
+    let me = Member {
+        user: 1,
+        families: vec![1],
+    };
+    let ended = serve(
+        far,
+        &store,
+        &Models,
+        &policy,
+        me,
+        Limits::default().hello_timeout(short),
+    )
+    .await;
+    assert!(
+        matches!(ended, Err(ServeError::Timeout { .. })),
+        "{ended:?}"
+    );
+    assert!(
+        near.recv()
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("the peer sent nothing within")
+    );
+
+    let (mut near, far) = loopback();
+    let me = Member {
+        user: 1,
+        families: vec![1],
+    };
+    let server = serve(
+        far,
+        &store,
+        &Models,
+        &policy,
+        me,
+        Limits::default().idle_timeout(short),
+    );
+    let client = async {
+        near.send(json!({"hello": {"protocol": 1, "schema": "family-todo"}}).to_string())
+            .await
+            .unwrap();
+        near.recv().await.unwrap().unwrap();
+        near.send(json!({"id": 1, "op": "count", "model": "todos.Todo", "query": {}}).to_string())
+            .await
+            .unwrap();
+        let answer = near.recv().await.unwrap().unwrap();
+        let closing = near.recv().await.unwrap().unwrap();
+        (answer, closing)
+    };
+    let (ended, (answer, closing)) = tokio::join!(server, client);
+    assert_eq!(answer, r#"{"id":1,"ok":{"count":2}}"#);
+    assert!(
+        closing.contains("the peer sent nothing within"),
+        "{closing}"
+    );
+    assert!(
+        matches!(ended, Err(ServeError::Timeout { .. })),
+        "{ended:?}"
     );
 }

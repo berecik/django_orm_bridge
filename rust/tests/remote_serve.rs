@@ -15,7 +15,7 @@ use std::time::Duration;
 use django_orm_bridge::remote::protocol::{Hello, Welcome};
 use django_orm_bridge::remote::transport::{Loopback, Transport, loopback};
 use django_orm_bridge::remote::{
-    Dispatch, Limits, ModelVisitor, Policy, RemoteStore, ServeError, serve,
+    Dispatch, ErrorEvent, Limits, ModelVisitor, Policy, RemoteStore, ServeError, serve,
 };
 use django_orm_bridge::{
     AtomicUnit, BridgeModel, Deleted, MemoryStore, ModelMeta, Q, Query, QuerySet, Store,
@@ -988,7 +988,7 @@ async fn a_disconnect_mid_unit_rolls_it_back() {
 }
 
 /// Review I1: a write rule wider than the read rule does not read past it: the row written is
-/// not answered (`NotCached` on the client: the write was made), a bulk update and a delete count
+/// not answered (`NotShown` on the client: the write was made), a bulk update and a delete count
 /// only the rows the caller may read.
 #[tokio::test]
 async fn a_write_answer_shows_only_what_the_caller_may_read() {
@@ -1003,7 +1003,7 @@ async fn a_write_answer_shows_only_what_the_caller_may_read() {
     let (remote, store) = mine(policy, 1).await;
     let not_shown = |e: StoreError| {
         assert!(
-            matches!(e, StoreError::NotCached { ref model, .. } if model == "library.Book"),
+            matches!(e, StoreError::NotShown { ref model } if model == "library.Book"),
             "{e:?}"
         )
     };
@@ -1131,7 +1131,7 @@ async fn the_answer_of_a_write_is_the_row_checked_in_its_unit() {
         .update::<Book>(3, row(json!({"title": "written"})))
         .await
         .unwrap_err();
-    assert!(matches!(err, StoreError::NotCached { .. }), "{err:?}");
+    assert!(matches!(err, StoreError::NotShown { .. }), "{err:?}");
     assert_eq!(memory.get::<Book>(3).await.unwrap().unwrap().author_id, 1);
 }
 
@@ -1193,8 +1193,12 @@ impl Store for Failing {
 
 static LOGGED: std::sync::Mutex<Vec<(u64, String)>> = std::sync::Mutex::new(Vec::new());
 
-fn log_error(id: u64, error: &StoreError) {
-    LOGGED.lock().unwrap().push((id, error.to_string()));
+fn log_error(event: &ErrorEvent<'_>) {
+    assert!(event.connection > 0);
+    LOGGED
+        .lock()
+        .unwrap()
+        .push((event.request, event.error.to_string()));
 }
 
 /// The operator's hook gets the whole error; the client gets the request's id only.

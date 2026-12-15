@@ -648,7 +648,7 @@ pub const MAX_SLICE: u64 = i64::MAX as u64;
 
 /// The size limits, checked without recursion, so a query of any shape is refused before
 /// anything walks it.
-fn check_size(raw: &RawQuery) -> Result<(), QueryError> {
+pub(crate) fn check_size(raw: &RawQuery) -> Result<(), QueryError> {
     if raw.offset > MAX_SLICE || raw.limit.is_some_and(|l| l > MAX_SLICE) {
         return Err(QueryError::TooLarge(format!(
             "an offset or a limit above {MAX_SLICE}"
