@@ -611,6 +611,16 @@ pub enum QueryError {
     /// [`MAX_SLICE`]): every store refuses the same queries.
     #[error("the query is too large: {0}")]
     TooLarge(String),
+    /// A value read from data (a row, a key, a `New` or `Changes` of a remote request) that does not
+    /// read as the model's: what is wrong, naming the field or the kind of value found, never the
+    /// value (`missing field \`title\``, `invalid type: string, expected i64`).
+    #[error("{model}: {what}")]
+    BadJson {
+        /// The model's label.
+        model: String,
+        /// What does not read, without the value.
+        what: String,
+    },
     /// Ordering by a field whose order the stores do not share (an address, JSON, a geometry,
     /// bytes, a project type).
     #[error("{model}.{name}: a field of kind {kind} cannot be an ordering key")]

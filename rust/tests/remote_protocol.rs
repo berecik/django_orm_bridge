@@ -313,6 +313,10 @@ fn query_errors() -> Vec<QueryError> {
             reason: s("a relation path"),
         },
         QueryError::TooLarge(s("more than 1000 condition nodes")),
+        QueryError::BadJson {
+            model: s("shop.Product"),
+            what: s("New: missing field `title`"),
+        },
     ];
     for kind in [
         FieldKind::Int { bits: 16 },

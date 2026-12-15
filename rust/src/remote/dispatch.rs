@@ -1,0 +1,185 @@
+//! The server's side of an operation: [`dispatch_model`] turns an [`Op`] on one model into the
+//! typed [`Store`] call and its [`Answer`]; a generated crate's `remote::dispatch` picks the model
+//! by its label, and its unit struct `Models` implements [`Dispatch`], so a server is generic over
+//! the dispatcher and needs no code per model.
+
+use std::future::Future;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use super::protocol::{Answer, Op};
+use crate::model::{BridgeModel, ModelMeta};
+use crate::query::{Query, QueryError, RawQuery, Value};
+use crate::store::{MaybeSend, MaybeSync, Store, StoreError, json_text};
+
+/// The models of a generated crate, as a server needs them: the operation dispatched to the typed
+/// call by the model's label, the schema hash the handshake compares, the metadata by label.
+/// The generated crate's unit struct `Models` implements it (feature `remote` of that crate).
+///
+/// `dispatch` is generic over the store, so the trait is used through a type parameter
+/// (`D: Dispatch`), not as `dyn Dispatch`.
+pub trait Dispatch: MaybeSend + MaybeSync {
+    /// The operation on the model it names, through `store`: [`dispatch_model`] for that model, or
+    /// [`not_dispatched`] for an unknown label or a reserved operation.
+    fn dispatch<S: Store>(
+        &self,
+        store: &S,
+        op: Op,
+    ) -> impl Future<Output = Result<Answer, StoreError>> + MaybeSend;
+
+    /// The schema hash of the crate (`SCHEMA_VERSION.hash`), which the handshake compares.
+    fn schema(&self) -> &'static str;
+
+    /// The metadata of the model labelled `label`, if the crate has it.
+    fn model(&self, label: &str) -> Option<&'static ModelMeta>;
+}
+
+/// Why an operation is not dispatched to any model: a reserved one (`"subscribe is not in protocol
+/// 1"`), or one on a label the crate does not have (`"unknown model shop.Nope"`). Both
+/// [`StoreError::Refused`], quoting only the request.
+pub fn not_dispatched(op: &Op) -> StoreError {
+    if let Err(reserved) = op.supported() {
+        return reserved.into();
+    }
+    StoreError::Refused(format!("unknown model {}", op.model().unwrap_or("")))
+}
+
+/// What a value of the request does not read as (a key, a `New`, `Changes`, a row), naming the
+/// field or the kind of value found, never the value.
+fn bad<M: BridgeModel>(part: &str, error: &serde_json::Error) -> StoreError {
+    QueryError::BadJson {
+        model: M::LABEL.to_owned(),
+        what: format!("{part}: {}", json_text(error)),
+    }
+    .into()
+}
+
+fn read<M: BridgeModel, T: DeserializeOwned>(part: &str, value: Value) -> Result<T, StoreError> {
+    serde_json::from_value(value).map_err(|e| bad::<M>(part, &e))
+}
+
+/// A value of the answer in its JSON form: a secret field is not serialised.
+fn written<M: BridgeModel, T: Serialize>(value: &T) -> Result<Value, StoreError> {
+    serde_json::to_value(value).map_err(|e| crate::store::json_error(M::LABEL, &e))
+}
+
+/// The query of the request, checked against the model: a field, relation or member it does not
+/// have, a value not of its kind, and every secret field (in a condition, across a relation, in an
+/// ordering) refused.
+fn query<M: BridgeModel>(raw: RawQuery) -> Result<Query<M>, StoreError> {
+    Ok(raw.validate::<M>()?)
+}
+
+/// Refuses a `New`, `Changes` or row that names a secret field (even as null): a secret never
+/// enters through a request. A row without it keeps the stored one.
+fn no_secrets<M: BridgeModel>(value: &Value) -> Result<(), StoreError> {
+    let named: Vec<&str> = M::FIELDS
+        .iter()
+        .filter(|f| f.secret && value.get(f.name).is_some())
+        .map(|f| f.name)
+        .collect();
+    if named.is_empty() {
+        return Ok(());
+    }
+    Err(StoreError::Refused(format!(
+        "{}.{}: a secret field is not written through a remote request; write it in the service",
+        M::LABEL,
+        named.join(", ")
+    )))
+}
+
+/// The operation on the model `M` through `store`, as its typed call ([`RawQuery::validate`],
+/// `serde_json::from_value::<M::New>` ...), its result in the answer's JSON form.
+///
+/// - What does not read as the model (a key of another type, a `New` without a required field, a
+///   field the model does not have) is [`QueryError::BadJson`], naming the field or the kind of
+///   value found, never the value; a query that does not fit, or an `@expression` member the model
+///   does not have, its [`QueryError`]. Nothing reaches the store before it reads.
+/// - Secret fields: a query naming one, a `New`, `Changes` or row naming one (even as null) are
+///   refused before the store is called; the rows answered have none (they are not serialised).
+/// - A reserved operation, or one on another model than `M`, is refused.
+pub async fn dispatch_model<M: BridgeModel, S: Store>(
+    store: &S,
+    op: Op,
+) -> Result<Answer, StoreError> {
+    op.supported().map_err(StoreError::from)?;
+    if op.model() != Some(M::LABEL) {
+        return Err(StoreError::Refused(format!(
+            "{} on {} was dispatched to {}",
+            op.name(),
+            op.model().unwrap_or(""),
+            M::LABEL
+        )));
+    }
+    let row = |row: M| written::<M, _>(&row);
+    match op {
+        Op::Get { pk, .. } => {
+            let pk = read::<M, M::Pk>("the key", pk)?;
+            let found = store.get::<M>(pk).await?;
+            Ok(Answer::Row(found.map(row).transpose()?))
+        }
+        Op::List { query: q, .. } => {
+            let rows = store.list(query::<M>(q)?).await?;
+            Ok(Answer::Rows(
+                rows.into_iter().map(row).collect::<Result<_, _>>()?,
+            ))
+        }
+        Op::Count { query: q, .. } => Ok(Answer::Count(store.count(query::<M>(q)?).await?)),
+        Op::Insert { new, .. } => {
+            no_secrets::<M>(&new)?;
+            let new = read::<M, M::New>("New", new)?;
+            Ok(Answer::Row(Some(row(store.insert::<M>(new).await?)?)))
+        }
+        Op::Update { pk, changes, .. } => {
+            let pk = read::<M, M::Pk>("the key", pk)?;
+            no_secrets::<M>(&changes)?;
+            let changes = read::<M, M::Changes>("Changes", changes)?;
+            Ok(Answer::Row(Some(row(store
+                .update::<M>(pk, changes)
+                .await?)?)))
+        }
+        Op::Save { row: saved, .. } => {
+            no_secrets::<M>(&saved)?;
+            let saved = read::<M, M>("the row", saved)?;
+            Ok(Answer::Row(Some(row(store.save(saved).await?)?)))
+        }
+        Op::Delete { pk, .. } => {
+            let pk = read::<M, M::Pk>("the key", pk)?;
+            Ok(Answer::Deleted(store.delete::<M>(pk).await?))
+        }
+        Op::UpdateWhere {
+            query: q, changes, ..
+        } => {
+            let q = query::<M>(q)?;
+            no_secrets::<M>(&changes)?;
+            let changes = read::<M, M::Changes>("Changes", changes)?;
+            Ok(Answer::Count(store.update_where(q, changes).await?))
+        }
+        Op::DeleteWhere { query: q, .. } => {
+            Ok(Answer::Deleted(store.delete_where(query::<M>(q)?).await?))
+        }
+        Op::ExpressionValues { name, pks, .. } => {
+            if !M::EXPRESSIONS.iter().any(|e| e.name == name) {
+                return Err(QueryError::UnknownMember {
+                    model: M::LABEL.to_owned(),
+                    name,
+                }
+                .into());
+            }
+            let pks = pks
+                .into_iter()
+                .map(|pk| read::<M, M::Pk>("a key", pk))
+                .collect::<Result<Vec<_>, _>>()?;
+            let values = store.expression_values::<M>(&name, pks).await?;
+            Ok(Answer::Values(
+                values
+                    .into_iter()
+                    .map(|(pk, value)| Ok((written::<M, _>(&pk)?, value)))
+                    .collect::<Result<_, StoreError>>()?,
+            ))
+        }
+        // `supported` refused them above
+        Op::Subscribe { .. } | Op::Unsubscribe { .. } => Err(not_dispatched(&op)),
+    }
+}

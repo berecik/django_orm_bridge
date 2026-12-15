@@ -268,18 +268,25 @@ pub trait Store: MaybeSend + MaybeSync {
 /// [`StoreError::Backend`] naming `context` and the kind of value found, never the value itself
 /// (serde writes `invalid type: string "<the value>"`; a type's own message may echo its input).
 pub(crate) fn json_error(context: &str, error: &serde_json::Error) -> StoreError {
+    StoreError::Backend(format!("{context}: {}", json_text(error)))
+}
+
+/// What a serde error says, without the value it found: the kind of value, or the field missing,
+/// unknown or repeated.
+pub(crate) fn json_text(error: &serde_json::Error) -> String {
     let text = error.to_string();
     let text = match text.rfind(" at line ") {
         Some(at) => &text[..at],
         None => &text,
     };
-    let redacted = if let Some(rest) = text
+    if let Some(rest) = text
         .strip_prefix("invalid type: ")
         .map(|r| ("invalid type", r))
         .or_else(|| {
             text.strip_prefix("invalid value: ")
                 .map(|r| ("invalid value", r))
-        }) {
+        })
+    {
         let (head, rest) = rest;
         let (found, expected) = rest
             .rsplit_once(", expected ")
@@ -293,8 +300,7 @@ pub(crate) fn json_error(context: &str, error: &serde_json::Error) -> StoreError
         text.to_owned()
     } else {
         "a value does not read as its type (the value is left out)".to_owned()
-    };
-    StoreError::Backend(format!("{context}: {redacted}"))
+    }
 }
 
 /// Whether `changes` changes nothing (its JSON form is empty); a change of the key is refused by

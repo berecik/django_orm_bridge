@@ -629,6 +629,10 @@ mod query_error_wire {
             name: String,
             field_kind: String,
         },
+        BadJson {
+            model: String,
+            what: String,
+        },
     }
 
     fn known(text: &str, among: &[&'static str], what: &str) -> Result<&'static str, String> {
@@ -744,6 +748,7 @@ mod query_error_wire {
                 name,
                 field_kind: kind.to_string(),
             },
+            QueryError::BadJson { model, what } => Wire::BadJson { model, what },
         };
         wire.serialize(serializer)
     }
@@ -814,6 +819,7 @@ mod query_error_wire {
                 name,
                 field_kind,
             } => kind(&field_kind).map(|kind| QueryError::NotOrderable { model, name, kind }),
+            Wire::BadJson { model, what } => Ok(QueryError::BadJson { model, what }),
         })
     }
 }
