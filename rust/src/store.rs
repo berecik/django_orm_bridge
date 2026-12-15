@@ -262,6 +262,37 @@ pub trait Store: MaybeSend + MaybeSync {
             Ok(Deleted::from_counts(counts))
         }
     }
+
+    /// Runs `unit` as one atomic unit of work: its writes are kept when it succeeds and undone
+    /// when it fails, so a write checked after it is made (a server's policy) can be refused
+    /// without leaving anything behind. `SeaOrmStore` (feature `seaorm`) runs it in a transaction (a
+    /// savepoint inside one), [`crate::MemoryStore`] on a snapshot it restores on failure. The
+    /// default refuses: a store of 0.4 builds unchanged, and a server that needs the unit says so.
+    fn atomic<U: AtomicUnit>(
+        &self,
+        unit: U,
+    ) -> impl Future<Output = Result<U::Output, StoreError>> + MaybeSend {
+        async move {
+            drop(unit);
+            Err(StoreError::Refused(
+                "this store has no atomic unit of work (Store::atomic)".to_owned(),
+            ))
+        }
+    }
+}
+
+/// A unit of work for [`Store::atomic`]: it runs on the store it is given (inside the unit: a
+/// transaction's store for a SQL store), typed calls only, and its `Err` undoes its writes. Being
+/// a trait rather than a closure keeps its future nameable as `MaybeSend`.
+pub trait AtomicUnit: MaybeSend {
+    /// What the unit gives.
+    type Output: MaybeSend;
+
+    /// The work, on `store`.
+    fn run<S: Store>(
+        self,
+        store: &S,
+    ) -> impl Future<Output = Result<Self::Output, StoreError>> + MaybeSend;
 }
 
 /// A JSON value that does not read as the model (or a member) says: as a

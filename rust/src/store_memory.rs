@@ -22,7 +22,7 @@ type Row = Map<String, Value>;
 
 /// The rows of one model, with the position of each by its key, and, built on first use and kept
 /// up to date, the keys of its rows by the value of a foreign key (for cascades).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Table {
     rows: Vec<Row>,
     keys: Vec<String>,
@@ -107,7 +107,7 @@ impl Table {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct State {
     /// By model label.
     tables: HashMap<String, Table>,
@@ -153,6 +153,45 @@ impl State {
 pub struct MemoryStore {
     registry: &'static [ModelMeta],
     state: RwLock<State>,
+    /// Held by the atomic unit running now: units run one at a time.
+    unit: Gate,
+}
+
+/// A lock that is awaited, not blocked on, and holds no guard of `std` across an `.await` (so a
+/// future holding it stays `Send`).
+#[derive(Default)]
+struct Gate {
+    state: std::sync::Mutex<(bool, std::collections::VecDeque<std::task::Waker>)>,
+}
+
+struct Held<'a>(&'a Gate);
+
+impl Gate {
+    async fn hold(&self) -> Held<'_> {
+        std::future::poll_fn(|cx| {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.0 {
+                state.1.push_back(cx.waker().clone());
+                std::task::Poll::Pending
+            } else {
+                state.0 = true;
+                std::task::Poll::Ready(())
+            }
+        })
+        .await;
+        Held(self)
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let waiting = {
+            let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.0 = false;
+            std::mem::take(&mut state.1)
+        };
+        waiting.into_iter().for_each(std::task::Waker::wake);
+    }
 }
 
 fn backend(error: impl std::fmt::Display) -> StoreError {
@@ -275,6 +314,7 @@ impl MemoryStore {
         MemoryStore {
             registry,
             state: RwLock::new(State::default()),
+            unit: Gate::default(),
         }
     }
 
@@ -1172,6 +1212,19 @@ impl MemoryStore {
 }
 
 impl Store for MemoryStore {
+    /// One unit at a time (they wait for each other), on a snapshot of the rows restored when the
+    /// unit fails. A write made meanwhile outside a unit is undone with it: a server that checks
+    /// writes runs every write in a unit.
+    async fn atomic<U: crate::store::AtomicUnit>(&self, unit: U) -> Result<U::Output, StoreError> {
+        let _held = self.unit.hold().await;
+        let snapshot = self.read()?.clone();
+        let done = unit.run(self).await;
+        if done.is_err() {
+            *self.write()? = snapshot;
+        }
+        done
+    }
+
     async fn get<M: BridgeModel>(&self, pk: M::Pk) -> Result<Option<M>, StoreError> {
         let key = Self::pk_key::<M>(&pk)?;
         let state = self.read()?;

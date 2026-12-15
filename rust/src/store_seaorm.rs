@@ -917,7 +917,7 @@ where
 
     /// Runs `write` in a transaction of its own (a savepoint inside a transaction): committed
     /// when it succeeds, rolled back when it fails.
-    async fn atomic<'s, T>(
+    async fn in_transaction<'s, T>(
         &'s self,
         write: impl for<'t> FnOnce(&'t DatabaseTransaction) -> Fut<'t, Result<T, StoreError>>
         + Send
@@ -942,6 +942,21 @@ impl<C> Store for SeaOrmStore<C>
 where
     C: ConnectionTrait + TransactionTrait + Send + Sync,
 {
+    async fn atomic<U: crate::store::AtomicUnit>(&self, unit: U) -> Result<U::Output, StoreError> {
+        let tx = self.begin().await?;
+        match unit.run(&tx).await {
+            Ok(done) => {
+                tx.commit().await?;
+                Ok(done)
+            }
+            Err(error) => {
+                // the unit's error is the one to report; a failed rollback ends the transaction anyway
+                let _ = tx.rollback().await;
+                Err(error)
+            }
+        }
+    }
+
     async fn get<M: BridgeModel>(&self, pk: M::Pk) -> Result<Option<M>, StoreError> {
         let ops = ops::<M>()?;
         let mut select = (ops.select)();
@@ -981,7 +996,7 @@ where
 
     async fn insert<M: BridgeModel>(&self, new: M::New) -> Result<M, StoreError> {
         let ops = ops::<M>()?;
-        self.atomic(move |txn| {
+        self.in_transaction(move |txn| {
             Box::pin(async move { (ops.insert)(txn, new).await.map_err(db_error) })
         })
         .await
@@ -996,7 +1011,7 @@ where
         refuse_key_change::<M>(&changes, Some(&pk))?;
         let cond = pk_in::<M>(std::slice::from_ref(&pk))?;
         let changed = self
-            .atomic(move |txn| {
+            .in_transaction(move |txn| {
                 Box::pin(async move {
                     (ops.update_rows)(txn, changes, cond)
                         .await
@@ -1021,7 +1036,7 @@ where
         {
             return Err(crate::secret::not_read(M::LABEL, name));
         }
-        self.atomic(move |txn| {
+        self.in_transaction(move |txn| {
             Box::pin(async move { (ops.save)(txn, row).await.map_err(db_error) })
         })
         .await
@@ -1029,7 +1044,7 @@ where
 
     async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<Deleted, StoreError> {
         let ops = ops::<M>()?;
-        self.atomic(move |txn| {
+        self.in_transaction(move |txn| {
             Box::pin(async move { (ops.delete)(txn, vec![pk]).await.map_err(bridge_error) })
         })
         .await
@@ -1087,7 +1102,7 @@ where
             None => Expr::cust("TRUE"),
         };
         let changed = self
-            .atomic(move |txn| {
+            .in_transaction(move |txn| {
                 Box::pin(async move {
                     (ops.update_count)(txn, changes, cond)
                         .await
@@ -1111,7 +1126,7 @@ where
         };
         let backend = self.db.get_database_backend();
         let statement = backend.build(&select);
-        self.atomic(move |txn| {
+        self.in_transaction(move |txn| {
             Box::pin(async move {
                 let rows = txn.query_all(statement).await.map_err(db_error)?;
                 let pks: Result<Vec<M::Pk>, StoreError> = rows
