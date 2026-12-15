@@ -25,7 +25,11 @@ pass before work is done, how to read a refusal, and where to find each answer.
 6. **Use only a local or throw-away PostgreSQL database** for the commands; they need one Django
    migrated, refuse any other vendor, and compile `@expression` SQL with the installed Django, so
    run them with the Django version the project runs.
-7. **Prefer a project wrapper** (such as `make bridge`, if the project has one; a script; the CI job)
+7. **Serve the models through the data API, not an endpoint per model.** A front uses a
+   `RemoteStore`; the service calls `serve` with the generated `remote::Models` and a `Policy`
+   built from `Policy::deny_all()`, the caller authenticated on the WebSocket's upgrade
+   ([remote.md](remote.md), its security rules).
+8. **Prefer a project wrapper** (such as `make bridge`, if the project has one; a script; the CI job)
    over calling `manage.py orm_bridge` directly: it fixes the output folder, the crate name and
    the database.
 

@@ -125,6 +125,9 @@ def test_agents_md_is_created_once(tmp_path, capsys):
     text = agents.read_text()
     assert text.startswith("<!-- Created once by django_orm_bridge. This file is yours; it is never overwritten. -->\n")
     assert "src/custom/" in text and "cargo test --features seaorm" in text and "::objects(&store)" in text
+    # the data API: serve with the generated Models under a Policy, RemoteStore with SCHEMA
+    assert "remote::serve(" in text and "models::remote::Models" in text and "models::remote::SCHEMA" in text
+    assert "Policy::deny_all()" in text and "docs/remote.md" in text
     agents.write_text("mine\n")
     generate(crate)
     assert agents.read_text() == "mine\n"   # kept

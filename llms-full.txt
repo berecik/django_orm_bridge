@@ -25,7 +25,9 @@ Model logic marked on the Django model is carried over: `@shared` translates a P
 Rust (on a `SharedModel`, also one that uses querysets, relations and other members: it takes the
 store in Rust), `@expression` compiles a Django expression to SQL. Each model has Django's interface in
 Rust, `Model::objects(&store).filter(..).order_by(..)`, over a store you choose: `MemoryStore`
-(rows in memory, no database) or `SeaOrmStore` (PostgreSQL). What cannot be carried over exactly
+(rows in memory, no database), `SeaOrmStore` (PostgreSQL), or `RemoteStore` (feature `remote`:
+the rows are in a service, which answers through `serve` under a `Policy` that allows nothing by
+default). What cannot be carried over exactly
 is refused with a message naming the model and the member or field (for a member, the file and
 line too); nothing is approximated.
 
@@ -178,7 +180,9 @@ Dune: DoesNotExist (library.Book)
 ```
 
 On PostgreSQL the same code takes `SeaOrmStore::new(db)` in place of the `MemoryStore`, with the
-feature `seaorm` ([quickstart, step 8](docs/quickstart.md#8-query-postgresql)).
+feature `seaorm` ([quickstart, step 8](docs/quickstart.md#8-query-postgresql)). On a front, it takes
+a `RemoteStore` connected to a service that serves the same models
+([the example's server and client](examples/library/README.md#the-data-api-a-server-and-a-client)).
 
 ## What you get
 
@@ -193,8 +197,12 @@ feature `seaorm` ([quickstart, step 8](docs/quickstart.md#8-query-postgresql)).
   `DoesNotExist`: [docs/django-interface.md](docs/django-interface.md).
 - **Queries as data**, typed lookups with Django's rules, a canonical JSON form:
   [docs/queries.md](docs/queries.md).
-- **Two stores** under one contract, both tested against Django's own answers:
+- **Three stores** under one contract, tested against Django's own answers:
   [docs/stores.md](docs/stores.md).
+- **The data API** (feature `remote`): a front's `RemoteStore`, the service's `serve`, a `Policy`
+  that allows nothing by default, protocol 1 over a WebSocket: [docs/remote.md](docs/remote.md);
+  the three layers of an application and what is written once in each:
+  [docs/layers.md](docs/layers.md).
 - **Django's write-time behaviour** (defaults, `auto_now`, `on_delete`) with SeaORM:
   [docs/writes.md](docs/writes.md); **a schema check** at start-up:
   [docs/schema-check.md](docs/schema-check.md).
@@ -220,10 +228,12 @@ newest releases:
 | PostgreSQL (PostGIS for geometry fields) | what the Django release requires (14 for Django 5.2); only 18 is tested | 18 (PostGIS 3.6) |
 | SeaORM (feature `seaorm`) | 1.1.x (SQLx 0.8) | 1.1.20 |
 
-0.3 is built on **SeaORM 1.1.x** (SQLx 0.8). The support crate's public API names types of
+0.5 is built on **SeaORM 1.1.x** (SQLx 0.8); the data API's WebSocket transports on
+**tokio-tungstenite 0.30** (feature `remote-tokio`). The support crate's public API names types of
 SeaORM, chrono, rust_decimal, uuid, serde_json and ipnetwork (`types::IpNetwork` is ipnetwork
-0.20, SeaORM 1.1's, in the plain build too), so a new major version of any of them is a breaking
-release of this crate; SeaORM 2 support is planned as such a release. `python_floor` runs the
+0.20, SeaORM 1.1's, in the plain build too), and with `remote-tokio` those of tokio-tungstenite
+(`remote::tokio::WebSocket::from_stream` takes its `WebSocketStream`), so a new major version of
+any of them is a breaking release of this crate; SeaORM 2 support is planned as such a release. `python_floor` runs the
 tests without Cargo and `end_to_end_floor` the Cargo tests (the generated crates, their proof
 against Django, the example) on the floors of Python and Django.
 
@@ -1822,9 +1832,10 @@ constraint, the key included: a conflict, not a failure), `ForeignKey` (a key po
 row; with Django's deferred keys, at commit), `Refused` (a protected row, a write the store
 cannot apply, a key change), `NotCached` (an `@expression` value, or every row of a model, that
 the store does not hold), `Query` (a query that does not fit the model, a `Meta.ordering` not
-carried, what Django refuses on a slice, a query beyond the limits), and, reserved for the remote
-and offline stores, `Unavailable` (the store cannot be reached) and `Stale { model, pk }` (a
-write based on an outdated row).
+carried, what Django refuses on a slice, a query beyond the limits), `Unavailable` (the store
+cannot be reached: a `RemoteStore` whose connection closed or whose call timed out,
+[remote.md](remote.md)), and, reserved for offline stores, `Stale { model, pk }` (a write based on
+an outdated row).
 
 Their texts follow Django's, with the model's label: `library.Book matching query does not
 exist.` and `get() returned more than one library.Book -- it returned at least 2!`.
@@ -1838,7 +1849,8 @@ docs/stores.md
 # Stores
 
 Where the rows are: the `Store` trait a queryset runs on, the contract a store implements, and the
-two stores, `MemoryStore` (plain Rust, WebAssembly) and `SeaOrmStore` (PostgreSQL, feature `seaorm`).
+three stores, `MemoryStore` (plain Rust, WebAssembly), `SeaOrmStore` (PostgreSQL, feature `seaorm`)
+and `RemoteStore` (a service's rows, feature `remote`).
 
 A store reads one database, the connection it was given; Django's `using()`, `db_manager()` and
 database routers are not carried, so a project that routes models to several databases gives each
@@ -1846,17 +1858,17 @@ store the right connection ([differences-from-django.md](differences-from-django
 
 ## Choosing a store
 
-| | `MemoryStore` | `SeaOrmStore` |
-|---|---|---|
-| Build | plain (no feature), builds for `wasm32-unknown-unknown` | the feature `seaorm` |
-| Rows | held in memory as the [JSON form](json-form.md), loaded by you (`load_parity_rows`, `load_json`, `load`) | a PostgreSQL database Django migrated |
-| Writes | no defaults, no `auto_now`, no foreign-key check | Django's defaults, `auto_now(_add)`, the database's constraints |
-| `@expression` members | the values you load (`load_expression_values`) | their SQL |
-| Transactions | none | `store.begin()`, `commit()`, `rollback()` |
-| Use it for | the browser, offline clients, caches, tests | the service |
+| | `MemoryStore` | `SeaOrmStore` | `RemoteStore` |
+|---|---|---|---|
+| Build | plain (no feature), builds for `wasm32-unknown-unknown` | the feature `seaorm` | the feature `remote` (plain, `wasm32` too), with a transport (`remote-tokio`, `remote-web`) |
+| Rows | held in memory as the [JSON form](json-form.md), loaded by you (`load_parity_rows`, `load_json`, `load`) | a PostgreSQL database Django migrated | in a service, which answers through `serve` under a `Policy` ([remote.md](remote.md)) |
+| Writes | no defaults, no `auto_now`, no foreign-key check | Django's defaults, `auto_now(_add)`, the database's constraints | the service's store's, checked by its policy on the stored rows |
+| `@expression` members | the values you load (`load_expression_values`) | their SQL | the service's, those the policy names |
+| Transactions | none; `atomic` (a snapshot restored on failure) | `store.begin()`, `commit()`, `rollback()`; `atomic` | none (`atomic` refuses); each write is one atomic unit on the service |
+| Use it for | the browser, offline clients, caches, tests | the service | a front (browser, mobile, another process) |
 
-The same queryset code runs on both: [`examples/library/app`](../examples/library/README.md) runs
-one function on each and prints the same answers.
+The same queryset code runs on all three: [`examples/library/app`](../examples/library/README.md)
+runs one function on each and prints the same answers.
 
 ## The `Store` trait
 
@@ -1876,7 +1888,11 @@ stored one for `None` (`save` of a row read from JSON), and refuses to insert a 
 (`StoreError::Refused`). A store of your own follows the same rule (the end-to-end proof
 `python/tests/e2e/secrets.rs` runs one function against both stores here). `update_where` and `delete_where` refuse a sliced query with Django's messages.
 `MemoryStore` has no clock and no defaults: it applies none of them (a cache in front of a server
-gets those values from the server's answer). They return
+gets those values from the server's answer). `atomic(unit)` runs an `AtomicUnit` as one unit of
+work: its writes are kept when it succeeds and undone when it fails (`SeaOrmStore`: a transaction,
+a savepoint inside one; `MemoryStore`: a snapshot restored on failure, one unit at a time, and a
+write made outside a unit while one runs is undone with it). The default refuses, so a store of
+0.4 builds unchanged; `serve` needs it for every write. They return
 futures that are `Send` except on `wasm32` (`MaybeSend`), so code generic over `S: Store` can be
 spawned on a multi-threaded Tokio runtime and still builds for the browser; an implementation
 writes them as `async fn`. A store implements the query contract of `django_orm_bridge::query`
@@ -1885,8 +1901,8 @@ module [`django_orm_bridge::query`](https://docs.rs/django_orm_bridge/latest/dja
 and of the writes in [`django_orm_bridge::store`](https://docs.rs/django_orm_bridge/latest/django_orm_bridge/store/index.html))
 and calls `query.check()` first.
 
-A store of your own (a remote one, say) implements the eight required methods as `async fn`s
-with these semantics; the end-to-end test proves the two stores here against Django's own answers
+A store of your own implements the eight required methods as `async fn`s with these semantics
+(and `atomic`, to be served through `serve`); the end-to-end test proves the two stores here against Django's own answers
 (`python/tests/e2e/queries.py`), which is the standard a new store should meet.
 
 ## `MemoryStore`
@@ -1996,10 +2012,11 @@ will collide with keys the server assigns.
 
 ## Planned additions
 
-Additive, so not breaking: an atomic batch of write operations on the
-`Store` trait (with a default that runs them in sequence), idempotency keys and row versions on
-writes (for retries and offline `save`), and subscriptions as a separate trait (`WatchStore:
-Store`), keyed by the canonical query.
+Additive, so not breaking: an atomic batch of write operations sent by a client (`RemoteStore`
+has no `atomic`; `Store::atomic` runs a unit on the store it is given), idempotency keys and row
+versions on writes (for retries and offline `save`; a `RemoteStore` write that timed out may have
+been applied), and subscriptions as a separate trait (`WatchStore: Store`), keyed by the canonical
+query (`subscribe` and `unsubscribe` are reserved in protocol 1).
 
 ====================================================================================================
 docs/remote.md
@@ -2772,6 +2789,17 @@ never reads as an empty value), `Changes` as `Option<T>` (None: unchanged).
   secret not read is refused** (`StoreError::Refused`), never inserted without it.
   `MemoryStore::rows_json` leaves secrets out; a store that keeps rows as JSON in this process
   serialises them inside `django_orm_bridge::secret::with_secrets`.
+- **In an `@expression` member: never.** The export refuses a member that reads a secret field,
+  directly, across a relation, in a subquery or in an aggregate's filter (`<label>.<member>: an
+  @expression may not read a secret field (<app.Model.field>)`, also the system check
+  `orm_bridge.E004`): its value, or a condition or an ordering on it, would tell about the
+  secret. The check fails closed: a member it cannot analyse (raw SQL, `extra()`) is refused
+  while any installed model has a secret field.
+- **As a primary key: never.** The export refuses a secret primary key: a key is how every store,
+  the JSON form and the protocol name a row.
+- **On the data API** ([remote.md](remote.md)): never sent, never received, whatever the policy. A
+  remote query, condition, ordering or write that names one is refused before the policy sees it,
+  and a `RemoteStore` refuses it before anything is sent.
 
 A marking applies to the column wherever it lives: a field of an abstract base is marked on each
 concrete child (each has the column), a multi-table child naming its parent's field marks the
@@ -2923,7 +2951,7 @@ not in the shared interface: the store decides the database`), and a manager bou
   creates today. A table created before that setting changed keeps its older key type; the export
   cannot see that, and the smoke test (reading the key back) fails on it.
 - Setters are not translated, nor members that follow a relation on a model that is not a
-  `SharedModel`, nor the writes inside a member (`save`, `create`, `update`, `delete`) in 0.4;
+  `SharedModel`, nor the writes inside a member (`save`, `create`, `update`, `delete`) in 0.5;
   write them natively. A member that follows a relation reads the related row from the store each
   time it names it (Django caches it on the instance). So are members that read a field of a multi-table parent (a child inherits them: override
   them in the child with `@shared(rust="native")`), and `.url` of a file field on a storage other
@@ -3043,6 +3071,19 @@ keeps its stored value ([types-and-settings.md](types-and-settings.md#secret-fie
 2. `let store = MemoryStore::new(<crate>::registry()); store.load_json("app.Model", rows)?;`
 3. The same queryset code as on the server; `cargo check --target wasm32-unknown-unknown`.
 
+## Serve the models to a front
+
+1. In the crate's `Cargo.toml`: the features `remote`, `remote-tokio` (the service, a native
+   front) and `remote-web` (a browser front); a crate generated before 0.5 adds them by hand
+   ([upgrading.md](upgrading.md#upgrading-from-04)).
+2. The service: authenticate the caller on the WebSocket's upgrade, then per connection
+   `serve(transport, &store, &<crate>::remote::Models, &policy, caller, Limits::default())`,
+   with a `Policy` from `Policy::deny_all()` that names what the caller may read and write.
+3. The front: `RemoteStore::connect(transport, <crate>::remote::SCHEMA)`, spawn the driver, and
+   the same queryset code as on the service.
+4. A complete server and client: [`examples/library`](../examples/library/README.md#the-data-api-a-server-and-a-client);
+   every rule and limit: [remote.md](remote.md).
+
 ## Fix a failing `generate --check` in CI
 
 1. Run `generate --check --format json` locally: the files by kind.
@@ -3067,7 +3108,8 @@ The list of changes of each release is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Upgrading from 0.4
 
-0.5 is in progress; this section grows with it.
+0.5 adds the data API ([remote.md](remote.md)) behind features that are off by default. A crate
+that does not use it needs steps 1, 4 and 5; the others say what changed around it.
 
 1. **Install 0.5** (`pip install -U django-orm-bridge`) and move the crate's dependency to
    `django_orm_bridge = "0.5"` in its `Cargo.toml` (created once: the generator does not edit it).
@@ -3109,6 +3151,32 @@ The list of changes of each release is in [CHANGELOG.md](../CHANGELOG.md).
    is no longer exported; it is kept (delete it yourself if you do not need it)`. Delete the file
    when you no longer need it (its generated file, which pulled it in, is gone: nothing compiles
    it).
+4. **An `@expression` member that reads a secret field is refused** by the export, and by the
+   system check `orm_bridge.E004`: `<label>.<member>: an @expression may not read a secret field
+   (<app.Model.field>)`. It reads the field directly, across a relation, in a subquery or in an
+   aggregate's filter. Its value would tell about the secret, so rewrite the member without the
+   field. A member the check cannot analyse (raw SQL, `extra()`) is refused as "cannot be
+   checked for secret fields" whenever an installed model has a secret field (`django.contrib.auth`
+   gives `auth.User.password`): write it with Django expressions. **A secret primary key is
+   refused** too.
+   If the field is not a secret after all, un-mark it with `ORM_BRIDGE["NOT_SECRET_FIELDS"]`
+   ([types-and-settings.md](types-and-settings.md#secret-fields)); it then goes into the JSON form
+   and onto the wire.
+5. **Regenerate** (`generate`, then `generate --check` in CI). The generated files change: each
+   field with Django's `max_length` gets `.max_length(n)` in its model's `FIELDS`, `lib.rs` calls
+   `remote_module!()`, and `src/remote.rs` is new. No created-once file is touched.
+6. **A query read from data** (`RawQuery::validate`, a `Query<M>` deserialised: a query a client
+   sent) cannot order by a secret field any more (`QueryError::Secret`); and `validate` checks the
+   condition before folding it, so a part the folding drops (`or` with `all`) must be valid too.
+   A store's own typed query is unchanged.
+7. **A store of your own** builds unchanged: `Store::atomic` has a default that refuses. To serve
+   the store through `serve`, implement `atomic` (every write runs in one unit).
+8. **A script that read `generate`'s output** for `kept: ... (its model is gone)` reads the
+   warning on stderr now (step 3).
+9. **To use the data API**: add the features (step 2), write a server with `serve` and a
+   `Policy`, and give the front a `RemoteStore`. [remote.md](remote.md) has every step;
+   [`examples/library`](../examples/library/README.md#the-data-api-a-server-and-a-client) has a
+   server and a client that run.
 
 ## Upgrading from 0.3
 
@@ -3597,7 +3665,11 @@ pass before work is done, how to read a refusal, and where to find each answer.
 6. **Use only a local or throw-away PostgreSQL database** for the commands; they need one Django
    migrated, refuse any other vendor, and compile `@expression` SQL with the installed Django, so
    run them with the Django version the project runs.
-7. **Prefer a project wrapper** (such as `make bridge`, if the project has one; a script; the CI job)
+7. **Serve the models through the data API, not an endpoint per model.** A front uses a
+   `RemoteStore`; the service calls `serve` with the generated `remote::Models` and a `Policy`
+   built from `Policy::deny_all()`, the caller authenticated on the WebSocket's upgrade
+   ([remote.md](remote.md), its security rules).
+8. **Prefer a project wrapper** (such as `make bridge`, if the project has one; a script; the CI job)
    over calling `manage.py orm_bridge` directly: it fixes the output folder, the crate name and
    the database.
 
@@ -3699,13 +3771,25 @@ project overrides one by putting a template of the same name in its own template
 docker compose up -d db                     # throw-away PostGIS on 127.0.0.1:5444
 cd python && uv run pytest -W error         # -m "not rust" skips the tests that run Cargo
 cd rust && cargo test --no-default-features && cargo test --features seaorm
-cd rust && cargo test --doc --no-default-features && cargo test --doc --features seaorm
-cd rust && cargo clippy --all-targets --features seaorm -- -D warnings
+cd rust && cargo test --features remote && cargo test --features seaorm,remote-tokio
+cd rust && cargo test --doc --no-default-features && cargo test --doc --features seaorm,remote
+cd rust && cargo clippy --all-targets --features seaorm,remote-tokio -- -D warnings
 cd rust && cargo clippy --all-targets --no-default-features -- -D warnings
 cd rust && cargo check --target wasm32-unknown-unknown --no-default-features
+cd rust && cargo check --target wasm32-unknown-unknown --features remote
+cd rust && cargo clippy --target wasm32-unknown-unknown --features remote-web --example browser -- -D warnings
 cd rust && cargo fmt --check && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 cd rust && cargo +1.94 test --no-default-features     # the floor (rustup toolchain install 1.94)
 ```
+
+The data API's tests are `rust/tests/remote_*.rs`: the protocol, the client, the dispatcher, the
+policy, `serve` and the cascade on a `MemoryStore` over the loopback (with `seaorm`, on the
+database too), a WebSocket on localhost (`remote-tokio`), the axum adapter of
+[remote.md](remote.md) (`remote_axum.rs`; axum is a native dev-dependency only), the worked
+example of the policy (`remote_family.rs`), and `remote_docs.rs`, which reads `docs/remote.md` and
+checks every message on it against the protocol. `rust/examples/browser.rs` is the page's browser
+front; it builds only for wasm32. The dev-dependencies are native-only, so nothing of Tokio's
+`net` reaches a wasm32 build.
 
 The test project (`python/tests/example/`) reads its database from `BRIDGE_DB_HOST`,
 `BRIDGE_DB_PORT`, `BRIDGE_DB_NAME`, `BRIDGE_DB_USER` and `BRIDGE_DB_PASSWORD`; the support crate's
@@ -3723,22 +3807,29 @@ which the tests upgrade.
 true, on a fresh database of its own (`library_example_<random>`): `makemigrations --check`;
 `generate --check` on the committed crate (skipped on a Django release other than the one the
 crate was generated with, whose `@expression` SQL differs); the committed `rows.json` rebuilt
-byte for byte; the output of `app/`'s two programs compared with the example's README, and of
-the quick start's `offline/` and `postgres/` with `docs/quickstart.md` and the README (built with
+byte for byte; the output of `app/`'s `offline` and `postgres` compared with the example's README, and of
+the data API's `server` and `client` (feature `remote` of `app/`; the server on a free port of
+this machine, the client over a real WebSocket, the server stopped by its process id) with the
+README, the quick start's `offline/` and `postgres/` with `docs/quickstart.md` and the README (built with
 `--config 'patch.crates-io.django_orm_bridge.path=...'`, so `"0.5"` resolves to this repository's
 crate); the generated crate's own tests, and the WebAssembly builds. `tests/test_docs.py` checks
 that every block marked `<!-- file: <path> -->` in the README and `docs/` is that file. After
-changing the example's models, regenerate as its README says.
+changing the example's models, regenerate as its README says. A block marked
+`<!-- from: <path> -->` is whole lines of that file, in one piece (the README, `docs/`, the
+example's README and the skill): docs show code that is compiled and run.
 
 The CI runs the tests on the newest releases (`python`, `end_to_end`, `rust`) and on the floors:
 `python_floor` (Python 3.13, Django 5.2, without Cargo), `end_to_end_floor` (the same with the
-`rust`-marked tests) and `rust_floor` (Rust 1.94).
+`rust`-marked tests) and `rust_floor` (Rust 1.94). `rust` and `rust_floor` build the support
+crate's features one by one (none, `seaorm`, `remote`, `seaorm,remote-tokio`) and check the
+wasm32 builds (none, `remote`, and the browser front with `remote-web`); `end_to_end` and
+`end_to_end_floor` run the example's data API server and client.
 
 **What generated code may use.** Generated code calls the support crate's public API and its
 hidden module `__private` (the Python semantics of translated members, write-time values, the
-bookkeeping of a delete). Within a minor version (0.4.x), the support crate keeps everything that
-code generated by that minor version uses, `__private` included: a crate generated by 0.4.0 builds
-against every 0.4.y. The generator refuses a crate whose `Cargo.toml` asks crates.io for an older
+bookkeeping of a delete). Within a minor version (0.5.x), the support crate keeps everything that
+code generated by that minor version uses, `__private` included: a crate generated by 0.5.0 builds
+against every 0.5.y. The generator refuses a crate whose `Cargo.toml` asks crates.io for an older
 minor version (`targets/rust/upgrade.py`, `SUPPORT_MINOR`).
 
 ## Documentation

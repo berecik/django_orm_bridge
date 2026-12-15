@@ -48,7 +48,7 @@ not in the shared interface: the store decides the database`), and a manager bou
   creates today. A table created before that setting changed keeps its older key type; the export
   cannot see that, and the smoke test (reading the key back) fails on it.
 - Setters are not translated, nor members that follow a relation on a model that is not a
-  `SharedModel`, nor the writes inside a member (`save`, `create`, `update`, `delete`) in 0.4;
+  `SharedModel`, nor the writes inside a member (`save`, `create`, `update`, `delete`) in 0.5;
   write them natively. A member that follows a relation reads the related row from the store each
   time it names it (Django caches it on the instance). So are members that read a field of a multi-table parent (a child inherits them: override
   them in the child with `@shared(rust="native")`), and `.url` of a file field on a storage other

@@ -7,7 +7,8 @@ The list of changes of each release is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Upgrading from 0.4
 
-0.5 is in progress; this section grows with it.
+0.5 adds the data API ([remote.md](remote.md)) behind features that are off by default. A crate
+that does not use it needs steps 1, 4 and 5; the others say what changed around it.
 
 1. **Install 0.5** (`pip install -U django-orm-bridge`) and move the crate's dependency to
    `django_orm_bridge = "0.5"` in its `Cargo.toml` (created once: the generator does not edit it).
@@ -49,6 +50,32 @@ The list of changes of each release is in [CHANGELOG.md](../CHANGELOG.md).
    is no longer exported; it is kept (delete it yourself if you do not need it)`. Delete the file
    when you no longer need it (its generated file, which pulled it in, is gone: nothing compiles
    it).
+4. **An `@expression` member that reads a secret field is refused** by the export, and by the
+   system check `orm_bridge.E004`: `<label>.<member>: an @expression may not read a secret field
+   (<app.Model.field>)`. It reads the field directly, across a relation, in a subquery or in an
+   aggregate's filter. Its value would tell about the secret, so rewrite the member without the
+   field. A member the check cannot analyse (raw SQL, `extra()`) is refused as "cannot be
+   checked for secret fields" whenever an installed model has a secret field (`django.contrib.auth`
+   gives `auth.User.password`): write it with Django expressions. **A secret primary key is
+   refused** too.
+   If the field is not a secret after all, un-mark it with `ORM_BRIDGE["NOT_SECRET_FIELDS"]`
+   ([types-and-settings.md](types-and-settings.md#secret-fields)); it then goes into the JSON form
+   and onto the wire.
+5. **Regenerate** (`generate`, then `generate --check` in CI). The generated files change: each
+   field with Django's `max_length` gets `.max_length(n)` in its model's `FIELDS`, `lib.rs` calls
+   `remote_module!()`, and `src/remote.rs` is new. No created-once file is touched.
+6. **A query read from data** (`RawQuery::validate`, a `Query<M>` deserialised: a query a client
+   sent) cannot order by a secret field any more (`QueryError::Secret`); and `validate` checks the
+   condition before folding it, so a part the folding drops (`or` with `all`) must be valid too.
+   A store's own typed query is unchanged.
+7. **A store of your own** builds unchanged: `Store::atomic` has a default that refuses. To serve
+   the store through `serve`, implement `atomic` (every write runs in one unit).
+8. **A script that read `generate`'s output** for `kept: ... (its model is gone)` reads the
+   warning on stderr now (step 3).
+9. **To use the data API**: add the features (step 2), write a server with `serve` and a
+   `Policy`, and give the front a `RemoteStore`. [remote.md](remote.md) has every step;
+   [`examples/library`](../examples/library/README.md#the-data-api-a-server-and-a-client) has a
+   server and a client that run.
 
 ## Upgrading from 0.3
 

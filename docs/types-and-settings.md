@@ -167,6 +167,17 @@ never reads as an empty value), `Changes` as `Option<T>` (None: unchanged).
   secret not read is refused** (`StoreError::Refused`), never inserted without it.
   `MemoryStore::rows_json` leaves secrets out; a store that keeps rows as JSON in this process
   serialises them inside `django_orm_bridge::secret::with_secrets`.
+- **In an `@expression` member: never.** The export refuses a member that reads a secret field,
+  directly, across a relation, in a subquery or in an aggregate's filter (`<label>.<member>: an
+  @expression may not read a secret field (<app.Model.field>)`, also the system check
+  `orm_bridge.E004`): its value, or a condition or an ordering on it, would tell about the
+  secret. The check fails closed: a member it cannot analyse (raw SQL, `extra()`) is refused
+  while any installed model has a secret field.
+- **As a primary key: never.** The export refuses a secret primary key: a key is how every store,
+  the JSON form and the protocol name a row.
+- **On the data API** ([remote.md](remote.md)): never sent, never received, whatever the policy. A
+  remote query, condition, ordering or write that names one is refused before the policy sees it,
+  and a `RemoteStore` refuses it before anything is sent.
 
 A marking applies to the column wherever it lives: a field of an abstract base is marked on each
 concrete child (each has the column), a multi-table child naming its parent's field marks the

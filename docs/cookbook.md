@@ -98,6 +98,19 @@ keeps its stored value ([types-and-settings.md](types-and-settings.md#secret-fie
 2. `let store = MemoryStore::new(<crate>::registry()); store.load_json("app.Model", rows)?;`
 3. The same queryset code as on the server; `cargo check --target wasm32-unknown-unknown`.
 
+## Serve the models to a front
+
+1. In the crate's `Cargo.toml`: the features `remote`, `remote-tokio` (the service, a native
+   front) and `remote-web` (a browser front); a crate generated before 0.5 adds them by hand
+   ([upgrading.md](upgrading.md#upgrading-from-04)).
+2. The service: authenticate the caller on the WebSocket's upgrade, then per connection
+   `serve(transport, &store, &<crate>::remote::Models, &policy, caller, Limits::default())`,
+   with a `Policy` from `Policy::deny_all()` that names what the caller may read and write.
+3. The front: `RemoteStore::connect(transport, <crate>::remote::SCHEMA)`, spawn the driver, and
+   the same queryset code as on the service.
+4. A complete server and client: [`examples/library`](../examples/library/README.md#the-data-api-a-server-and-a-client);
+   every rule and limit: [remote.md](remote.md).
+
 ## Fix a failing `generate --check` in CI
 
 1. Run `generate --check --format json` locally: the files by kind.

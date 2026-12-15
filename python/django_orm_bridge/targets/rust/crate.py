@@ -751,6 +751,8 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
     })
     rendered.once["AGENTS.md"] = _render("AGENTS.md", {
         "header": f"<!-- {HEADER_ONCE.removeprefix('// ')} -->", "crate": json.dumps(crate_name),
+        # the crate as Rust names it in a path
+        "crate_path": crate_name.replace("-", "_"),
     })
     rendered.always["src/lib.rs"] = _lib(apps)
     rendered.always["src/schema_version.rs"] = _schema_version(description["schema"])

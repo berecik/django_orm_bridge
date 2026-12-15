@@ -105,7 +105,7 @@ def test_a_block_marked_with_a_file_is_that_file(name):
 
 
 EXCERPT_BLOCK = re.compile(r"<!-- from: (\S+) -->\n```\w*\n(.*?)```", re.DOTALL)
-PAGES_WITH_CODE = ["README.md", "examples/library/README.md",
+PAGES_WITH_CODE = ["README.md", "examples/library/README.md", "skills/django-orm-bridge/SKILL.md",
                    *sorted(str(p.relative_to(REPO)) for p in (REPO / "docs").glob("*.md"))]
 
 
