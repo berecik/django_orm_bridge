@@ -1,62 +1,3 @@
-//! [`SeaOrmStore`]: the [`Store`] of a PostgreSQL database that Django migrated, through SeaORM.
-//! A query becomes one `SELECT` on the model's entity, its condition and ordering written as
-//! SQL with every value a bound parameter; field, relation and member names are looked up in the
-//! generated metadata only (a name it does not have is an error from [`Query::check`] /
-//! [`crate::RawQuery::validate`], never SQL). Writes go through the generated write functions,
-//! so Django's defaults and `auto_now` hold, and deletes through the generated `delete_cascade`,
-//! so `on_delete` holds. The store never creates or alters a table: Django owns the schema.
-//!
-//! # The SQL of the query contract
-//!
-//! - A lookup is `"table"."column" <op> $n`; a value is bound in the type of the field's kind
-//!   (a decimal as text cast to `numeric`, digits kept; an address cast to `inet`; a datetime as a
-//!   `timestamptz`, so it compares as an instant; a JSON value as `jsonb`, whose `=` compares
-//!   numbers numerically).
-//! - Negation of a field lookup is two-valued, as Django compiles `exclude`: under an odd number
-//!   of `Not`s a lookup on a nullable column is `(<lookup> AND "column" IS NOT NULL)`, so `NOT`
-//!   keeps the rows whose value is NULL. A lookup on an `@expression` member stays three-valued
-//!   (SQL's own logic), as Django leaves annotations.
-//! - An `in` list is ONE array parameter, its values as text cast to the kind's type
-//!   (`col = ANY(CAST($1 AS bigint[]))`), so a list of any length fits PostgreSQL's 65 535
-//!   parameters; the generated deletes bind their keys the same way. `and`/`or`/`not` are written
-//!   flat (`($1) OR ($2) ...`), so building and rendering recurse only as deep as the conditions
-//!   nest.
-//! - `in []` is `FALSE`; `contains`/`startswith`/`endswith` are `LIKE $n ESCAPE '\'` with `\`,
-//!   `%` and `_` escaped; the case-insensitive lookups are Django's on PostgreSQL:
-//!   `UPPER(column) LIKE UPPER($n) ESCAPE '\'` and `UPPER(column) = UPPER($n)`, by the database's
-//!   locale.
-//! - A relation step is `EXISTS (SELECT 1 FROM "target" AS "orm_bridge_vN" WHERE <key matches> AND
-//!   <cond>)`, joined to the through table inside the subquery for a many-to-many relation: never a
-//!   join in the outer query, so every row comes once and `distinct()` changes nothing (the store
-//!   writes no `DISTINCT`, which PostgreSQL would refuse with an order by an expression).
-//!   `via(rel, All)` is the bare `EXISTS`.
-//! - On a `geography` column `dwithin`/`distance_lte` are `ST_DWithin(column,
-//!   CAST(ST_GeomFromText($n, $m) AS geography), $k)` and a distance order `ST_Distance` (the
-//!   spheroid); on a geometry column in SRID 4326 `ST_DistanceSphere(column, ST_GeomFromText(..))
-//!   <= $k` and `ST_DistanceSphere` (the sphere), as Django's distance lookups there.
-//! - An `@expression` member is its generated SQL (`<name>_expr()`), correlated to the model's
-//!   table, which the query selects from without an alias.
-//! - Ordering is explicit about NULLs: `ASC NULLS LAST`, `DESC NULLS FIRST`; the keys are the
-//!   query's, else `Meta.ordering`, then the primary key. `count` orders nothing unless sliced.
-//!
-//! # Transactions
-//!
-//! `SeaOrmStore<C>` runs on any SeaORM connection: a [`DatabaseConnection`] (the default), or a
-//! [`DatabaseTransaction`] for several writes that must be atomic:
-//!
-//! ```ignore
-//! let tx = store.begin().await?;                        // SeaOrmStore<DatabaseTransaction>
-//! let shop = shop::Model::objects(&tx).create(new_shop).await?;
-//! product::Model::objects(&tx).create(new_product(shop.id)).await?;
-//! tx.commit().await?;                                   // or drop it: nothing is written
-//! ```
-//!
-//! Reads take no savepoint: a read that fails inside a caller's transaction (a database error)
-//! aborts that transaction, as in Django. Each write runs in a transaction of its own (a
-//! savepoint inside a transaction), so a write that fails half way (a delete refused by `PROTECT`) leaves nothing behind. Django declares its
-//! foreign keys `DEFERRABLE INITIALLY DEFERRED`: a key that points to no row is refused when the
-//! outermost transaction commits ([`StoreError::ForeignKey`]).
-
 use std::future::Future;
 use std::pin::Pin;
 
@@ -257,6 +198,65 @@ fn delete_of<M: SeaOrmModel>(
 ///     store(&django_orm_bridge::SeaOrmStore::new(db));
 /// }
 /// ```
+///
+/// [`SeaOrmStore`]: the [`Store`] of a PostgreSQL database that Django migrated, through SeaORM.
+/// A query becomes one `SELECT` on the model's entity, its condition and ordering written as
+/// SQL with every value a bound parameter; field, relation and member names are looked up in the
+/// generated metadata only (a name it does not have is an error from [`Query::check`] /
+/// [`crate::RawQuery::validate`], never SQL). Writes go through the generated write functions,
+/// so Django's defaults and `auto_now` hold, and deletes through the generated `delete_cascade`,
+/// so `on_delete` holds. The store never creates or alters a table: Django owns the schema.
+///
+/// # The SQL of the query contract
+///
+/// - A lookup is `"table"."column" <op> $n`; a value is bound in the type of the field's kind
+///   (a decimal as text cast to `numeric`, digits kept; an address cast to `inet`; a datetime as a
+///   `timestamptz`, so it compares as an instant; a JSON value as `jsonb`, whose `=` compares
+///   numbers numerically).
+/// - Negation of a field lookup is two-valued, as Django compiles `exclude`: under an odd number
+///   of `Not`s a lookup on a nullable column is `(<lookup> AND "column" IS NOT NULL)`, so `NOT`
+///   keeps the rows whose value is NULL. A lookup on an `@expression` member stays three-valued
+///   (SQL's own logic), as Django leaves annotations.
+/// - An `in` list is ONE array parameter, its values as text cast to the kind's type
+///   (`col = ANY(CAST($1 AS bigint[]))`), so a list of any length fits PostgreSQL's 65 535
+///   parameters; the generated deletes bind their keys the same way. `and`/`or`/`not` are written
+///   flat (`($1) OR ($2) ...`), so building and rendering recurse only as deep as the conditions
+///   nest.
+/// - `in []` is `FALSE`; `contains`/`startswith`/`endswith` are `LIKE $n ESCAPE '\'` with `\`,
+///   `%` and `_` escaped; the case-insensitive lookups are Django's on PostgreSQL:
+///   `UPPER(column) LIKE UPPER($n) ESCAPE '\'` and `UPPER(column) = UPPER($n)`, by the database's
+///   locale.
+/// - A relation step is `EXISTS (SELECT 1 FROM "target" AS "orm_bridge_vN" WHERE <key matches> AND
+///   <cond>)`, joined to the through table inside the subquery for a many-to-many relation: never a
+///   join in the outer query, so every row comes once and `distinct()` changes nothing (the store
+///   writes no `DISTINCT`, which PostgreSQL would refuse with an order by an expression).
+///   `via(rel, All)` is the bare `EXISTS`.
+/// - On a `geography` column `dwithin`/`distance_lte` are `ST_DWithin(column,
+///   CAST(ST_GeomFromText($n, $m) AS geography), $k)` and a distance order `ST_Distance` (the
+///   spheroid); on a geometry column in SRID 4326 `ST_DistanceSphere(column, ST_GeomFromText(..))
+///   <= $k` and `ST_DistanceSphere` (the sphere), as Django's distance lookups there.
+/// - An `@expression` member is its generated SQL (`<name>_expr()`), correlated to the model's
+///   table, which the query selects from without an alias.
+/// - Ordering is explicit about NULLs: `ASC NULLS LAST`, `DESC NULLS FIRST`; the keys are the
+///   query's, else `Meta.ordering`, then the primary key. `count` orders nothing unless sliced.
+///
+/// # Transactions
+///
+/// `SeaOrmStore<C>` runs on any SeaORM connection: a [`DatabaseConnection`] (the default), or a
+/// [`DatabaseTransaction`] for several writes that must be atomic:
+///
+/// ```ignore
+/// let tx = store.begin().await?;                        // SeaOrmStore<DatabaseTransaction>
+/// let shop = shop::Model::objects(&tx).create(new_shop).await?;
+/// product::Model::objects(&tx).create(new_product(shop.id)).await?;
+/// tx.commit().await?;                                   // or drop it: nothing is written
+/// ```
+///
+/// Reads take no savepoint: a read that fails inside a caller's transaction (a database error)
+/// aborts that transaction, as in Django. Each write runs in a transaction of its own (a
+/// savepoint inside a transaction), so a write that fails half way (a delete refused by `PROTECT`) leaves nothing behind. Django declares its
+/// foreign keys `DEFERRABLE INITIALLY DEFERRED`: a key that points to no row is refused when the
+/// outermost transaction commits ([`StoreError::ForeignKey`]).
 #[derive(Clone, Debug)]
 pub struct SeaOrmStore<C = DatabaseConnection> {
     db: C,

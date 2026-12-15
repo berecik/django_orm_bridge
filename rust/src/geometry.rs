@@ -1,13 +1,3 @@
-//! A PostGIS `geometry` or `geography` value. Always available: WKT in and out, and the JSON form
-//! `{"srid": 4326, "wkt": "POINT (19.9354 50.054)"}`. With the `seaorm` feature it is also a
-//! SeaORM column type.
-//!
-//! As a column the value travels as EWKB bytes. A column of this type is declared as
-//! `#[sea_orm(column_type = "custom(\"geometry\")", select_as = "bytea", save_as = "geometry")]`
-//! (`geography` in place of `geometry` for a geography column): PostGIS casts the column to
-//! `bytea` (EWKB) on read and the bound `bytea` back to `geometry` or `geography` on write.
-//! Geometries are 2D: generated code refuses columns with a Z or M coordinate.
-
 use geozero::wkb::Ewkb;
 use geozero::wkt::Wkt;
 use geozero::{CoordDimensions, ToGeo, ToWkb};
@@ -19,6 +9,16 @@ use crate::BridgeError;
 const EWKB_SRID_FLAG: u32 = 0x2000_0000;
 
 /// A geometry with its spatial reference system id, as PostGIS stores it.
+///
+/// A PostGIS `geometry` or `geography` value. Always available: WKT in and out, and the JSON form
+/// `{"srid": 4326, "wkt": "POINT (19.9354 50.054)"}`. With the `seaorm` feature it is also a
+/// SeaORM column type.
+///
+/// As a column the value travels as EWKB bytes. A column of this type is declared as
+/// `#[sea_orm(column_type = "custom(\"geometry\")", select_as = "bytea", save_as = "geometry")]`
+/// (`geography` in place of `geometry` for a geography column): PostGIS casts the column to
+/// `bytea` (EWKB) on read and the bound `bytea` back to `geometry` or `geography` on write.
+/// Geometries are 2D: generated code refuses columns with a Z or M coordinate.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Geometry {
     pub srid: Option<i32>,

@@ -1,12 +1,3 @@
-//! [`MemoryStore`]: rows held in memory as the models' JSON form, every query evaluated in plain
-//! Rust with the semantics of the query contract ([`crate::query`]). No feature, no database: it
-//! runs in WebAssembly, and it is the reference the SQL store is compared with.
-//!
-//! Rows are indexed by primary key (compared by the key's kind, not its JSON text), a relation step
-//! is answered from a hash set of the matching related keys built once per query, and a cascading
-//! delete walks a work list, so loading, `get` and a relation step over tens of thousands of rows
-//! take milliseconds and a long chain of cascades cannot overflow the stack.
-
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
@@ -150,6 +141,15 @@ impl State {
 /// is nullable, an integer key is the largest one plus 1, and anything else missing is refused
 /// (Django's defaults and `auto_now` are the SQL store's, which applies them as Django does). No
 /// foreign key is checked on a write.
+///
+/// [`MemoryStore`]: rows held in memory as the models' JSON form, every query evaluated in plain
+/// Rust with the semantics of the query contract ([`crate::query`]). No feature, no database: it
+/// runs in WebAssembly, and it is the reference the SQL store is compared with.
+///
+/// Rows are indexed by primary key (compared by the key's kind, not its JSON text), a relation step
+/// is answered from a hash set of the matching related keys built once per query, and a cascading
+/// delete walks a work list, so loading, `get` and a relation step over tens of thousands of rows
+/// take milliseconds and a long chain of cascades cannot overflow the stack.
 pub struct MemoryStore {
     registry: &'static [ModelMeta],
     state: RwLock<State>,

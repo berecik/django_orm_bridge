@@ -6,9 +6,16 @@ rust-version = "1.94"
 description = "Support crate of the Rust models django_orm_bridge generates from Django models: plain and serialisable, SeaORM entities with the feature seaorm"
 license = "MIT"
 repository = "https://github.com/berecik/django_orm_bridge"
+documentation = "https://docs.rs/django_orm_bridge"
+homepage = "https://github.com/berecik/django_orm_bridge/blob/main/docs/README.md"
 readme = "README.md"
 keywords = ["django", "seaorm", "orm", "codegen", "wasm"]
 categories = ["database", "web-programming", "wasm"]
+
+[package.metadata.docs.rs]
+# Everything, the `seaorm` items marked as such (`doc(cfg)` under `--cfg docsrs`).
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = []

@@ -94,6 +94,8 @@ rust:
     - cargo test --no-default-features
     - cargo test --features seaorm
     - cargo check --target wasm32-unknown-unknown --no-default-features
+    # the API documentation as docs.rs builds it (all features), without a broken link
+    - RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
 end_to_end:
   extends: .python

@@ -110,6 +110,10 @@ fn parse_datetime_any(text: &str) -> Result<DateTime, String> {
 }
 
 /// `#[serde(with = "django_orm_bridge::serde_datetime")]` for a `DateTimeField`.
+///
+/// Writes the text Django writes (`datetime.isoformat()`): a numeric offset, `+00:00` for UTC
+/// where chrono's own serde writes `Z`, and the seconds' fraction as six digits when there is
+/// one, none when there is not. Reads `Z` and any fraction too.
 pub mod serde_datetime {
     use super::*;
 
@@ -146,6 +150,9 @@ pub mod serde_datetime {
 }
 
 /// `#[serde(with = "django_orm_bridge::serde_time")]` for a `TimeField`.
+///
+/// Writes the text Django writes (`time.isoformat()`): the fraction as six digits when there is
+/// one, none when there is not. Reads any fraction.
 pub mod serde_time {
     use super::*;
 

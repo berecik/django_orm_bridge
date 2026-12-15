@@ -1,8 +1,3 @@
-//! Django's `QuerySet` over a [`Store`]: `Model::objects(&store).filter(…).order_by(…)`. The lazy
-//! methods build a [`Query`] and chain as Django's do; what Django refuses (filtering a sliced
-//! queryset, say) is kept in the queryset and returned by the call that evaluates it. The
-//! evaluating methods are `async` and ask the store.
-
 use std::fmt;
 
 use crate::model::{BridgeModel, Field};
@@ -10,6 +5,11 @@ use crate::query::{Order, OrderBy, Q, Query, QueryError};
 use crate::store::{Deleted, Store, StoreError};
 
 /// A lazy query on the rows of `M` in the store `S`.
+///
+/// Django's `QuerySet` over a [`Store`]: `Model::objects(&store).filter(…).order_by(…)`. The lazy
+/// methods build a [`Query`] and chain as Django's do; what Django refuses (filtering a sliced
+/// queryset, say) is kept in the queryset and returned by the call that evaluates it. The
+/// evaluating methods are `async` and ask the store.
 pub struct QuerySet<'s, M, S> {
     store: &'s S,
     query: Result<Query<M>, StoreError>,
