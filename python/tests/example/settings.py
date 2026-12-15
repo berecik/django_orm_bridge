@@ -23,7 +23,9 @@ DATABASES = {
         "NAME": os.environ.get("BRIDGE_DB_NAME", "bridge"),
         "USER": os.environ.get("BRIDGE_DB_USER", "postgres"),
         "PASSWORD": os.environ.get("BRIDGE_DB_PASSWORD", "postgres"),
-    }
+    },
+    # another vendor, which the commands refuse (tests/test_explain.py)
+    "sqlite": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"},
 }
 
 # GeoDjango does not find Homebrew's libraries by itself; elsewhere it does.

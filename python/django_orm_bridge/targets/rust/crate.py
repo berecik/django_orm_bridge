@@ -66,7 +66,7 @@ _legacy_used: list[str] = []
 def _template(name: str):
     """`orm_bridge/rust/<name>.tmpl` from the project's Django template engine, so a project overrides
     one by name. A project's override under the former folder, `orm_bridge/seaorm/`, is used where
-    the project has none under `orm_bridge/rust/` (and reported, as that name goes away in 0.3)."""
+    the project has none under `orm_bridge/rust/` (and reported, as that name goes away in 0.4)."""
     engine = next((e.engine for e in engines.all() if isinstance(e, DjangoTemplates)), None) or _fallback_engine()
     found = engine.get_template(f"orm_bridge/rust/{name}.tmpl")
     if Path(found.origin.name).resolve().is_relative_to(_OWN_TEMPLATES):
@@ -613,5 +613,5 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
         "header": HEADER_GENERATED, "crate": crate, "arms": serde.arms(entities),
     })
     warnings += [f"the template {legacy} overrides the target's own; move it to orm_bridge/rust/ "
-                 "(the folder orm_bridge/seaorm/ is read until 0.3)" for legacy in dict.fromkeys(_legacy_used)]
+                 "(the folder orm_bridge/seaorm/ is read until 0.4)" for legacy in dict.fromkeys(_legacy_used)]
     return Rendered(always=dict(rendered.always), once=dict(rendered.once), warnings=warnings)

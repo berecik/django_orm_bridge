@@ -8,12 +8,9 @@ from django.apps import apps
 from django.db import connections
 
 from django_orm_bridge import members_of
-from django_orm_bridge.export import ExportError, _exported_models, _field, _many_to_many, _member, _relation, _reverse
+from django_orm_bridge.export import ExportError, require_postgresql, _exported_models, _field, _many_to_many, _member, _relation, _reverse
 from django_orm_bridge.targets import TargetError
 from django_orm_bridge.targets.rust import crate, types
-
-KIND_PREFIX = types.FIELD_KIND
-
 
 class ExplainError(Exception):
     pass
@@ -59,7 +56,7 @@ def model(label: str, database: str = "default") -> dict:
     for f in meta.local_fields:
         desc = {**_field(f, connection, f"{meta.label}.{f.name}"), "model": meta.label}
         try:
-            rust, kind = types.rust_type(desc), types.field_kind(desc).removeprefix(KIND_PREFIX)
+            rust, kind = types.rust_type(desc), types.kind_name(desc)
         except TargetError as error:
             rust, kind = None, f"refused: {error}"
         fields.append({"name": f.attname, "column": f.column, "rust": rust, "json_kind": kind, "null": f.null})
@@ -85,6 +82,10 @@ def model(label: str, database: str = "default") -> dict:
 
 
 def explain(target: str, database: str = "default") -> dict:
+    try:
+        require_postgresql(database)
+    except ExportError as error:
+        raise ExplainError(str(error)) from error
     parts = target.split(".")
     if len(parts) == 2:
         return model(target, database)

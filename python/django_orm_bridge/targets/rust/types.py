@@ -324,6 +324,25 @@ def field_kind(field: dict) -> str:
     return FIELD_KIND + kind
 
 
+
+def kind_name(field: dict) -> str:
+    """The stable name of a column's kind, as `FieldKind`'s `Display` in the support crate writes it
+    (`int64`, `decimal(2)`, `geography(4326)`, ...): what `explain` prints and the errors name."""
+    rust = field_kind(field).removeprefix(FIELD_KIND)
+    head, _, rest = rust.partition(" {")
+    values = dict(part.strip().split(": ") for part in rest.strip(" }").split(", ")) if rest else {}
+    match head:
+        case "Int":
+            return f"int{values['bits']}"
+        case "Decimal":
+            return f"decimal({values['scale']})"
+        case "Geometry":
+            return f"{'geography' if values['geography'] == 'true' else 'geometry'}({values['srid']})"
+        case "DateTime":
+            return "datetime"
+        case _:
+            return head.lower()
+
 # The Rust types that are `Copy`: an accessor of the model's interface returns them by value.
 COPY_TYPES = frozenset(["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize",
                         "f32", "f64", "bool", "char", DATETIME, DATE, TIME, DECIMAL, UUID, IP])

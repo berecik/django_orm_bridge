@@ -6,7 +6,8 @@ from pathlib import Path
 
 from django.core.management.base import BaseCommand, CommandError
 
-from django_orm_bridge.export import ExportError, describe, dumps
+import django_orm_bridge
+from django_orm_bridge.export import ExportError, describe, dumps, require_postgresql
 from django_orm_bridge import explain, generate, parity
 from django_orm_bridge.targets import ALIAS_NOTICES, TargetError, get_target
 
@@ -29,44 +30,60 @@ def _crate_name(out: Path) -> str:
     return name
 
 
+DATABASE_HELP = ("The connection (a key of DATABASES, default: default): a PostgreSQL database Django "
+                 "migrated, on which @expression members are compiled")
+FORMAT_HELP = "text (the default) or json"
+
+
 class Command(BaseCommand):
-    help = "Generate code for other ORMs from the Django models."
+    help = "Generate code for other ORMs from the Django models (today one target, rust)."
+
+    def get_version(self):
+        return django_orm_bridge.__version__
 
     def add_arguments(self, parser):
         sub = parser.add_subparsers(dest="action", required=True)
-        export = sub.add_parser("export", help="Write the description file.")
+        export = sub.add_parser("export", help="Write the description file of the models.")
         export.add_argument("--output", required=True, help="The description file to write.")
         export.add_argument("--check", action="store_true", help="Write nothing; exit 1 with a diff if the file differs.")
-        export.add_argument("--database", default="default")
+        export.add_argument("--database", default="default", help=DATABASE_HELP + ".")
         export.add_argument("--format", choices=("text", "json"), default="text",
-                            help="With --check: json prints a JSON object of the files by kind.")
+                            help="With --check: " + FORMAT_HELP + "; json prints a JSON object of the files by kind.")
         gen = sub.add_parser("generate", help="Write the crate of a target from the models.")
-        gen.add_argument("--target", required=True, help="The target, e.g. rust.")
+        gen.add_argument("--target", required=True, help="The target: rust (the only one).")
         gen.add_argument("--out", required=True, help="The crate directory.")
         gen.add_argument("--crate-name", help="The package name of the crate: by default the name in "
                                                "<out>/Cargo.toml, or django_models for a new crate.")
         gen.add_argument("--bridge-crate", default=BRIDGE_CRATE,
-                              help="The Cargo dependency of the support crate django_orm_bridge.")
+                         help="The Cargo dependency on the support crate django_orm_bridge, written into a new "
+                              "Cargo.toml: a version string or a TOML inline table on one line, such as "
+                              "'{ path = \"../rust\" }' (default: %(default)s, the release on crates.io).")
         gen.add_argument("--check", action="store_true",
-                              help="Write nothing; exit 1 listing the files that differ, are missing or are stale, "
-                                   "and what Cargo.toml lacks.")
-        gen.add_argument("--database", default="default")
+                         help="Write nothing; exit 1 listing the files that differ, are missing or are stale, "
+                              "and what Cargo.toml lacks.")
+        gen.add_argument("--database", default="default", help=DATABASE_HELP + ".")
         gen.add_argument("--format", choices=("text", "json"), default="text",
-                         help="With --check: json prints a JSON object of the files by kind (differs, missing, "
-                              "stale, not_generated, and refused: what Cargo.toml lacks).")
-        exp = sub.add_parser("explain", help="What the tool makes of a model or a member, without generating.")
+                         help="With --check: " + FORMAT_HELP + "; json prints a JSON object of the files by kind "
+                              "(differs, missing, stale, not_generated, and refused: what Cargo.toml lacks).")
+        exp = sub.add_parser("explain", help="What the tool makes of a model or a member, without generating; "
+                                             "exit 1 when a member is refused.")
         exp.add_argument("name", help="<app.Model> or <app.Model>.<member>")
-        exp.add_argument("--format", choices=("text", "json"), default="text")
-        exp.add_argument("--database", default="default")
+        exp.add_argument("--format", choices=("text", "json"), default="text",
+                         help=FORMAT_HELP + "; json has stable keys.")
+        exp.add_argument("--database", default="default", help=DATABASE_HELP + ".")
         par = sub.add_parser("parity", help="Write the Python values of the generated shared members on every row, "
                                             "for the generated crate's parity test, and the rows themselves, for "
                                             "its serde test.")
         par.add_argument("--out", help="The JSON file of the members' values to write.")
         par.add_argument("--rows", help="The JSON file to write every row of every model to, in the JSON form of "
-                                        "the models, for the generated crate's serde test.")
-        par.add_argument("--database", default="default", help="The database whose rows are read.")
+                                        "the models, for the generated crate's serde test and a MemoryStore.")
+        par.add_argument("--database", default="default", help=DATABASE_HELP + ", whose rows are read.")
 
     def handle(self, *args, action, **options):
+        try:
+            require_postgresql(options["database"])
+        except ExportError as error:
+            raise CommandError(str(error)) from error
         getattr(self, f"_{action}")(**options)
 
     def _json(self, value) -> None:
@@ -81,7 +98,8 @@ class Command(BaseCommand):
             self._json(found)
         else:
             self.stdout.write(explain.text(found))
-        if found.get("refused"):
+        # a member refused, or a member of the model refused: a check must not pass
+        if found.get("refused") or any(m["refused"] for m in found.get("members", [])):
             sys.exit(1)
 
     def _generate(self, target, out, crate_name, bridge_crate, check, database, format="text", **_):

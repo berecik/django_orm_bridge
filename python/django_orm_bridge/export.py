@@ -28,7 +28,16 @@ class ExportError(Exception):
     pass
 
 
+def require_postgresql(using: str = "default") -> None:
+    """Refuse a connection that is not PostgreSQL: the expressions are compiled for it, the column
+    types are read from it, and the generated code runs on it."""
+    vendor = connections[using].vendor
+    if vendor != "postgresql":
+        raise ExportError(f"django_orm_bridge needs a PostgreSQL database (the connection {using!r} is {vendor})")
+
+
 def describe(using: str = "default") -> dict:
+    require_postgresql(using)
     connection = connections[using]
     exported = _exported_models()
     labels = {m._meta.label for m in exported}

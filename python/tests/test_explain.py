@@ -47,11 +47,11 @@ def test_a_model(capsys):
     assert status == 0
     assert out.splitlines() == [
         "shop.Product (table shop_product)",
-        "field id: i64 (Int { bits: 64 })",
-        "field shop_id: i64 (Int { bits: 64 })",
-        "field title: String (Text)",
-        "field price_cents: i32 (Int { bits: 32 })",
-        "field note: Option<String> (Text, null)",
+        "field id: i64 (int64)",
+        "field shop_id: i64 (int64)",
+        "field title: String (text)",
+        "field price_cents: i32 (int32)",
+        "field note: Option<String> (text, null)",
         "relation shop: foreign_key -> shop.Shop",
         "member label: shared",
         "member tier: shared",
@@ -69,7 +69,7 @@ def test_the_json_form(capsys):
     assert {"name": "categories", "kind": "many_to_many", "target": "shop.Category"} in found["relations"]
     assert {"name": "products", "kind": "reverse_foreign_key", "target": "shop.Product"} in found["relations"]
     assert {"name": "top_price", "kind": "expression", "refused": None} in found["members"]
-    assert found["fields"][0] == {"name": "id", "column": "id", "rust": "i64", "json_kind": "Int { bits: 64 }",
+    assert found["fields"][0] == {"name": "id", "column": "id", "rust": "i64", "json_kind": "int64",
                                   "null": False}
 
 
@@ -128,3 +128,40 @@ def test_agents_md_is_created_once(tmp_path, capsys):
     from django.core.management import CommandError
     with pytest.raises(CommandError, match="missing: AGENTS.md"):
         generate(crate, "--check")
+
+
+@pytest.mark.parametrize("args", [("export", "--output", "x.json"), ("generate", "--target", "rust", "--out", "x"),
+                                  ("parity", "--rows", "x.json"), ("explain", "shop.Product")])
+def test_another_database_vendor_is_refused_up_front(args, tmp_path, monkeypatch):
+    from django.core.management import CommandError, call_command
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(CommandError) as raised:
+        call_command("orm_bridge", *args, "--database", "sqlite")
+    assert str(raised.value) == "django_orm_bridge needs a PostgreSQL database (the connection 'sqlite' is sqlite)"
+    assert list(tmp_path.iterdir()) == []   # nothing written
+
+
+def test_a_model_with_a_refused_member_exits_1(capsys, settings):
+    settings.INSTALLED_APPS = [*settings.INSTALLED_APPS, "tests.example.bad"]
+    out, status = explain(capsys, "bad.BadProduct")
+    assert status == 1
+    assert "(refused: " in out and out.startswith("bad.BadProduct (table ")
+
+
+def test_the_version(capsys):
+    from django.core.management import call_command
+    import django_orm_bridge
+    from importlib.metadata import version
+    assert django_orm_bridge.__version__ == version("django-orm-bridge")
+    with pytest.raises(SystemExit):
+        call_command("orm_bridge", "--version")
+    assert capsys.readouterr().out.strip() == django_orm_bridge.__version__
+
+
+def test_kind_names_are_those_of_the_support_crate(capsys):
+    # the names of FieldKind's Display in rust/src/model.rs (rust/tests/model.rs checks them there)
+    out, _ = explain(capsys, "shop.Shop", "--format", "json")
+    kinds = {f["name"]: f["json_kind"] for f in json.loads(out)["fields"]}
+    assert kinds == {"id": "int64", "name": "text", "type": "text", "location": "geometry(4326)",
+                     "opened": "datetime", "changed": "datetime", "meta": "json", "last_ip": "ip", "logo": "file",
+                     "logo_url": "text", "owner_id": "int32"}
