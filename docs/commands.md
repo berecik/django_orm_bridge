@@ -81,9 +81,9 @@ A native `@shared` member prints `written in the custom file (rust="native")` un
 refused member (here two members added to `Book` for the purpose, not in the example):
 
 ```sh
-$ python manage.py orm_bridge explain library.Book.author_name          # return self.author.name
-library.Book.author_name: shared
-refused: library/models.py:37: self.author is a relation; members that follow a relation are not translated
+$ python manage.py orm_bridge explain library.Book.retag      # return self.tags.update(name="sf")
+library.Book.retag: shared
+refused: library/models.py:37: qs.update(**fields) is in the shared interface but not yet translated inside shared members
 
 $ python manage.py orm_bridge explain library.Book.loud_subtitle --format json   # return self.subtitle.upper()
 {
@@ -155,14 +155,14 @@ subset, a field class with no Rust type, ...) stops it before anything is writte
 
 ```sh
 $ python manage.py orm_bridge generate --target rust --out models_rs
-CommandError: library/models.py:37: self.author is a relation; members that follow a relation are not translated
+CommandError: library/models.py:37: qs.update(**fields) is in the shared interface but not yet translated inside shared members
 ```
 
 `generate` also takes `--crate-name` (the package name; by default the name in
 `<out>/Cargo.toml`, or `django_models` for a new crate, so `--check` compares the generated tests,
 which name the crate, with the name it was created with; a `Cargo.toml` that names no package
 stops: `<out>/Cargo.toml names no package; pass --crate-name`) and `--bridge-crate` (the Cargo
-dependency on the support crate, default `"0.3"`, the release on crates.io; pass a `path` or a
+dependency on the support crate, default `"0.4"`, the release on crates.io; pass a `path` or a
 `git` table to use another copy, as the example does with `'{ path = "../../../rust" }'`; it is
 written as given, and must be one line holding a TOML inline table or a version string; one that
 enables the support crate's `seaorm` feature itself gets a warning on stderr, as the crate's

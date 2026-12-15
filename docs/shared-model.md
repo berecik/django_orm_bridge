@@ -84,8 +84,9 @@ The rows a `SharedQuerySet` gives are ordinary model instances: Django code keep
 them. `shared_view(instance)` wraps one in the interface: its fields read and write as on the
 instance; `save()`, `delete()` and `refresh_from_db()` work; a forward or one-to-one relation gives
 a view of the related row and a reverse or many-to-many relation a `SharedQuerySet`; anything
-else raises `NotSharedError`. A `@shared` member read on the view runs with the view as `self`,
-so a test can run a member against exactly what Rust has:
+else raises `NotSharedError`. A view, and a view of a related row, are values like the instance
+they wrap (`Product.shared.filter(shop=self)`, `create(shop=self.shop)`). A `@shared` member read on
+the view runs with the view as `self`, so a test can run a member against exactly what Rust has:
 
 ```python
 from django_orm_bridge.models import shared_view

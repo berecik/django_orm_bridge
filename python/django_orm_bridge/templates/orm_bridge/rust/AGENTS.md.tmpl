@@ -43,6 +43,16 @@ WebAssembly; call `mark_all_complete()` after loading every row, so relation ste
 or, with the feature `seaorm`, `SeaOrmStore::new(db)` on a database Django migrated
 (`store.begin()` for a transaction).
 
+## Shared members
+
+The `@shared` members of a Django model are methods of `<Model>Shared` (bring the trait into scope).
+A pure one is `shop.lon()`; one that uses the database takes the store:
+`shop.leaf_categories(&store).await?` (or without `.await?` when it only builds a queryset). They
+are written against `<Model>Like` and the `Store`, so they run on `MemoryStore`, `SeaOrmStore` and
+any type that implements `<Model>Like`. To change one, change the Django member and regenerate;
+to replace one in Rust, implement it in the custom file with the generated signature
+(`orm_bridge explain <app.Model>.<member>` prints it).
+
 ## Documentation
 
 One page per topic, with raw URLs for tools in https://raw.githubusercontent.com/berecik/django_orm_bridge/main/llms.txt:

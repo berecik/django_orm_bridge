@@ -36,8 +36,10 @@ here is meant to give Django's answer; a difference not listed is a bug.
   migration state builds it under the current `DEFAULT_AUTO_FIELD`, which is what a migration
   creates today. A table created before that setting changed keeps its older key type; the export
   cannot see that, and the smoke test (reading the key back) fails on it.
-- Setters and members that follow a relation (`self.shop.name`) are not translated; write them
-  natively. So are members that read a field of a multi-table parent (a child inherits them: override
+- Setters are not translated, nor members that follow a relation on a model that is not a
+  `SharedModel`, nor the writes inside a member (`save`, `create`, `update`, `delete`) in 0.4;
+  write them natively. A member that follows a relation reads the related row from the store each
+  time it names it (Django caches it on the instance). So are members that read a field of a multi-table parent (a child inherits them: override
   them in the child with `@shared(rust="native")`), and `.url` of a file field on a storage other
   than the plain `FileSystemStorage`.
 - Geometry is 2D; columns with a third coordinate stop generation.

@@ -73,10 +73,16 @@ keeps its stored value ([types-and-settings.md](types-and-settings.md#secret-fie
 
 ## Share a member through `SharedModel`
 
-1. Make the model a `SharedModel` (`from django_orm_bridge.models import SharedModel`); no migration.
-2. Write the member against `Model.shared` and `shared_view(...)`, test it there: a call outside
-   the shared interface raises `NotSharedError` at once ([shared-model.md](shared-model.md)).
-3. `python manage.py check` reports what the translator cannot carry (`orm_bridge.E001`/`E002`).
+1. Make the model a `SharedModel` (`from django_orm_bridge.models import SharedModel`); no
+   migration. Make the models it reaches `SharedModel`s too (`orm_bridge.E002` names them).
+2. Write the member with `@shared` against the model's relations, `Model.shared` and its other
+   members, and test it on `shared_view(instance)`: a call outside the shared interface raises
+   `NotSharedError` at once ([shared-model.md](shared-model.md)).
+3. `python manage.py check` reports what the translator cannot carry (`orm_bridge.E001`, with the
+   refusal of [decorators.md](decorators.md#shared-on-a-sharedmodel-members-that-use-the-database)).
+4. Regenerate: the member is a method of `<Model>Shared` that takes the store
+   (`shop.leaf_categories(&store).await?`), on `MemoryStore` and `SeaOrmStore` alike; the
+   generated `tests/parity.rs` compares it with Django on both.
 
 ## Use the crate in a service with SeaORM
 

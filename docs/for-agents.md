@@ -66,7 +66,10 @@ CommandError: library/models.py:42: self.subtitle can be None here; handle None 
 |---|---|
 | `self.<field> can be None here; handle None first` | narrow it: `if self.<field> is not None:` or `if self.<field>:` |
 | `unsupported construct: <construct>` | rewrite with the constructs of the subset table, or `@shared(rust="native")` |
-| `self.<field> is a relation; members that follow a relation are not translated` | `@shared(rust="native")`, or `@expression(...)` for a value over related rows |
+| `<app.Model>.<member> uses the database (...) but <app.Model> is not a SharedModel` | make the model a `SharedModel` (no migration), and the models it reaches (`orm_bridge.E002`) |
+| `QuerySet.<name> is not in the shared interface: <reason>` | do what the reason says (`annotate`: an `@expression` member) |
+| `... across the multi-valued relation <rel> can repeat a row, which the stores give once: add .distinct()` | add `.distinct()` to the queryset |
+| `<entry> is in the shared interface but not yet translated inside shared members` | a write: `@shared(rust="native")`, or do the write outside the member |
 | `<qualname>: a return type annotation is required` (a `TypeError` when the model is defined) | add `-> int`, `-> str`, `-> float`, `-> bool`, or `X \| None` |
 | `<app.Model>.<field>: no rust type for <class>; add it to ORM_BRIDGE['TYPES']['rust']` | map the class in the settings ([types-and-settings.md](types-and-settings.md)) |
 | `<file> exists and is not a generated file; move it away or delete it` | move your file under `src/custom/` or rename it |

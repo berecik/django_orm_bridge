@@ -22,7 +22,8 @@ client, an offline cache) works with the same models as the Django project witho
 twice. The crate has one plain, serialisable struct per model (serde; it builds for
 `wasm32-unknown-unknown`), and with its feature `seaorm` the same structs are SeaORM entities.
 Model logic marked on the Django model is carried over: `@shared` translates a Python property to
-Rust, `@expression` compiles a Django expression to SQL. Each model has Django's interface in
+Rust (on a `SharedModel`, also one that uses querysets, relations and other members: it takes the
+store in Rust), `@expression` compiles a Django expression to SQL. Each model has Django's interface in
 Rust, `Model::objects(&store).filter(..).order_by(..)`, over a store you choose: `MemoryStore`
 (rows in memory, no database) or `SeaOrmStore` (PostgreSQL). What cannot be carried over exactly
 is refused with a message naming the model and the member or field (for a member, the file and
@@ -41,14 +42,14 @@ pip install django-orm-bridge        # or: uv add django-orm-bridge
 
 The project's database must be PostgreSQL. Add `"django_orm_bridge"` to `INSTALLED_APPS`. The
 generated crate depends on the support crate [`django_orm_bridge`](https://crates.io/crates/django_orm_bridge) from crates.io
-(`django_orm_bridge = "0.3"`). The Python package lives in `python/`, the support crate in `rust/`.
+(`django_orm_bridge = "0.4"`). The Python package lives in `python/`, the support crate in `rust/`.
 
 ## In one page
 
 The example [`examples/library`](examples/library/README.md), whose files these are (the test
 suite compares them and runs the program); [docs/quickstart.md](docs/quickstart.md) has every
 step, from an empty directory, and the PostgreSQL program. The Django models, with one member of
-each kind (`library/models.py`):
+each kind and one `@shared` member that uses the database on a `SharedModel` (`library/models.py`):
 
 <!-- file: examples/library/library/models.py -->
 ```python
@@ -56,21 +57,30 @@ from django.db import models
 from django.db.models import Count
 
 from django_orm_bridge import expression, shared
+from django_orm_bridge.models import SharedModel
 
 
-class Author(models.Model):
+class Author(SharedModel):
     name = models.CharField(max_length=100)
     born = models.DateField(null=True)
 
     @expression(Count("books"))
     def book_count(self) -> int: ...
 
+    @property
+    @shared
+    def latest_title(self) -> str | None:
+        book = self.books.filter(published__isnull=False).order_by("-published").first()
+        if book is None:
+            return None
+        return book.display_title
+
 
 class Tag(models.Model):
     name = models.SlugField(unique=True)
 
 
-class Book(models.Model):
+class Book(SharedModel):
     author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="books")
     title = models.CharField(max_length=200)
     subtitle = models.CharField(max_length=200, null=True)
@@ -105,7 +115,7 @@ edition = "2024"
 
 [dependencies]
 library_models = { path = "../models_rs" }
-django_orm_bridge = "0.3"
+django_orm_bridge = "0.4"
 pollster = "0.4"
 serde_json = "1"
 ```
@@ -177,7 +187,8 @@ feature `seaorm` ([quickstart, step 8](docs/quickstart.md#8-query-postgresql)).
 - **Django's JSON** for every field kind, so rows Django wrote read and write back unchanged:
   [docs/json-form.md](docs/json-form.md).
 - **Model logic from Django**: `@shared`, `@expression`, `rust="native"`, with the accepted subset
-  and every refusal: [docs/decorators.md](docs/decorators.md).
+  and every refusal: [docs/decorators.md](docs/decorators.md); members that use the database on a
+  `SharedModel`, whose shared interface is the same in Python and Rust: [docs/shared-model.md](docs/shared-model.md).
 - **Django's interface in Rust**: `objects`, lazy querysets, relation accessors, `save`, `delete`,
   `DoesNotExist`: [docs/django-interface.md](docs/django-interface.md).
 - **Queries as data**, typed lookups with Django's rules, a canonical JSON form:
@@ -303,21 +314,30 @@ from django.db import models
 from django.db.models import Count
 
 from django_orm_bridge import expression, shared
+from django_orm_bridge.models import SharedModel
 
 
-class Author(models.Model):
+class Author(SharedModel):
     name = models.CharField(max_length=100)
     born = models.DateField(null=True)
 
     @expression(Count("books"))
     def book_count(self) -> int: ...
 
+    @property
+    @shared
+    def latest_title(self) -> str | None:
+        book = self.books.filter(published__isnull=False).order_by("-published").first()
+        if book is None:
+            return None
+        return book.display_title
+
 
 class Tag(models.Model):
     name = models.SlugField(unique=True)
 
 
-class Book(models.Model):
+class Book(SharedModel):
     author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="books")
     title = models.CharField(max_length=200)
     subtitle = models.CharField(max_length=200, null=True)
@@ -409,7 +429,7 @@ edition = "2024"
 
 [dependencies]
 library_models = { path = "../models_rs" }
-django_orm_bridge = "0.3"
+django_orm_bridge = "0.4"
 pollster = "0.4"
 serde_json = "1"
 ```
@@ -497,7 +517,7 @@ edition = "2024"
 
 [dependencies]
 library_models = { path = "../models_rs", features = ["seaorm"] }
-django_orm_bridge = { version = "0.3", features = ["seaorm"] }
+django_orm_bridge = { version = "0.4", features = ["seaorm"] }
 sea-orm = { version = "1.1", default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -1210,8 +1230,9 @@ The rows a `SharedQuerySet` gives are ordinary model instances: Django code keep
 them. `shared_view(instance)` wraps one in the interface: its fields read and write as on the
 instance; `save()`, `delete()` and `refresh_from_db()` work; a forward or one-to-one relation gives
 a view of the related row and a reverse or many-to-many relation a `SharedQuerySet`; anything
-else raises `NotSharedError`. A `@shared` member read on the view runs with the view as `self`,
-so a test can run a member against exactly what Rust has:
+else raises `NotSharedError`. A view, and a view of a related row, are values like the instance
+they wrap (`Product.shared.filter(shop=self)`, `create(shop=self.shop)`). A `@shared` member read on
+the view runs with the view as `self`, so a test can run a member against exactly what Rust has:
 
 ```python
 from django_orm_bridge.models import shared_view
@@ -1507,8 +1528,9 @@ versions differ the table says so: translate for the Django version the project 
 
 A Django queryset across a multi-valued relation repeats a row per matching related row unless it
 is `distinct()`; the stores answer as its `distinct()` form, so code translated from Django should
-be `.distinct()` there. (`@shared` does not translate querysets: a member that follows a relation
-is refused, [decorators.md](decorators.md#shared-python-translated-to-rust).)
+be `.distinct()` there. A `@shared` member that filters across a multi-valued relation is
+translated with this table, and refused unless its queryset is `.distinct()` where Django can
+repeat a row ([decorators.md](decorators.md#shared-on-a-sharedmodel-members-that-use-the-database)).
 
 ## `Meta.ordering`
 
@@ -2163,8 +2185,10 @@ here is meant to give Django's answer; a difference not listed is a bug.
   migration state builds it under the current `DEFAULT_AUTO_FIELD`, which is what a migration
   creates today. A table created before that setting changed keeps its older key type; the export
   cannot see that, and the smoke test (reading the key back) fails on it.
-- Setters and members that follow a relation (`self.shop.name`) are not translated; write them
-  natively. So are members that read a field of a multi-table parent (a child inherits them: override
+- Setters are not translated, nor members that follow a relation on a model that is not a
+  `SharedModel`, nor the writes inside a member (`save`, `create`, `update`, `delete`) in 0.4;
+  write them natively. A member that follows a relation reads the related row from the store each
+  time it names it (Django caches it on the instance). So are members that read a field of a multi-table parent (a child inherits them: override
   them in the child with `@shared(rust="native")`), and `.url` of a file field on a storage other
   than the plain `FileSystemStorage`.
 - Geometry is 2D; columns with a third coordinate stop generation.
@@ -2252,10 +2276,16 @@ keeps its stored value ([types-and-settings.md](types-and-settings.md#secret-fie
 
 ## Share a member through `SharedModel`
 
-1. Make the model a `SharedModel` (`from django_orm_bridge.models import SharedModel`); no migration.
-2. Write the member against `Model.shared` and `shared_view(...)`, test it there: a call outside
-   the shared interface raises `NotSharedError` at once ([shared-model.md](shared-model.md)).
-3. `python manage.py check` reports what the translator cannot carry (`orm_bridge.E001`/`E002`).
+1. Make the model a `SharedModel` (`from django_orm_bridge.models import SharedModel`); no
+   migration. Make the models it reaches `SharedModel`s too (`orm_bridge.E002` names them).
+2. Write the member with `@shared` against the model's relations, `Model.shared` and its other
+   members, and test it on `shared_view(instance)`: a call outside the shared interface raises
+   `NotSharedError` at once ([shared-model.md](shared-model.md)).
+3. `python manage.py check` reports what the translator cannot carry (`orm_bridge.E001`, with the
+   refusal of [decorators.md](decorators.md#shared-on-a-sharedmodel-members-that-use-the-database)).
+4. Regenerate: the member is a method of `<Model>Shared` that takes the store
+   (`shop.leaf_categories(&store).await?`), on `MemoryStore` and `SeaOrmStore` alike; the
+   generated `tests/parity.rs` compares it with Django on both.
 
 ## Use the crate in a service with SeaORM
 
@@ -2295,22 +2325,53 @@ The list of changes of each release is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Upgrading from 0.3
 
-1. **Install 0.4.** Generated crates of 0.3 regenerate in place; the created-once files are not
-   touched.
+1. **Install 0.4** (`pip install -U django-orm-bridge`) and move the crate's dependency to
+   `django_orm_bridge = "0.4"` in its `Cargo.toml` (created once: the generator does not edit it).
+   The code 0.4 generates uses the support crate's 0.4 items (`Expression::values`, the stores'
+   secrets): `generate` stops on a `Cargo.toml` that asks for an older one
+   (`Cargo.toml depends on django_orm_bridge "0.3"; the code 0.4 generates needs "0.4": ...`).
+   Generated crates of 0.3 regenerate in place; the created-once files (custom files, `AGENTS.md`)
+   are not touched, and custom files written for 0.3 compile unchanged: pure members keep their
+   signature.
 2. **Secret fields** ([types-and-settings.md](types-and-settings.md#secret-fields)). The `password`
    of every user model (`auth.User`, a custom `AbstractBaseUser` model) is now secret by default:
    - In Rust it is `Option<String>` (was `String`): `None` means "not read". Read it as
-     `user.password.as_deref()`; set it as `Some(hash)`. `New` keeps it as `String`.
+     `user.password.as_deref()`; set it as `Some(hash)`. `New` keeps it as `String`, and its JSON
+     form must hold it (a missing one is an error, never an empty value).
    - It is no longer in the JSON form (`serde_json`, `parity --rows`), and `Debug` prints
      `<secret>`. Code that sent a user row as JSON and expected the hash in it no longer gets it.
+   - A query that filters by it keeps working on a store, but has no JSON form and prints
+     `<secret>` ([queries.md](queries.md#a-secret-field-in-a-query)): code that serialised such a
+     query (to send it, or as a cache key) gets an error. `Cond` has the new variant `Secret`; a
+     `match` on `Cond` outside the crate already needs `_` (it is `#[non_exhaustive]`).
+   - `ORM_BRIDGE_SECRET_FIELDS` on a model adds to the default; un-marking is
+     `ORM_BRIDGE["NOT_SECRET_FIELDS"]` only. To keep 0.3's behaviour for a field:
+     `ORM_BRIDGE["NOT_SECRET_FIELDS"] = ["auth.User.password"]`.
    - A nullable field you mark secret stops generation; mark only NOT NULL fields.
-   - To keep 0.3's behaviour for a field: `ORM_BRIDGE["NOT_SECRET_FIELDS"] = ["auth.User.password"]`.
 3. **The `ORM_BRIDGE` setting**: an unknown key now stops `export` and `generate` (0.3 ignored it).
-   Fix the key the message names.
+   Fix the key the message names. `SAMPLES` must be a dict and names no relation.
 4. **Models dragged in by a relation** (`auth.User` and `Group`, `Permission`, `ContentType`) can
    now be left out: `ORM_BRIDGE["EXCLUDE_FIELDS"] = ["auth.User.groups", "auth.User.user_permissions"]`
-   ([types-and-settings.md](types-and-settings.md)); the refusal names it.
-5. **Verify**: `generate --check`, then in the crate `cargo test`, `cargo test --features seaorm`,
+   ([types-and-settings.md](types-and-settings.md)); the refusal lists every such relation of a
+   model at once, ready to paste.
+5. **Members that use the database** ([decorators.md](decorators.md#shared-on-a-sharedmodel-members-that-use-the-database)).
+   What 0.3 refused (a member that follows a relation, uses a queryset, reads another member)
+   is translated on a `SharedModel` (`from django_orm_bridge.models import SharedModel`, no
+   migration). Regenerating changes the generated code:
+   - such a member becomes a method of `<Model>Shared` that takes the store: call it
+     `shop.leaf_categories(&store).await?` (or without `.await?` for one that only builds a
+     queryset). A native member you wrote for 0.3 keeps its signature; to override a translated
+     one in the custom file, write the generated signature (`orm_bridge explain` prints it);
+   - `<Model>Like` gets an accessor per typed `@expression` member (`shop.product_count(&store)`):
+     a method of that name of your own type that implements `<Model>Like` now shadows it;
+   - on a model that is not a `SharedModel`, such a member is refused with W001's text
+     (`... uses the database (...) but <app.Model> is not a SharedModel`) where 0.3 said "is a
+     relation"; `manage.py check` warns (W001) and E002 names a reached model that is not a
+     `SharedModel`. A field named `shared` on a `SharedModel` is `orm_bridge.E003`.
+6. **The parity test** runs members that use the database on `SeaOrmStore` and on a `MemoryStore`
+   it fills from the database: run it on a database nothing else writes to meanwhile. Its file
+   (`orm_bridge parity --out`) may hold `"ordered": false` and `{"error": "DoesNotExist"}`.
+7. **Verify**: `generate --check`, then in the crate `cargo test`, `cargo test --features seaorm`,
    `cargo check --target wasm32-unknown-unknown`.
 
 ## Upgrading from 0.2
@@ -2481,9 +2542,9 @@ A native `@shared` member prints `written in the custom file (rust="native")` un
 refused member (here two members added to `Book` for the purpose, not in the example):
 
 ```sh
-$ python manage.py orm_bridge explain library.Book.author_name          # return self.author.name
-library.Book.author_name: shared
-refused: library/models.py:37: self.author is a relation; members that follow a relation are not translated
+$ python manage.py orm_bridge explain library.Book.retag      # return self.tags.update(name="sf")
+library.Book.retag: shared
+refused: library/models.py:37: qs.update(**fields) is in the shared interface but not yet translated inside shared members
 
 $ python manage.py orm_bridge explain library.Book.loud_subtitle --format json   # return self.subtitle.upper()
 {
@@ -2555,14 +2616,14 @@ subset, a field class with no Rust type, ...) stops it before anything is writte
 
 ```sh
 $ python manage.py orm_bridge generate --target rust --out models_rs
-CommandError: library/models.py:37: self.author is a relation; members that follow a relation are not translated
+CommandError: library/models.py:37: qs.update(**fields) is in the shared interface but not yet translated inside shared members
 ```
 
 `generate` also takes `--crate-name` (the package name; by default the name in
 `<out>/Cargo.toml`, or `django_models` for a new crate, so `--check` compares the generated tests,
 which name the crate, with the name it was created with; a `Cargo.toml` that names no package
 stops: `<out>/Cargo.toml names no package; pass --crate-name`) and `--bridge-crate` (the Cargo
-dependency on the support crate, default `"0.3"`, the release on crates.io; pass a `path` or a
+dependency on the support crate, default `"0.4"`, the release on crates.io; pass a `path` or a
 `git` table to use another copy, as the example does with `'{ path = "../../../rust" }'`; it is
 written as given, and must be one line holding a TOML inline table or a version string; one that
 enables the support crate's `seaorm` feature itself gets a warning on stderr, as the crate's
@@ -2786,7 +2847,10 @@ CommandError: library/models.py:42: self.subtitle can be None here; handle None 
 |---|---|
 | `self.<field> can be None here; handle None first` | narrow it: `if self.<field> is not None:` or `if self.<field>:` |
 | `unsupported construct: <construct>` | rewrite with the constructs of the subset table, or `@shared(rust="native")` |
-| `self.<field> is a relation; members that follow a relation are not translated` | `@shared(rust="native")`, or `@expression(...)` for a value over related rows |
+| `<app.Model>.<member> uses the database (...) but <app.Model> is not a SharedModel` | make the model a `SharedModel` (no migration), and the models it reaches (`orm_bridge.E002`) |
+| `QuerySet.<name> is not in the shared interface: <reason>` | do what the reason says (`annotate`: an `@expression` member) |
+| `... across the multi-valued relation <rel> can repeat a row, which the stores give once: add .distinct()` | add `.distinct()` to the queryset |
+| `<entry> is in the shared interface but not yet translated inside shared members` | a write: `@shared(rust="native")`, or do the write outside the member |
 | `<qualname>: a return type annotation is required` (a `TypeError` when the model is defined) | add `-> int`, `-> str`, `-> float`, `-> bool`, or `X \| None` |
 | `<app.Model>.<field>: no rust type for <class>; add it to ORM_BRIDGE['TYPES']['rust']` | map the class in the settings ([types-and-settings.md](types-and-settings.md)) |
 | `<file> exists and is not a generated file; move it away or delete it` | move your file under `src/custom/` or rename it |
@@ -2870,7 +2934,7 @@ true, on a fresh database of its own (`library_example_<random>`): `makemigratio
 crate was generated with, whose `@expression` SQL differs); the committed `rows.json` rebuilt
 byte for byte; the output of `app/`'s two programs compared with the example's README, and of
 the quick start's `offline/` and `postgres/` with `docs/quickstart.md` and the README (built with
-`--config 'patch.crates-io.django_orm_bridge.path=...'`, so `"0.3"` resolves to this repository's
+`--config 'patch.crates-io.django_orm_bridge.path=...'`, so `"0.4"` resolves to this repository's
 crate); the generated crate's own tests, and the WebAssembly builds. `tests/test_docs.py` checks
 that every block marked `<!-- file: <path> -->` in the README and `docs/` is that file. After
 changing the example's models, regenerate as its README says.
@@ -2881,9 +2945,10 @@ The CI runs the tests on the newest releases (`python`, `end_to_end`, `rust`) an
 
 **What generated code may use.** Generated code calls the support crate's public API and its
 hidden module `__private` (the Python semantics of translated members, write-time values, the
-bookkeeping of a delete). Within a minor version (0.3.x), the support crate keeps everything that
-code generated by that minor version uses, `__private` included: a crate generated by 0.3.0 builds
-against every 0.3.y.
+bookkeeping of a delete). Within a minor version (0.4.x), the support crate keeps everything that
+code generated by that minor version uses, `__private` included: a crate generated by 0.4.0 builds
+against every 0.4.y. The generator refuses a crate whose `Cargo.toml` asks crates.io for an older
+minor version (`targets/rust/upgrade.py`, `SUPPORT_MINOR`).
 
 ## Documentation
 
