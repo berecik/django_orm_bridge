@@ -13,7 +13,25 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
   backend, conflict or foreign-key error never crosses), the `Transport` trait,
   `transport::loopback()`, and `RemoteStore` (`impl Store`; `new`/`connect` give the store and the
   driver future the caller spawns; handshake on protocol and schema hash, requests matched by id,
-  timeout, secret fields refused before anything is sent).
+  timeout of any length, `connect_with_timeout`, secret fields refused before anything is sent).
+- Support crate, `remote`: `Dispatch`, `dispatch_model` and `not_dispatched`, the server's side of
+  an operation (the typed call by the model's label; a write must be a JSON object; secret fields
+  neither leave nor enter); `QueryError::BadJson` for a value of a request that does not read as
+  the model's (naming the field or the kind of value, never the value).
+- The generated crate: `src/remote.rs` behind its feature `remote` (`dispatch`, `Models`,
+  `SCHEMA`, `models()`); a new `Cargo.toml` has the feature, an existing one is told the line to add
+  ([docs/upgrading.md](docs/upgrading.md#upgrading-from-04)).
+
+### Changed
+- A query read from data (`RawQuery::validate`, a `Query<M>` deserialised) cannot order by a
+  secret field (it would tell the order of the values); a store's own typed query still may.
+- `generate` warns on stderr about the custom file of each model no longer exported (it was a
+  `kept: ... (its model is gone)` line on stdout); the file is still kept.
+
+### Documented
+- The description's `"sample"` ([docs/generated-tests.md](docs/generated-tests.md)); a many-to-many
+  left out by `EXCLUDE_FIELDS` keeps its link rows on a delete through the crate
+  ([docs/types-and-settings.md](docs/types-and-settings.md)).
 
 ## [0.4.0] - 2026-12-15
 
