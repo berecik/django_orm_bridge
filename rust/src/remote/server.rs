@@ -845,6 +845,7 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
                     changes,
                     rule,
                     named,
+                    read: shows.clone(),
                 },
                 shows,
             };
@@ -867,6 +868,7 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
                 insert,
                 readonly,
                 on_insert,
+                read: shows.clone(),
                 marker: std::marker::PhantomData,
             };
             answered(store.atomic(Shown { unit, shows }).await?)
@@ -990,6 +992,31 @@ struct UpdateUnit<M: BridgeModel> {
     rule: Cond,
     /// The fixed fields the changes name, with the values they give.
     named: Vec<(&'static str, Value)>,
+    /// The read rule: a fixed field is compared with the stored value only on a row the caller
+    /// may read.
+    read: Option<Cond>,
+}
+
+/// A fixed field named on a row the caller may not read: refused whatever its value (the same
+/// answer, after the same store calls, as a wrong value), so the stored value cannot be guessed.
+async fn guessable<M: BridgeModel, S: Store>(
+    store: &S,
+    pk: &M::Pk,
+    read: &Option<Cond>,
+    first: Option<&'static str>,
+) -> Result<(), StoreError> {
+    let Some(first) = first else {
+        return Ok(());
+    };
+    let readable = match read {
+        Some(rule) => holds::<M, S>(store, pk, rule).await?,
+        None => false,
+    };
+    if readable {
+        Ok(())
+    } else {
+        Err(not_allowed(&format!("{}.{first}", M::LABEL)))
+    }
 }
 
 /// The fixed fields (read-only, set on insert) that `changes` names, with their values.
@@ -1027,6 +1054,8 @@ impl<M: BridgeModel> AtomicUnit for UpdateUnit<M> {
                 model: M::LABEL.to_owned(),
             });
         }
+        let first = self.named.first().map(|(name, _)| *name);
+        guessable::<M, S>(store, &self.pk, &self.read, first).await?;
         if !self.named.is_empty() {
             let before =
                 store
@@ -1052,6 +1081,7 @@ struct SaveUnit<M: BridgeModel> {
     insert: Option<Cond>,
     readonly: Vec<&'static str>,
     on_insert: Vec<(&'static str, Value)>,
+    read: Option<Cond>,
     marker: std::marker::PhantomData<fn() -> M>,
 }
 
@@ -1066,12 +1096,19 @@ impl<M: BridgeModel> AtomicUnit for SaveUnit<M> {
             insert,
             readonly,
             on_insert,
+            read,
             ..
         } = self;
         if let Some(rule) = &update
             && holds::<M, S>(store, &pk, rule).await?
         {
-            // an update: the fields a request may not set are as stored
+            // an update: the fields a request may not set are as stored (compared only on a row
+            // the caller may read)
+            let first = readonly
+                .iter()
+                .copied()
+                .find(|name| row.get(*name).is_some());
+            guessable::<M, S>(store, &pk, &read, first).await?;
             let stored =
                 store
                     .get::<M>(pk.clone())
@@ -1473,6 +1510,24 @@ impl<M: BridgeModel> AtomicUnit for UpdateWhereUnit<M> {
             return Err(StoreError::Refused(format!(
                 "more than {max} rows: narrow the query"
             )));
+        }
+        if let Some((first, _)) = self.named.first() {
+            // every row one the caller may read, or the fixed fields are not compared at all
+            let all = rows
+                .iter()
+                .map(|r| key_of::<M>(&r.pk()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let readable = match &self.shows {
+                Some(read) => {
+                    store
+                        .count(within::<M>(keys_in::<M>(all.clone()), read)?)
+                        .await?
+                }
+                None => 0,
+            };
+            if readable != all.len() as u64 {
+                return Err(not_allowed(&format!("{}.{first}", M::LABEL)));
+            }
         }
         for row in &rows {
             unchanged(row, &self.named)?;

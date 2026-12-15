@@ -257,3 +257,183 @@ async fn on_insert_a_read_only_field_is_left_to_the_store() {
         refused("todo.Todo.stamp")
     );
 }
+
+// --- no guessing a fixed field of a row the caller may not read ---------------------------------
+
+/// A store that counts every call, its units' included.
+struct Counting<'a, S> {
+    inner: &'a S,
+    calls: &'a std::sync::atomic::AtomicUsize,
+}
+
+struct CountingUnit<'a, U> {
+    unit: U,
+    calls: &'a std::sync::atomic::AtomicUsize,
+}
+
+impl<U: django_orm_bridge::AtomicUnit> django_orm_bridge::AtomicUnit for CountingUnit<'_, U> {
+    type Output = U::Output;
+    async fn run<S: Store>(self, store: &S) -> Result<U::Output, StoreError> {
+        self.unit
+            .run(&Counting {
+                inner: store,
+                calls: self.calls,
+            })
+            .await
+    }
+}
+
+impl<S: Store> Counting<'_, S> {
+    fn call(&self) {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl<S: Store> Store for Counting<'_, S> {
+    async fn get<M: BridgeModel>(&self, pk: M::Pk) -> Result<Option<M>, StoreError> {
+        self.call();
+        self.inner.get(pk).await
+    }
+    async fn list<M: BridgeModel>(&self, query: Query<M>) -> Result<Vec<M>, StoreError> {
+        self.call();
+        self.inner.list(query).await
+    }
+    async fn count<M: BridgeModel>(&self, query: Query<M>) -> Result<u64, StoreError> {
+        self.call();
+        self.inner.count(query).await
+    }
+    async fn insert<M: BridgeModel>(&self, new: M::New) -> Result<M, StoreError> {
+        self.call();
+        self.inner.insert(new).await
+    }
+    async fn update<M: BridgeModel>(
+        &self,
+        pk: M::Pk,
+        changes: M::Changes,
+    ) -> Result<M, StoreError> {
+        self.call();
+        self.inner.update(pk, changes).await
+    }
+    async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
+        self.call();
+        self.inner.save(row).await
+    }
+    async fn delete<M: BridgeModel>(
+        &self,
+        pk: M::Pk,
+    ) -> Result<django_orm_bridge::Deleted, StoreError> {
+        self.call();
+        self.inner.delete::<M>(pk).await
+    }
+    async fn expression_values<M: BridgeModel>(
+        &self,
+        name: &str,
+        pks: Vec<M::Pk>,
+    ) -> Result<Vec<(M::Pk, serde_json::Value)>, StoreError> {
+        self.call();
+        self.inner.expression_values::<M>(name, pks).await
+    }
+    async fn update_where<M: BridgeModel>(
+        &self,
+        query: Query<M>,
+        changes: M::Changes,
+    ) -> Result<u64, StoreError> {
+        self.call();
+        self.inner.update_where(query, changes).await
+    }
+    async fn delete_where<M: BridgeModel>(
+        &self,
+        query: Query<M>,
+    ) -> Result<django_orm_bridge::Deleted, StoreError> {
+        self.call();
+        self.inner.delete_where(query).await
+    }
+    async fn atomic<U: django_orm_bridge::AtomicUnit>(
+        &self,
+        unit: U,
+    ) -> Result<U::Output, StoreError> {
+        self.call();
+        self.inner
+            .atomic(CountingUnit {
+                unit,
+                calls: self.calls,
+            })
+            .await
+    }
+}
+
+/// A caller who may update every todo but read none: naming a fixed field is refused whatever
+/// its value, with the same answer after the same store calls (no guessing the stored value).
+#[tokio::test]
+async fn a_fixed_field_of_a_row_the_caller_may_not_read_cannot_be_guessed() {
+    let store = Arc::new(MemoryStore::new(REGISTRY));
+    store
+        .load_json(
+            "todo.Todo",
+            [serde_json::json!({"id": 1, "owner_id": 7, "title": "theirs", "stamp": "s1"})],
+        )
+        .unwrap();
+    store.mark_all_complete().unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let policy = Policy::deny_all()
+        .update::<Todo, _>(|_: &User| Some(django_orm_bridge::Q::all()))
+        .readonly_fields::<Todo>(["stamp"])
+        .set_on_insert(OWNER_ID, |u: &User| u.id);
+    let (near, far) = loopback();
+    let (served, counted) = (store.clone(), calls.clone());
+    tokio::spawn(async move {
+        let counting = Counting {
+            inner: &*served,
+            calls: &counted,
+        };
+        serve(
+            far,
+            &counting,
+            &Todos,
+            &policy,
+            User { id: 8 },
+            Limits::default(),
+        )
+        .await
+    });
+    let (remote, driver) = RemoteStore::connect(near, "todo").await.unwrap();
+    tokio::spawn(driver);
+    let mut seen = Vec::new();
+    for (owner, stamp) in [(7, "s1"), (9, "s1"), (7, "wrong"), (9, "wrong")] {
+        let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+        let changes = TodoChanges {
+            owner_id: Some(owner),
+            stamp: Some(Some(stamp.into())),
+            title: Some("t".into()),
+        };
+        let answer = remote.update::<Todo>(1, changes).await;
+        let bulk = remote
+            .update_where(
+                Query::<Todo>::all(),
+                TodoChanges {
+                    stamp: Some(Some(stamp.into())),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let row = Todo {
+            id: 1,
+            owner_id: owner,
+            title: "t".into(),
+            stamp: Some(stamp.into()),
+        };
+        let saved = remote.save(row).await;
+        seen.push((
+            answer,
+            bulk,
+            saved,
+            calls.load(std::sync::atomic::Ordering::SeqCst) - before,
+        ));
+    }
+    assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:?}");
+    let (answer, bulk, saved, _) = &seen[0];
+    assert_eq!(answer, &Err(refused("todo.Todo.stamp")));
+    assert_eq!(bulk, &Err(refused("todo.Todo.stamp")));
+    assert_eq!(saved, &Err(refused("todo.Todo.stamp")));
+    assert_eq!(store.get::<Todo>(1).await.unwrap().unwrap().title, "theirs");
+}

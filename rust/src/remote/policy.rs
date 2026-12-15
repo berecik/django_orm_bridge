@@ -65,7 +65,10 @@
 //!     then checked on the stored row.
 //!   - On an update (`Changes`, `update_where`, a `save` onto a stored row) a read-only field or a
 //!     field set on insert may be named with its stored value (accepted) but not changed
-//!     (refused, `"<label>.<field>: not allowed"`), checked on the stored row in the unit.
+//!     (refused, `"<label>.<field>: not allowed"`), checked on the stored row in the unit. Only
+//!     on a row the caller may also read: on one it may update but not read, naming such a field
+//!     is refused whatever the value (the same answer, after the same store calls), so the stored
+//!     value cannot be guessed.
 //!   - On an insert a read-only field without `set_on_insert` is the store's: a request may leave
 //!     it out (or send null) and the store's default applies; naming a value is refused.
 //! - **Refusals** quote only the request: `StoreError::Refused("shop.Product: not allowed")` for a
