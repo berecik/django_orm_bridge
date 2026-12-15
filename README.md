@@ -376,6 +376,80 @@ normalised. A condition or an ordering may name an `@expression` member
 {"filter":{"lookup":{"field":"stock","op":"gt","value":1}},"limit":10}
 ```
 
+### Using the models like Django
+
+Every generated model has Django's interface over a **store** (below), the same in the service,
+in WebAssembly and offline:
+
+```rust
+use models::shop::{product, shop::{self, ShopLike}};
+use django_orm_bridge::MemoryStore;
+
+let store = MemoryStore::new(models::registry());
+let cheap = shop::Model::objects(&store)
+    .filter(shop::fields::PRODUCTS.via(product::fields::PRICE_CENTS.lt(500)))
+    .order_by([shop::fields::NAME.asc()])
+    .to_vec()
+    .await?;
+let first = &cheap[0];
+let products = first.products(&store).count().await?;          // a reverse relation: a queryset
+let owner = first.owner(&store).await?;                          // a forward one: the row (Option if nullable)
+let made = product::Model::objects(&store)
+    .create(product::New { id: None, shop_id: first.id, title: "Tea".into(), price_cents: Some(250), note: None })
+    .await?;
+```
+
+- `Model::objects(&store)` is a `QuerySet`: the lazy methods of `Query` (`filter`, `exclude`,
+  `order_by`, `reverse`, `distinct`, `slice`, `none`) chain as Django's; what Django refuses (a
+  filter on a sliced queryset) is kept and returned by the evaluating call: `to_vec`, `count`,
+  `exists`, `get(q)` (`one()` without a condition), `first`, `last`, `values_list(field)`, and the
+  writes `create(new)`, `update(changes)` (row by row, not one statement) and `delete()`.
+  `get` fails with `StoreError::DoesNotExist` or `MultipleObjectsReturned { at_least: 2 }` (it asks
+  for two rows). `first()` and `last()` follow Django: the queryset's order (its own or
+  `Meta.ordering`), else the key; `last()` reverses an ordered queryset.
+- **Relations** are methods of the interface `<Model>Like`, with default bodies built from the
+  field accessors, so every implementation of the interface has them: a forward or reverse
+  one-to-one relation is a future of the related row (`Option` when the key is nullable;
+  `DoesNotExist` when it points to nothing), a reverse or many-to-many relation a `QuerySet`. A
+  many-to-many relation whose other side has no name for it (`related_name="+"`) gives a queryset
+  that fails with `StoreError::Refused` when evaluated. Their names follow the accessor rule above.
+- `model.save(&store)` writes the whole row (inserting it when its key is new),
+  `model.delete(&store)` deletes as Django does (`on_delete`, from `RelationMeta`), and
+  `model.refresh_from_db(&store)` reads it again. With the `seaorm` feature these inherent methods
+  shadow SeaORM's `ModelTrait::delete` on `Model`: call that one as `ModelTrait::delete(model, &db)`.
+- `New` (to insert): the fields without a default plain, the others `Option` (None: not given).
+  `Changes` (to update): every field `Option` (None: unchanged), a nullable one `Option<Option<T>>`
+  (`Some(None)`: set NULL); `Changes::default()` changes nothing. Both serialise in the JSON form of
+  the model, leaving out what is not given.
+- `StoreError`: `DoesNotExist`, `MultipleObjectsReturned`, `Backend`, `Refused` (a protected row,
+  a write the store cannot apply, a `Meta.ordering` not carried), `NotCached` (an `@expression`
+  value the store does not hold), `Query` (a query that does not fit the model).
+
+### Stores
+
+`django_orm_bridge::Store` is the trait every store implements: `get`, `list`, `count`, `insert`,
+`update`, `save`, `delete` and `expression_values`, each generic over the model. They return
+futures that are `Send` except on `wasm32` (`MaybeSend`), so code generic over `S: Store` can be
+spawned on a multi-threaded Tokio runtime and still builds for the browser; an implementation
+writes them as `async fn`. A store implements the query contract of `django_orm_bridge::query`
+(summarised under "Queries") and calls `query.check()` first.
+
+`MemoryStore` (plain, WASM-clean, `Send + Sync`) holds the rows in memory as the models' JSON form
+and evaluates every query in plain Rust: lookups, `and`/`or`/`not`, relation steps through the
+registry's metadata (forward, reverse, many-to-many through the through table's rows), ordering
+with NULLs as PostgreSQL places them, slices, and distances on a sphere of radius 6371008.8 m
+(between points; other geometries are refused). Text orders by code point. `MemoryStore::new(
+models::registry())` takes the generated crate's metadata by label; `load`, `load_json` and
+`load_parity_rows` (the output of `parity --rows`) fill it, `load_expression_values` holds the
+values of `@expression` members, which a filter or an order by a member reads (a row without
+one: `NotCached`). It applies no defaults: a field `New` leaves out is NULL when the field is
+nullable, an integer key is the largest one plus 1, anything else missing is refused (the SQL
+store applies Django's defaults). `delete` follows `on_delete`: CASCADE, PROTECT (refused even when
+the same delete would remove the protecting row), RESTRICT (refused unless that row goes too),
+SET_NULL, SET_DEFAULT (with a constant default), DO_NOTHING; the database-level forms likewise.
+The end-to-end test runs a list of Django querysets on the example apps against it and compares
+the pks and their order (`tests/e2e/queries.py`).
+
 ## Upgrading from 0.1
 
 0.1 generated SeaORM-only code, and its created-once files (`Cargo.toml`, the custom files) are

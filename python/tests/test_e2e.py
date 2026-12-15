@@ -13,8 +13,8 @@ from django.conf import settings
 
 from tests.helpers import PYTHON, REPO, SEAORM, add_to_impl, cargo, write_native_members
 
-E2E = ("writes", "deletes", "members", "values", "interface")
-# the hand-written tests that need SeaORM; `interface` runs in the plain build too
+E2E = ("writes", "deletes", "members", "values", "interface", "queries", "manager")
+# the hand-written tests that need SeaORM; the others run in the plain build too
 E2E_SEAORM = ("writes", "deletes", "members", "values")
 WASM = "wasm32-unknown-unknown"
 
@@ -80,7 +80,11 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert any(r["last_ip"] == "192.168.0.1" for r in by_model["shop.Shop"])
     # shops: lon, lat, picture; products: label, tier; shapes: 3 Base rows (two of them under a Child)
     # shout, 2 Child whisper, 2 Account handle, 2 Token label, 2 Place longitude and latitude
-    assert len(entries) == 5 * 3 + 8 * 2 + 3 + 2 + 2 + 2 + 2 * 2
+    assert len(entries) == 5 * 3 + 8 * 2 + 3 + 2 + 2 + 2 + 5 * 2
+    # the querysets of tests/e2e/queries.py, run by Django on these rows, for the stores to answer
+    queries = tmp_path / "queries.json"
+    written = migrated_database.django("shell", "-c", f"from tests.e2e.queries import write; write({str(queries)!r})")
+    assert written.returncode == 0, written.stderr
 
     write_native_members(crate)
     add_to_impl(crate / "src/custom/shop/product.rs", 'fn tier(&self) -> String { "mine".into() }')
@@ -91,11 +95,15 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     # 1. plain: no database, no SeaORM; the serde test, and the models' interface, metadata and
     # handles, with the shared members run on types that are not `Model`
     result = cargo(crate, "test", "--", "--show-output", bridge_path=REPO / "rust", merged=True,
-                   env={"BRIDGE_ROWS_FILE": str(rows_file)})
+                   env={"BRIDGE_ROWS_FILE": str(rows_file), "BRIDGE_QUERIES_FILE": str(queries),
+                        "BRIDGE_EXPRESSIONS_FILE": str(expressions)})
     assert result.returncode == 0, result.stdout
     assert "warning" not in result.stdout, result.stdout
     ran = ran_tests(result.stdout)
-    assert ran == {"serde": 1, "smoke": 0, "parity": 0, "interface": 6, **{name: 0 for name in E2E_SEAORM}}, ran
+    assert ran == {"serde": 1, "smoke": 0, "parity": 0, "interface": 6, "queries": 1, "manager": 2,
+                   **{name: 0 for name in E2E_SEAORM}}, ran
+    found = re.search(r"queries: (\d+) queries answered as Django", result.stdout)
+    assert found and int(found[1]) > 30, result.stdout
     assert f"serde: compared {len(rows)} rows" in result.stdout, result.stdout
     found = re.search(r"interface: compared (\d+) products and (\d+) shops", result.stdout)
     assert found and int(found[1]) > 0 and int(found[2]) > 0, result.stdout

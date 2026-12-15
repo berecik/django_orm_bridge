@@ -486,6 +486,8 @@ def test_the_metadata_of_a_model(rendered):
     text = rendered["src/generated/shop/product.rs"]
     assert ("impl django_orm_bridge::BridgeModel for Model {\n"
             "    type Pk = i64;\n"
+            "    type New = New;\n"
+            "    type Changes = Changes;\n"
             '    const LABEL: &\'static str = "shop.Product";\n'
             '    const TABLE: &\'static str = "shop_product";\n'
             '    const PK: &\'static str = "id";\n') in text
@@ -641,7 +643,7 @@ def test_the_interface_trait(rendered):
             "    fn logo(&self) -> Option<&str>;\n"
             "    fn logo_url(&self) -> Option<&str>;\n"
             "    fn owner_id(&self) -> Option<i32>;\n"
-            "}\n") in text
+            "\n    /// The auth.User of `owner`") in text
     assert "impl ShopLike for Model {\n" in text
     assert "    fn r#type(&self) -> Option<&str> {\n        self.r#type.as_deref()\n    }\n" in text
     assert "    fn location(&self) -> &django_orm_bridge::Geometry {\n        &self.location\n    }\n" in text
@@ -869,3 +871,39 @@ def test_meta_ordering_is_carried_or_said_not_to_be(rendered):
     assert ('django_orm_bridge::DefaultOrdering::NotCarried("Lower(F(name)): an expression")'
             in rendered["src/generated/shapes/mod_.rs"])
     assert "DefaultOrdering::Keys(&[]);" in rendered["src/generated/shop/shop.rs"]
+
+
+def test_the_django_like_api_is_generated(rendered):
+    shop = rendered["src/generated/shop/shop.rs"]
+    # relation accessors are default methods of the interface: a forward one as a future, nullable
+    assert ("    fn owner<S: django_orm_bridge::Store>(&self, store: &S) -> impl std::future::Future<Output = "
+            "Result<Option<crate::generated::auth::user::Model>, django_orm_bridge::StoreError>> + "
+            "django_orm_bridge::MaybeSend {\n        let key = self.owner_id();\n") in shop
+    # reverse and many-to-many ones as querysets
+    assert ("crate::generated::shop::product::Model::objects(store).filter("
+            "crate::generated::shop::product::fields::SHOP_ID.exact(key))") in shop
+    assert ("crate::generated::shop::category::Model::objects(store).filter(crate::generated::shop::category::fields::"
+            "SHOPS.via(crate::generated::shop::shop::fields::ID.exact(key)))") in shop
+    # the manager, New and Changes
+    assert "    pub fn objects<S: django_orm_bridge::Store>(store: &S) -> django_orm_bridge::QuerySet<'_, Model, S> {" in shop
+    assert "    pub async fn refresh_from_db<S: django_orm_bridge::Store>(&mut self, store: &S)" in shop
+    new = shop.split("pub struct New {")[1].split("}")[0]
+    assert "    pub location: django_orm_bridge::Geometry,\n" in new   # required: no default, not null
+    assert "    pub id: Option<i64>,\n" in new and "    pub name: Option<String>,\n" in new   # automatic key, default
+    changes = shop.split("pub struct Changes {")[1].split("\n}")[0]
+    assert '    pub logo: Option<Option<String>>,' in changes and "    pub name: Option<String>," in changes
+    # on_delete, and a constant SET_DEFAULT
+    assert ".on_delete(django_orm_bridge::OnDelete::Protect)" in shop
+    assert '.on_delete(django_orm_bridge::OnDelete::SetDefault(Some("\\"nobody\\"")))' in rendered["src/generated/rules/pet.rs"]
+    # the registry
+    assert ("    <crate::generated::shop::shop::Model as django_orm_bridge::BridgeModel>::META,\n"
+            in rendered["src/lib.rs"])
+
+
+def test_a_many_to_many_without_a_way_back_is_a_failed_queryset(desc):
+    shop = next(m for m in desc["models"] if m["name"] == "Shop")
+    shop["many_to_many"][0]["related_name"] = None
+    text = render(desc).always["src/generated/shop/shop.rs"]
+    assert ('django_orm_bridge::QuerySet::failed(store, django_orm_bridge::StoreError::Refused("shop.Shop.categories: '
+            'the related model has no relation back through the table, so the rows cannot be asked for".into()))'
+            ) in text

@@ -40,6 +40,8 @@ const fn field(name: &'static str, kind: FieldKind, nullable: bool) -> FieldMeta
 
 impl BridgeModel for Shop {
     type Pk = i64;
+    type New = serde_json::Map<String, serde_json::Value>;
+    type Changes = serde_json::Map<String, serde_json::Value>;
     const LABEL: &'static str = "shop.Shop";
     const TABLE: &'static str = "shop_shop";
     const PK: &'static str = "id";
@@ -85,6 +87,8 @@ impl BridgeModel for Shop {
 
 impl BridgeModel for Product {
     type Pk = i64;
+    type New = serde_json::Map<String, serde_json::Value>;
+    type Changes = serde_json::Map<String, serde_json::Value>;
     const LABEL: &'static str = "shop.Product";
     const TABLE: &'static str = "shop_product";
     const PK: &'static str = "id";

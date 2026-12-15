@@ -13,11 +13,14 @@ mod model;
 mod pyfmt;
 mod pyops;
 mod query;
+mod queryset;
 mod schema;
 pub mod serde_decimal;
 pub mod serde_ip;
 mod serde_temporal;
 pub mod settings;
+mod store;
+mod store_memory;
 pub mod types;
 #[cfg(feature = "seaorm")]
 mod write;
@@ -26,7 +29,7 @@ pub use error::BridgeError;
 pub use geometry::Geometry;
 pub use model::{
     BridgeModel, DefaultOrdering, Expression, ExpressionMeta, Field, FieldKind, FieldMeta,
-    OrderMeta, Rel, RelationKind, RelationMeta, Through,
+    ModelMeta, OnDelete, OrderMeta, Rel, RelationKind, RelationMeta, Through,
 };
 pub use pyfmt::py_float;
 pub use pyops::{PyDivMod, py_floordiv, py_mod, py_strip};
@@ -34,9 +37,12 @@ pub use query::{
     Cond, Distance, ExactValue, FieldType, IntoValue, Join, Joined, Local, LookupValue, Op, Order,
     OrderBy, OrderedValue, Q, Query, QueryError, RawQuery, TextValue, Value,
 };
+pub use queryset::QuerySet;
 pub use schema::SchemaVersion;
 #[cfg(feature = "seaorm")]
 pub use schema::ensure_schema;
 pub use serde_temporal::{datetime_text, serde_datetime, serde_time};
+pub use store::{MaybeSend, MaybeSync, Store, StoreError};
+pub use store_memory::MemoryStore;
 #[cfg(feature = "seaorm")]
 pub use write::{CollectFuture, Deletion, WriteFuture, now, time_now, today, uuid4};

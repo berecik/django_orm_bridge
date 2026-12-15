@@ -6,7 +6,7 @@ error[E0277]: the trait bound `std::option::Option<_>: IntoValue<rust_decimal::d
   |                            |
   |                            required by a bound introduced by this call
   |
-help: the trait `IntoValue<String>` is implemented for `&str`
+help: the trait `IntoValue<std::string::String>` is implemented for `&str`
  --> src/query.rs
   |
   | impl IntoValue<String> for &str {

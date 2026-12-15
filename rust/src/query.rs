@@ -32,7 +32,9 @@
 //!   keys are the query's, else the model's `Meta.ordering` ([`Query::effective_order`]); rows
 //!   equal on every key come in no defined order.
 //! - **Relations.** A relation step ([`Cond::Via`]) is existential: a row is returned once
-//!   however many related rows match, so `distinct()` never changes the result of a `via` filter.
+//!   however many related rows match, so `distinct()` never changes the result of a `via` filter
+//!   (a Django queryset across a multi-valued relation repeats the row per match unless it is
+//!   `distinct()`: the stores answer as its `distinct()` form).
 //!   Two `via`s in one condition may be met by different related rows: that is Django's
 //!   `filter(rel__a).filter(rel__b)`, not `filter(rel__a, rel__b)` across a multi-valued relation;
 //!   for one related row to meet both, put them in one `via`. `Not(via(c))` is "no related row
@@ -884,6 +886,23 @@ fn canonical_value(kind: FieldKind, value: &Value) -> Option<Value> {
     })
 }
 
+/// A datetime, date or time value read as the model's fields read them.
+pub(crate) fn datetime_of(value: &Value) -> Option<DateTime> {
+    serde_json::from_value::<DateTimeText>(value.clone())
+        .ok()
+        .map(|d| d.0)
+}
+
+pub(crate) fn time_of(value: &Value) -> Option<Time> {
+    serde_json::from_value::<TimeText>(value.clone())
+        .ok()
+        .map(|t| t.0)
+}
+
+pub(crate) fn date_of(value: &Value) -> Option<Date> {
+    serde_json::from_value::<Date>(value.clone()).ok()
+}
+
 // Reading a datetime or a time as the model's fields read them.
 #[derive(Deserialize)]
 #[serde(transparent)]
@@ -917,6 +936,11 @@ impl<M> Query<M> {
 
     pub fn into_raw(self) -> RawQuery {
         self.raw
+    }
+
+    /// A typed query of raw data that is known to fit `M` (the crate's own steps on a typed query).
+    pub(crate) fn from_raw(raw: RawQuery) -> Query<M> {
+        Query::with(raw)
     }
 
     fn with(raw: RawQuery) -> Query<M> {

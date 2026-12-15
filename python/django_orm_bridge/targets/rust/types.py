@@ -55,6 +55,7 @@ TAKEN_METHODS = frozenset("""
     try_from type_id borrow borrow_mut as_ref as_mut hash cmp partial_cmp default
     pk field_meta relation_meta expression_meta
     get set try_get find_related find_linked into_active_model delete try_into_model
+    objects save refresh_from_db
 """.split())
 
 
@@ -337,6 +338,12 @@ def class_rust(cls: str, name: str) -> str | None:
 def rust_type(field: dict) -> str:
     t = entry(field).rust
     return f"Option<{t}>" if field["null"] else t
+
+
+def is_generated_key(field: dict) -> bool:
+    """Whether the field is a key the database assigns (an `AutoField`)."""
+    cls = _mro(field["class"])[1]
+    return bool(field["pk"] and cls is not None and issubclass(cls, AutoFieldMixin))
 
 
 def column_attrs(field: dict) -> list[str]:

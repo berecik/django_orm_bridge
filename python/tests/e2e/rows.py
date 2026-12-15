@@ -13,7 +13,7 @@ trailing zeros and datetimes off UTC.
 from django.contrib.gis.geos import Point, Polygon
 
 from tests.example.shapes.models import Account, Area, Base, Child, Defaults, Place, Reading, Token
-from tests.example.shop.models import Product, Shop
+from tests.example.shop.models import Category, Product, Shop
 
 SHOPS = [
     {"location": Point(21.0122, 52.2297, srid=4326), "logo": "logos/a b.png", "last_ip": "192.168.0.1",
@@ -36,6 +36,10 @@ PRODUCTS = [
     ("third", 333),
 ]
 
+# Kraków, Gdańsk and Berlin are about 252, 284 and 517 km from Warsaw: no threshold of the queries
+# lies within 0.5 % of a distance
+PLACES = [("Kraków", 19.9450, 50.0647), ("Gdańsk", 18.6466, 54.3520), ("Berlin", 13.4050, 52.5200)]
+
 
 def load():
     shops = [Shop.objects.create(**values) for values in SHOPS]
@@ -55,3 +59,11 @@ def load():
     Token.objects.create(code="b")
     for value, maybe in READINGS:
         Reading.objects.create(value=value, maybe=maybe)
+    # for the queries (tests/e2e/queries.py): categories on shops, more places
+    drinks = Category.objects.create(slug="drinks")
+    food = Category.objects.create(slug="food", parent=drinks)
+    Category.objects.create(slug="empty")
+    shops[0].categories.add(drinks, food)
+    shops[1].categories.add(food)
+    for title, x, y in PLACES:
+        Place.objects.create(title=title, location=Point(x, y, srid=4326), type="city")

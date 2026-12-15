@@ -6,7 +6,7 @@ error[E0277]: the trait bound `bool: IntoValue<i32>` is not satisfied
   |                            |
   |                            required by a bound introduced by this call
   |
-help: the trait `IntoValue<String>` is implemented for `&str`
+help: the trait `IntoValue<std::string::String>` is implemented for `&str`
  --> src/query.rs
   |
   | impl IntoValue<String> for &str {
@@ -21,15 +21,15 @@ note: required by a bound in `django_orm_bridge::query::<impl django_orm_bridge:
   | ------------------------ in this macro invocation
   = note: this error originates in the macro `lookups` (in Nightly builds, run with -Z macro-backtrace for more info)
 
-error[E0277]: the trait bound `String: IntoValue<i32>` is not satisfied
+error[E0277]: the trait bound `std::string::String: IntoValue<i32>` is not satisfied
   --> tests/compile_fail/wrong_value_type.rs:10:34
    |
 10 |     let _ = product::STOCK.exact("3".to_string());
-   |                            ----- ^^^^^^^^^^^^^^^ the trait `IntoValue<i32>` is not implemented for `String`
+   |                            ----- ^^^^^^^^^^^^^^^ the trait `IntoValue<i32>` is not implemented for `std::string::String`
    |                            |
    |                            required by a bound introduced by this call
    |
-help: the trait `IntoValue<String>` is implemented for `&str`
+help: the trait `IntoValue<std::string::String>` is implemented for `&str`
   --> src/query.rs
    |
    | impl IntoValue<String> for &str {

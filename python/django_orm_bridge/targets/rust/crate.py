@@ -435,8 +435,9 @@ def _shared(entity: _Entity) -> tuple[list[str], list[str]]:
 def _generated_model(entity: _Entity, relations: _Relations, pointing: list, custom: str) -> str:
     relation_enum, comments, impls = _relations(entity, relations)
     shared, expressions = _shared(entity)
-    plain = [*interface.interface(entity), *shared, interface.bridge_model(entity, relations.entities),
-             interface.handles(entity, relations.entities)]
+    plain = [*interface.interface(entity, relations.entities), *shared,
+             interface.bridge_model(entity, relations.entities), interface.handles(entity, relations.entities),
+             interface.manager(entity), *interface.write_structs(entity)]
     members = interface.expression_handles(entity)
     if members:
         plain.append(members)
@@ -461,7 +462,11 @@ def _mod(modules) -> str:
 
 
 def _lib(apps: dict[str, list[_Entity]]) -> str:
-    blocks = []
+    metas = [f"    <{e.path}::Model as django_orm_bridge::BridgeModel>::META,\n" for models in apps.values() for e in models]
+    registry = ("/// The metadata of every model, for code that handles them by label (a `MemoryStore`).\n"
+                "pub fn registry() -> &'static [django_orm_bridge::ModelMeta] {\n    REGISTRY\n}\n\n"
+                "static REGISTRY: &[django_orm_bridge::ModelMeta] = &[\n" + "".join(metas) + "];")
+    blocks = [registry]
     for app, models in apps.items():
         inner = "".join(f"    pub mod {e.module} {{\n        pub use {e.path}::*;\n    }}\n" for e in models)
         blocks.append(f"pub mod {app} {{\n{inner}}}")

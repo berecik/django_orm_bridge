@@ -230,6 +230,8 @@ def _many_to_many(model, field, labels) -> dict:
         "through": _target(model, field, labels, to=field.remote_field.through),
         # the through model's relations to this model and to the target
         "through_fields": [field.m2m_field_name(), field.m2m_reverse_field_name()],
+        # a symmetrical relation to itself stores both directions
+        "symmetrical": bool(field.remote_field.symmetrical),
         "related_name": _accessor(field.remote_field),
     }
 

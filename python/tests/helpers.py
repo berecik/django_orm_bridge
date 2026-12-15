@@ -64,7 +64,7 @@ SEAORM = ("--features", "seaorm")
 # What the generated tests read from the environment: a Cargo run gets only those it is given, so a
 # developer's own settings never change what a test runs.
 TEST_ENVIRONMENT = ("DATABASE_URL", "BRIDGE_PARITY_FILE", "BRIDGE_ROWS_FILE", "BRIDGE_MEDIA_URL",
-                    "BRIDGE_EXPRESSIONS_FILE")
+                    "BRIDGE_EXPRESSIONS_FILE", "BRIDGE_QUERIES_FILE")
 
 
 def cargo(crate, *args, bridge_path, env=None, merged=False):

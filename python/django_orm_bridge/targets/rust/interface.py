@@ -5,6 +5,7 @@ trait `<Model>Like` (one accessor per field) implemented for `Model`, `impl Brid
 The shared members are written against the interface, not the struct, so any type implementing
 it (a remote handle, a cached row, a test double) runs the same members."""
 
+import json
 import re
 
 from .. import TargetError
@@ -46,7 +47,7 @@ def _method(name: str, returns: str, body: str) -> str:
     return f"    fn {name}(&self) -> {returns} {{\n        {body}\n    }}"
 
 
-def interface(entity) -> list[str]:
+def interface(entity, entities) -> list[str]:
     """The trait `<Model>Like` and its implementation for `Model`."""
     trait = like_trait(entity)
     declared, methods = [], []
@@ -62,8 +63,10 @@ def interface(entity) -> list[str]:
            f"/// row, a test double): with `impl {entity.trait} for <type> {{}}`, the shared members run on it.\n")
     if any(f["name"].startswith(_CONVENTIONS) for f in entity.desc["fields"]):
         doc += "#[allow(clippy::wrong_self_convention)]\n"
+    accessors = relation_accessors(entity, entities)
+    body = "\n".join(declared) + ("\n\n" + "\n\n".join(accessors) if accessors else "")
     return [
-        doc + f"pub trait {trait} {{\n" + "\n".join(declared) + "\n}",
+        doc + f"pub trait {trait} {{\n" + body + "\n}",
         f"impl {trait} for Model {{\n" + "\n\n".join(methods) + "\n}",
     ]
 
@@ -102,9 +105,10 @@ def _through_fields(entity, m: dict, entities) -> tuple[dict, dict]:
     return _relation_named(through, names[0]), _relation_named(through, names[1])
 
 
-def _rel(name, kind, target, here: dict, there: dict, through=None) -> dict:
+def _rel(name, kind, target, here: dict, there: dict, through=None, **more) -> dict:
     return {"name": name, "kind": kind, "target": target, "field": here["name"], "column": here["column"],
-            "target_field": there["name"], "target_column": there["column"], "through": through}
+            "target_field": there["name"], "target_column": there["column"], "through": through,
+            "nullable": here["null"], **more}
 
 
 def _through(through_entity, source: dict, target: dict) -> dict:
@@ -122,8 +126,9 @@ def relations(entity, entities) -> list[dict]:
     for r in entity.desc["relations"]:
         target = entities[r["to"]]
         kind = "OneToOne" if r["kind"] == "one_to_one" else "ForeignKey"
-        found.append(_rel(r["name"], kind, r["to"], _field_by_column(entity, r["column"]),
-                          writes.target_field(target, r["to_field"])))
+        here = _field_by_column(entity, r["column"])
+        found.append(_rel(r["name"], kind, r["to"], here, writes.target_field(target, r["to_field"]),
+                          on_delete=r["on_delete"], default=here.get("default")))
     for r in entity.desc["reverse"]:
         source = entities[r["from"]]
         via = _relation_named(source, r["via"])
@@ -134,7 +139,7 @@ def relations(entity, entities) -> list[dict]:
         to_here, to_target = _through_fields(entity, m, entities)
         found.append(_rel(m["name"], "ManyToMany", m["to"], writes.target_field(entity, to_here["to_field"]),
                           writes.target_field(entities[m["to"]], to_target["to_field"]),
-                          _through(entities[m["through"]], to_here, to_target)))
+                          _through(entities[m["through"]], to_here, to_target), symmetrical=m.get("symmetrical", False)))
     for other in entities.values():
         for m in other.desc["many_to_many"]:
             if m["to"] != entity.label or not m["related_name"]:
@@ -160,6 +165,21 @@ def _string(text: str) -> str:
     return types.rust_string(text)
 
 
+_ON_DELETE = {"CASCADE": "Cascade", "PROTECT": "Protect", "RESTRICT": "Restrict", "SET_NULL": "SetNull",
+              "DO_NOTHING": "DoNothing"}
+
+
+def _on_delete(rel: dict) -> str:
+    """The `OnDelete` of a forward relation; SET_DEFAULT carries the key's default as JSON text when
+    it is a constant."""
+    if rel["on_delete"] == "SET_DEFAULT":
+        default = rel.get("default") or {}
+        if default.get("kind") == "constant":
+            return f"{SUPPORT}::OnDelete::SetDefault(Some({_string(json.dumps(default['value']))}))"
+        return f"{SUPPORT}::OnDelete::SetDefault(None)"
+    return f"{SUPPORT}::OnDelete::{_ON_DELETE[rel['on_delete']]}"
+
+
 def _relation_meta(rel: dict, entities) -> str:
     indent = "        "
     head = _call(f"{SUPPORT}::RelationMeta::new", [
@@ -167,6 +187,8 @@ def _relation_meta(rel: dict, entities) -> str:
         f"<{entities[rel['target']].path}::Model as {SUPPORT}::BridgeModel>::FIELDS"], indent, "")
     lines = [head, _call(".on", [_string(rel[k]) for k in ("field", "column", "target_field", "target_column")],
                          indent + "    ", "")]
+    if "on_delete" in rel:
+        lines.append(f"{indent}    .on_delete({_on_delete(rel)})")
     if rel["through"]:
         t = rel["through"]
         through = _call(f"{SUPPORT}::Through::new", [
@@ -272,6 +294,8 @@ def bridge_model(entity, entities) -> str:
     return (
         f"impl {SUPPORT}::BridgeModel for Model {{\n"
         f"    type Pk = {pk_type};\n"
+        "    type New = New;\n"
+        "    type Changes = Changes;\n"
         f"    const LABEL: &'static str = {_string(entity.label)};\n"
         f"    const TABLE: &'static str = {_string(desc['table'])};\n"
         f"    const PK: &'static str = {_string(pk['name'])};\n"
@@ -314,3 +338,174 @@ def handles(entity, entities) -> str:
     imports = f"{SUPPORT}::{{Field, Rel}}" if rels else f"{SUPPORT}::Field"
     return (f"/// Typed handles on the fields and relations of {entity.label}, for queries: `fields::{names[0]}`.\n"
             f"pub mod fields {{\n    use {imports};\n\n    use super::Model;\n\n" + "\n".join(lines) + "\n}")
+
+
+# --- the Django-like API --------------------------------------------------------------------------
+
+_STORE = f"{SUPPORT}::Store"
+_FUTURE = "impl std::future::Future<Output = Result<{}, " + SUPPORT + "::StoreError>> + " + SUPPORT + "::MaybeSend"
+
+
+def _field_named(entity, name: str) -> dict:
+    return next(f for f in entity.desc["fields"] if f["name"] == name)
+
+
+def _field_handle(entity, name: str) -> str:
+    """The path of a field's handle: `crate::generated::shop::shop::fields::ID`."""
+    names = [f["name"] for f in entity.desc["fields"]]
+    return f"{entity.path}::fields::{handle_names(names)[names.index(name)]}"
+
+
+def _rel_handle(entity, entities, name: str) -> str:
+    fields = [f["name"] for f in entity.desc["fields"]]
+    rels = [r["name"] for r in relations(entity, entities)]
+    return f"{entity.path}::fields::{handle_names(fields + rels)[len(fields) + rels.index(name)]}"
+
+
+def _back_relation(entity, rel: dict, entities) -> str | None:
+    """The target's many-to-many relation that comes back through the same table, if it has one."""
+    target = entities[rel["target"]]
+    if rel.get("symmetrical"):
+        return rel["name"]
+    for back in relations(target, entities):
+        if (back["kind"] == "ManyToMany" and back["target"] == entity.label and back["through"]
+                and back["through"]["label"] == rel["through"]["label"]
+                and back["through"]["source_field"] == rel["through"]["target_field"]):
+            return back["name"]
+    return None
+
+
+def _keyed(entity, rel: dict, body: str, empty: str) -> str:
+    """`body` with `key`, this row's value of the relation's field; `empty` when it is NULL."""
+    key = f"self.{types.method_name(rel['field'], entity.label)}()"
+    if not _field_named(entity, rel["field"])["null"]:
+        return f"let key = {key};\n        {body}"
+    return f"match {key} {{\n            Some(key) => {body},\n            None => {empty},\n        }}"
+
+
+def relation_accessors(entity, entities) -> list[str]:
+    """The default methods of `<Model>Like` that follow a relation through a store: a forward or
+    reverse one-to-one relation as a future of the related row, a reverse or many-to-many one as a
+    queryset. They read only the interface's accessors, so every implementation has them."""
+    found = []
+    for rel in relations(entity, entities):
+        target = entities[rel["target"]]
+        model = f"{target.path}::Model"
+        name = types.method_name(rel["name"], entity.label)
+        kind = rel["kind"]
+        if kind in ("ForeignKey", "OneToOne", "ReverseOneToOne"):
+            nullable = kind != "ReverseOneToOne" and rel["nullable"]
+            get = f"{model}::objects(store).get({_field_handle(target, rel['target_field'])}.exact(key)).await"
+            if nullable:
+                body = (f"let key = self.{types.method_name(rel['field'], entity.label)}();\n"
+                        f"        async move {{\n            match key {{\n                Some(key) => {get}.map(Some),\n"
+                        "                None => Ok(None),\n            }\n        }")
+                returns = _FUTURE.format(f"Option<{model}>")
+            else:
+                body = _keyed(entity, rel, f"async move {{ {get} }}", "")
+                returns = _FUTURE.format(model)
+            what = f"The {rel['target']} of `{rel['name']}`, from the store (Django's `self.{rel['name']}`)."
+            found.append(f"    /// {what}\n    fn {name}<S: {_STORE}>(&self, store: &S) -> {returns} {{\n        {body}\n    }}")
+            continue
+        queryset = f"{SUPPORT}::QuerySet<'s, {model}, S>"
+        if kind == "Reverse":
+            filtered = f"{model}::objects(store).filter({_field_handle(target, rel['target_field'])}.exact(key))"
+        else:
+            back = _back_relation(entity, rel, entities)
+            if back is None:
+                why = (f"{entity.label}.{rel['name']}: the related model has no relation back through the table, "
+                       "so the rows cannot be asked for")
+                body = f"{SUPPORT}::QuerySet::failed(store, {SUPPORT}::StoreError::Refused({_string(why)}.into()))"
+                found.append(f"    /// The {rel['target']} rows of `{rel['name']}` (Django's `self.{rel['name']}`): not available, see the error.\n"
+                             f"    fn {name}<'s, S: {_STORE}>(&self, store: &'s S) -> {queryset} {{\n        {body}\n    }}")
+                continue
+            here = _field_handle(entity, rel["field"])
+            filtered = f"{model}::objects(store).filter({_rel_handle(target, entities, back)}.via({here}.exact(key)))"
+        if _field_named(entity, rel["field"])["null"]:
+            body = _keyed(entity, rel, filtered, f"{model}::objects(store).none()")
+        else:
+            body = f"let key = self.{types.method_name(rel['field'], entity.label)}();\n        {filtered}"
+        found.append(f"    /// The {rel['target']} rows of `{rel['name']}`, as a queryset (Django's `self.{rel['name']}`).\n"
+                     f"    fn {name}<'s, S: {_STORE}>(&self, store: &'s S) -> {queryset} {{\n        {body}\n    }}")
+    return found
+
+
+def manager(entity) -> str:
+    """`Model::objects`, `save`, `delete` and `refresh_from_db`."""
+    s = f"S: {_STORE}"
+    error = f"{SUPPORT}::StoreError"
+    return (
+        "impl Model {\n"
+        f"    /// `{entity.label.split('.')[1]}.objects` in `store`.\n"
+        f"    pub fn objects<{s}>(store: &S) -> {SUPPORT}::QuerySet<'_, Model, S> {{\n"
+        f"        {SUPPORT}::QuerySet::new(store)\n    }}\n\n"
+        "    /// `save()`: writes the whole row, inserting it when its key is not in the store yet.\n"
+        f"    pub async fn save<{s}>(&self, store: &S) -> Result<Model, {error}> {{\n"
+        "        store.save(self.clone()).await\n    }\n\n"
+        "    /// `delete()`: as Django deletes, following `on_delete`; how many rows went in all.\n"
+        f"    pub async fn delete<{s}>(self, store: &S) -> Result<u64, {error}> {{\n"
+        f"        store.delete::<Model>({SUPPORT}::BridgeModel::pk(&self)).await\n    }}\n\n"
+        "    /// `refresh_from_db()`: the row as the store holds it now.\n"
+        f"    pub async fn refresh_from_db<{s}>(&mut self, store: &S) -> Result<(), {error}> {{\n"
+        f"        let pk = {SUPPORT}::BridgeModel::pk(self);\n"
+        f"        *self = store.get::<Model>(pk).await?.ok_or_else(|| {error}::DoesNotExist {{\n"
+        f"            model: {_string(entity.label)}.to_owned(),\n        }})?;\n        Ok(())\n    }}\n}}"
+    )
+
+
+def _serde_line(items: list[str]) -> str:
+    return f"    #[serde({', '.join(items)})]\n" if items else ""
+
+
+def write_structs(entity) -> list[str]:
+    """`New` and `Changes`, in the JSON form of the model, and the serde helpers of `Changes`'
+    nullable fields."""
+    new, changes, helpers = [], [], []
+    for f in entity.desc["fields"]:
+        fd = _field_desc(entity, f)
+        rust = types.rust_name(f["name"], entity.label)
+        inner = types.entry(fd).rust
+        optional = types.serde_attrs({**fd, "null": True}, rust)
+        absent = ["default", 'skip_serializing_if = "Option::is_none"']
+        required = not (f["null"] or f["default"]["kind"] != "none" or f["auto_now"] or f["auto_now_add"]
+                        or types.is_generated_key(fd))
+        if required:
+            new.append(_serde_line(types.serde_attrs(fd, rust)) + f"    pub {rust}: {inner},")
+        else:
+            new.append(_serde_line(absent + optional) + f"    pub {rust}: Option<{inner}>,")
+        if not f["null"]:
+            changes.append(_serde_line(absent + optional) + f"    pub {rust}: Option<{inner}>,")
+            continue
+        plain = f["name"].lower()
+        rename = [a for a in optional if a.startswith("rename")]
+        changes.append(_serde_line(absent + rename + [f'serialize_with = "changes_serde::{plain}_ser"',
+                                                      f'deserialize_with = "changes_serde::{plain}_de"'])
+                       + f"    pub {rust}: Option<Option<{inner}>>,")
+        with_ = types.entry(fd).serde_with
+        if with_ == types.SERDE_DECIMAL:
+            ser = f"{with_}::option::serialize::<{types.decimal_places(fd)}, S>(inner, s)"
+            de = f"{with_}::option::deserialize(d)"
+        elif with_:
+            ser, de = f"{with_}::option::serialize(inner, s)", f"{with_}::option::deserialize(d)"
+        else:
+            ser = "serde::Serialize::serialize(inner, s)"
+            de = f"<Option<{inner}> as serde::Deserialize>::deserialize(d)"
+        helpers.append(
+            f"    pub fn {plain}_ser<S: serde::Serializer>(value: &Option<Option<{inner}>>, s: S) -> Result<S::Ok, S::Error> {{\n"
+            f"        match value {{\n            Some(inner) => {ser},\n            None => s.serialize_none(),\n        }}\n    }}\n\n"
+            f"    pub fn {plain}_de<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<{inner}>>, D::Error> {{\n"
+            f"        {de}.map(Some)\n    }}")
+    derive = "#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]"
+    found = [
+        f"/// A row of {entity.label} to insert (`Model::objects(&store).create(new)`): the fields without a\n"
+        "/// default plain, the others `Option` (None: not given, left out of the JSON form).\n"
+        f"{derive}\npub struct New {{\n" + "\n".join(new) + "\n}",
+        f"/// The fields of {entity.label} to change (`queryset.update(changes)`): None leaves a field as it is;\n"
+        "/// a nullable field is `Option<Option<T>>`, `Some(None)` setting it NULL.\n"
+        f"#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]\npub struct Changes {{\n"
+        + "\n".join(changes) + "\n}",
+    ]
+    if helpers:
+        found.append("/// The JSON form of `Changes`' nullable fields: absent, `null`, or the value.\n"
+                     "mod changes_serde {\n" + "\n\n".join(helpers) + "\n}")
+    return found

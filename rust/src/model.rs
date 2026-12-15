@@ -13,6 +13,14 @@ pub trait BridgeModel:
 {
     /// The Rust type of the primary key.
     type Pk: Clone + Send + Sync + serde::Serialize + serde::de::DeserializeOwned;
+    /// The values of a row to insert (`Model::objects(&store).create(new)`): the fields without a
+    /// default plain, the others `Option` (None: not given). In the JSON form of the model, the
+    /// fields not given left out.
+    type New: Clone + Send + Sync + serde::Serialize + serde::de::DeserializeOwned + 'static;
+    /// The fields to change (`queryset.update(changes)`): each `Option` (None: unchanged), a
+    /// nullable one `Option<Option<T>>` (`Some(None)`: set it NULL). In the JSON form of the
+    /// model, the fields left unchanged left out.
+    type Changes: Clone + Send + Sync + serde::Serialize + serde::de::DeserializeOwned + 'static;
     /// The Django label, `"places.Place"`.
     const LABEL: &'static str;
     /// The table, `"places_place"`.
@@ -27,6 +35,17 @@ pub trait BridgeModel:
     const EXPRESSIONS: &'static [ExpressionMeta] = &[];
     /// Django's `Meta.ordering`: the order of a query that sets none.
     const ORDERING: DefaultOrdering = DefaultOrdering::Keys(&[]);
+    /// All of the above in one value, for code that handles models by label (a store's
+    /// registry).
+    const META: ModelMeta = ModelMeta {
+        label: Self::LABEL,
+        table: Self::TABLE,
+        pk: Self::PK,
+        fields: Self::FIELDS,
+        relations: Self::RELATIONS,
+        expressions: Self::EXPRESSIONS,
+        ordering: Self::ORDERING,
+    };
 
     /// The value of the primary key of this row.
     fn pk(&self) -> Self::Pk;
@@ -57,6 +76,46 @@ pub struct ExpressionMeta {
     pub kind: FieldKind,
     /// Whether the annotation allows `None`.
     pub nullable: bool,
+}
+
+/// The metadata of a model as one value ([`BridgeModel::META`]); a generated crate lists them all
+/// in its `registry()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct ModelMeta {
+    pub label: &'static str,
+    pub table: &'static str,
+    pub pk: &'static str,
+    pub fields: &'static [FieldMeta],
+    pub relations: &'static [RelationMeta],
+    pub expressions: &'static [ExpressionMeta],
+    pub ordering: DefaultOrdering,
+}
+
+impl ModelMeta {
+    pub fn field(&self, name: &str) -> Option<&'static FieldMeta> {
+        self.fields.iter().find(|f| f.name == name)
+    }
+
+    pub fn relation(&self, name: &str) -> Option<&'static RelationMeta> {
+        self.relations.iter().find(|r| r.name == name)
+    }
+}
+
+/// What deleting a row does to the rows whose foreign key points to it (Django's `on_delete`; a
+/// database-level form, `DB_CASCADE` and the like, is the same rule applied by the database).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum OnDelete {
+    Cascade,
+    /// Refuse while such a row exists, even one the same delete would remove.
+    Protect,
+    /// Refuse unless the row is removed by the same delete through another relation.
+    Restrict,
+    SetNull,
+    /// Set the field's default, given as JSON text; None when the default is not a constant.
+    SetDefault(Option<&'static str>),
+    DoNothing,
 }
 
 /// A model's `Meta.ordering`, as far as the generator could carry it.
@@ -175,6 +234,8 @@ pub struct RelationMeta {
     pub target_fields: &'static [FieldMeta],
     /// The through table of a many-to-many relation.
     pub through: Option<Through>,
+    /// A forward relation's `on_delete` (the other kinds: `DoNothing`).
+    pub on_delete: OnDelete,
 }
 
 /// The table between the two sides of a many-to-many relation: its row links the row whose
@@ -243,6 +304,7 @@ impl RelationMeta {
             target_column: "",
             target_fields,
             through: None,
+            on_delete: OnDelete::DoNothing,
         }
     }
 
@@ -263,6 +325,11 @@ impl RelationMeta {
 
     pub const fn through(mut self, through: Through) -> RelationMeta {
         self.through = Some(through);
+        self
+    }
+
+    pub const fn on_delete(mut self, on_delete: OnDelete) -> RelationMeta {
+        self.on_delete = on_delete;
         self
     }
 }
