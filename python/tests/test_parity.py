@@ -5,6 +5,7 @@ import json
 import tomllib
 
 import pytest
+from django.apps import apps
 from django.core.management import CommandError, call_command
 
 from django_orm_bridge.export import describe
@@ -40,7 +41,7 @@ def test_every_generated_shared_member_of_every_row(tmp_path, settings):
     ]   # score is native: Rust has no generated body to compare
 
 
-def test_members_that_use_the_database_are_read_on_the_shared_view(tmp_path):
+def test_members_that_use_the_database_are_read_on_the_plain_instance(tmp_path):
     shop = make_shop()
     cheap = make_product(shop, title="Tea", price_cents=100)
     dear = make_product(shop, title="Tray", price_cents=900, note="x")
@@ -321,3 +322,29 @@ def test_rows_without_use_tz_stop(tmp_path, settings):
     with pytest.raises(CommandError, match=r"^shop\.Shop\.opened holds a naive datetime; the JSON form needs an "
                                            r"offset \(USE_TZ\)$"):
         rows(tmp_path)
+
+
+def test_members_answer_the_same_with_and_without_the_view(tmp_path):
+    # the proof compares with Django on the plain instance; the view must give the same answers
+    from django_orm_bridge.models import is_shared_model, shared_view
+    from django_orm_bridge.parity import _read, _rows_json
+    from tests.e2e.rows import load
+
+    load()
+    compared = 0
+    for desc in describe()["models"]:
+        model = apps.get_model(f"{desc['app']}.{desc['name']}")
+        names = [m["name"] for m in desc["members"] if m.get("database", "none") != "none"]
+        if not names or not is_shared_model(model):
+            continue
+        for row in model.objects.order_by("pk"):
+            for name in names:
+                answers = []
+                for subject in (row, shared_view(row)):
+                    try:
+                        answers.append(_rows_json(_read(subject, model, name), model._meta.label, name))
+                    except Exception as error:   # DoesNotExist, MultipleObjectsReturned
+                        answers.append(type(error).__name__)
+                assert answers[0] == answers[1], (model, row.pk, name, answers)
+                compared += 1
+    assert compared > 200

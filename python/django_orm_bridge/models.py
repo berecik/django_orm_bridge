@@ -283,10 +283,13 @@ class SharedQuerySet:
     """A Django queryset seen through the shared interface: the methods of `interface.QUERYSET`,
     each returning a `SharedQuerySet` (lazy) or the values Django gives (evaluating, writes)."""
 
-    __slots__ = ("_queryset",)
+    __slots__ = ("_queryset", "_fresh")
 
-    def __init__(self, queryset):
+    def __init__(self, queryset, fresh=False):
         object.__setattr__(self, "_queryset", queryset)
+        # a related manager's own queryset: its `.all()` is that queryset, not a step more (Django's
+        # `manager.all()`), so the next filter still reuses the manager's join as Django's does
+        object.__setattr__(self, "_fresh", fresh)
 
     @property
     def model(self):
@@ -315,6 +318,8 @@ class SharedQuerySet:
     # --- lazy ---
 
     def all(self):
+        if self._fresh:
+            return SharedQuerySet(self._queryset)
         return self._wrap(self._queryset.all())
 
     def filter(self, *args, **kwargs):
@@ -501,7 +506,9 @@ class SharedView:
             raise NotSharedError(f"{owner}.{name} reaches {target._meta.label}, which is not a SharedModel "
                                  "(django_orm_bridge)")
         if field.many_to_many or field.one_to_many:
-            return SharedQuerySet(getattr(instance, name).all())
+            # the manager's queryset as Django's `self.<relation>.all()` gives it (the view must not
+            # change a result: one `.all()` more would drop the many-to-many join's reuse)
+            return SharedQuerySet(getattr(instance, name).get_queryset(), fresh=True)
         related = getattr(instance, name)
         return None if related is None else SharedView(related)
 

@@ -552,3 +552,15 @@ def test_a_field_named_shared_on_a_shared_model_is_a_check_error(settings):
 def test_review_minors_refused(call, message):
     with pytest.raises(NotSharedError, match=message):
         call()
+
+
+# --- the final review of 0.4, I3: the view must not change a result ------------------------------
+
+
+def test_a_view_keeps_the_join_of_a_many_to_many_manager(rows):
+    # Django's `self.categories.all()` is the manager's queryset; its next filter reuses the
+    # manager's join (sticky). The view gave one `.all()` more, which drops it.
+    for shop in Shop.objects.all():
+        plain = list(shop.categories.all().filter(shops__name="Market").values_list("slug", flat=True))
+        viewed = shared_view(shop).categories.all().filter(shops__name="Market").values_list("slug", flat=True)
+        assert sorted(viewed) == sorted(plain), shop.name

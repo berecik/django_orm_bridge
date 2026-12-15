@@ -3,8 +3,9 @@
 A generated crate's parity test computes the same members in Rust on the same rows and compares;
 `entries` writes what it compares with. Each entry is `{"model", "pk", "member", "value"}`, or
 `{"model", "pk", "member", "error"}` (the exception's class) when the member raised one of the
-`ACCEPTED` exceptions on that row; any other exception stops. A member that uses the database runs
-on `shared_view(row)` (what Rust has); its value is a row's key, a list of keys for rows and for a
+`ACCEPTED` exceptions on that row; any other exception stops. A member runs on the plain instance,
+as Django runs it (`shared_view(row)` gives the same answers: a test checks it); the value of a
+member that uses the database is a row's key, a list of keys for rows and for a
 queryset (with `"ordered": false` when the queryset has no order, which the test then compares as
 a set), and `{"error": "DoesNotExist"}` or `{"error": "MultipleObjectsReturned"}` when it raised
 Django's.
@@ -34,7 +35,7 @@ from django.db.models.fields.files import FieldFile
 from django.utils import timezone
 
 from .export import describe
-from .models import SharedQuerySet, SharedView, is_shared_model, shared_view
+from .models import SharedQuerySet, SharedView
 
 
 # What the translated subset can raise where Rust gives another result instead (see
@@ -101,7 +102,7 @@ def entries(using: str = "default") -> list[dict]:
                 uses = member.get("database", "none") != "none"
                 entry = {"model": label, "pk": _key(row.pk, label), "member": name}
                 try:
-                    value = _read(shared_view(row) if uses and is_shared_model(model) else row, model, name)
+                    value = _read(row, model, name)
                 except ACCEPTED as error:   # Rust does not compare this row
                     entry["error"] = type(error).__name__
                 except (ObjectDoesNotExist, MultipleObjectsReturned) as error:
