@@ -5,6 +5,8 @@ models, read from their source, without a database.
   message is the translator's, with its file and line.
 - `orm_bridge.E002`: a generated `@shared` member of a `SharedModel` reaches a model that is not a
   `SharedModel`.
+- `orm_bridge.E004`: an `@expression` member reads a secret field (directly, across a relation, in
+  a subquery): its value, or a condition or an ordering on it, would tell about the secret.
 - `orm_bridge.W001`: a generated `@shared` member that uses the database, on a model that is not a
   `SharedModel`.
 
@@ -25,6 +27,7 @@ from django.core import checks
 from django.core.exceptions import FieldDoesNotExist
 
 from .decorators import members_of
+from .export import secret_reads
 from .models import SharedManager, is_shared_model
 from .translate import TranslationError, _Translator, translate
 
@@ -132,6 +135,19 @@ def check_model(model) -> list[checks.CheckMessage]:
             f"{label}.shared is not the shared interface (django_orm_bridge): a field, a relation or an "
             "attribute of the model replaces it; rename it",
             hint="`shared` on a SharedModel is the interface (Model.shared)", obj=model, id="orm_bridge.E003"))
+    # a proxy shares its concrete model's members, which are reported there
+    for member in [] if model._meta.proxy else members_of(model):
+        if member.kind != "expression":
+            continue
+        try:
+            read = secret_reads(model, member)
+        except Exception:
+            continue   # an expression that does not resolve: the export says why
+        if read:
+            found.append(checks.Error(
+                f"{label}.{member.name}: an @expression may not read a secret field ({', '.join(read)})",
+                hint="compute it in the service, or leave the secret out of the expression",
+                obj=model, id="orm_bridge.E004"))
     for member in _generated_shared(model):
         where = f"{label}.{member.name}"
         try:

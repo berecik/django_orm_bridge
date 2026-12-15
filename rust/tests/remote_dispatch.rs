@@ -199,8 +199,8 @@ struct Shelf {
     name: String,
 }
 
+/// As the generator writes it: unknown keys are not refused by serde (the dispatcher refuses them).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct NewShelf {
     name: String,
 }
@@ -224,11 +224,11 @@ impl BridgeModel for Shelf {
         FieldMeta::new("name", "name", FieldKind::Text, false),
     ];
     const RELATIONS: &'static [RelationMeta] = &[];
-    const EXPRESSIONS: &'static [ExpressionMeta] = &[ExpressionMeta::new(
-        "load",
-        FieldKind::Int { bits: 64 },
-        false,
-    )];
+    const EXPRESSIONS: &'static [ExpressionMeta] = &[
+        ExpressionMeta::new("load", FieldKind::Int { bits: 64 }, false),
+        // as a description that carries an expression over a secret field marks it
+        ExpressionMeta::new("peek", FieldKind::Text, false).secret(),
+    ];
     const ORDERING: DefaultOrdering = DefaultOrdering::Keys(&[]);
 
     fn pk(&self) -> i64 {
@@ -806,4 +806,215 @@ async fn a_write_must_be_an_object() {
     assert_eq!(store.calls(), 0);
     let stored = store.inner.get::<Token>(1).await.unwrap().unwrap();
     assert_eq!(stored.hash.as_deref(), Some(HASH));
+}
+
+#[tokio::test]
+async fn a_key_the_model_does_not_have_is_refused() {
+    let store = Counting::new();
+    let shelf = |op| dispatch_model::<Shelf, _>(&store, op);
+    let label = || "rooms.Shelf".to_owned();
+    for op in [
+        Op::Insert {
+            model: label(),
+            new: json!({"name": "a", "colour": "red"}),
+        },
+        Op::Update {
+            model: label(),
+            pk: json!(1),
+            changes: json!({"Name": "b"}),
+        },
+        Op::Save {
+            model: label(),
+            row: json!({"id": 1, "name": "top", "x": 1}),
+        },
+        Op::UpdateWhere {
+            model: label(),
+            query: RawQuery::default(),
+            changes: json!({"colour": 1}),
+        },
+    ] {
+        let err = shelf(op).await.unwrap_err();
+        let StoreError::Query(QueryError::BadJson { model, what }) = &err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(model, "rooms.Shelf");
+        assert!(what.contains("unknown field `"), "{what}");
+    }
+    assert_eq!(store.calls(), 0);
+}
+
+#[tokio::test]
+async fn an_expression_over_a_secret_is_never_used_remotely() {
+    let store = Counting::new();
+    let shelf = |op| dispatch_model::<Shelf, _>(&store, op);
+    let label = || "rooms.Shelf".to_owned();
+    let secret = |e: &StoreError| matches!(e, StoreError::Query(QueryError::Secret { field, .. }) if field == "peek");
+    for query in [
+        json!({"filter": {"member": {"name": "peek", "op": "startswith", "value": "a"}}}),
+        json!({"filter": {"not": {"member": {"name": "peek", "op": "gt", "value": "a"}}}}),
+        json!({"order": [{"member": {"name": "peek", "desc": false}}]}),
+    ] {
+        let err = shelf(Op::List {
+            model: label(),
+            query: raw(query),
+        })
+        .await
+        .unwrap_err();
+        assert!(secret(&err), "{err:?}");
+    }
+    let err = shelf(Op::ExpressionValues {
+        model: label(),
+        name: "peek".into(),
+        pks: vec![json!(1)],
+    })
+    .await
+    .unwrap_err();
+    assert!(secret(&err), "{err:?}");
+    assert_eq!(store.calls(), 0);
+    // nor can a policy allow it
+    let allowed = std::panic::catch_unwind(|| {
+        django_orm_bridge::remote::Policy::<()>::deny_all().expression::<Shelf>("peek")
+    });
+    assert!(allowed.is_err());
+}
+
+#[tokio::test]
+async fn expression_values_for_too_many_keys_are_refused() {
+    let store = Counting::new();
+    let pks = (0..100_001).map(|n| json!(n)).collect();
+    let err = dispatch_model::<Shelf, _>(
+        &store,
+        Op::ExpressionValues {
+            model: "rooms.Shelf".into(),
+            name: "load".into(),
+            pks,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, StoreError::Query(QueryError::TooLarge(_))),
+        "{err:?}"
+    );
+    assert_eq!(store.calls(), 0);
+}
+
+// --- the reviewer's attacks, kept (review of 0.5 Task 2) ------------------------------------------
+
+/// A request read from wire text, as a server reads it, dispatched to its model.
+async fn wire(store: &Counting, text: &str) -> Option<Result<Answer, StoreError>> {
+    let op = serde_json::from_str::<django_orm_bridge::remote::protocol::Request>(text)
+        .ok()?
+        .op;
+    Some(match op.model() {
+        Some("keys.Owner") => dispatch_model::<Owner, _>(store, op).await,
+        _ => dispatch_model::<Token, _>(store, op).await,
+    })
+}
+
+async fn stored_hash(store: &Counting) -> Option<String> {
+    store
+        .inner
+        .get::<Token>(1)
+        .await
+        .unwrap()
+        .and_then(|t| t.hash)
+}
+
+#[tokio::test]
+async fn writes_from_wire_text_never_set_a_secret() {
+    let store = Counting::new();
+    let texts = [
+        // duplicate keys, the secret last and first
+        r#"{"id":1,"op":"save","model":"keys.Token","row":{"id":1,"owner_id":1,"hash":"X","hash":"Y"}}"#,
+        r#"{"id":1,"op":"update","model":"keys.Token","pk":1,"changes":{"owner_id":1,"hash":"X","owner_id":1}}"#,
+        r#"{"id":1,"op":"insert","model":"keys.Token","new":{"id":2,"owner_id":1,"hash":"X","hash":"Y"}}"#,
+        r#"{"id":1,"op":"update_where","model":"keys.Token","query":{},"changes":{"hash":"X"}}"#,
+        // another case of the key
+        r#"{"id":1,"op":"update","model":"keys.Token","pk":1,"changes":{"HASH":"X"}}"#,
+        r#"{"id":1,"op":"save","model":"keys.Token","row":{"id":1,"owner_id":1,"Hash":"X"}}"#,
+        // array forms, nested
+        r#"{"id":1,"op":"save","model":"keys.Token","row":[1,1,"X"]}"#,
+        r#"{"id":1,"op":"update","model":"keys.Token","pk":1,"changes":[null,"X"]}"#,
+        r#"{"id":1,"op":"insert","model":"keys.Token","new":[[2,1,"X"]]}"#,
+        // a wrapper
+        r#"{"id":1,"op":"update","model":"keys.Token","pk":1,"changes":{"Some":{"hash":"X"}}}"#,
+        // a key as a string, a float
+        r#"{"id":1,"op":"update","model":"keys.Token","pk":"1","changes":{"owner_id":1}}"#,
+        r#"{"id":1,"op":"save","model":"keys.Token","row":{"id":1.0,"owner_id":1}}"#,
+        // a unicode-escaped key name
+        r#"{"id":1,"op":"update","model":"keys.Token","pk":1,"changes":{"\u0068ash":"X"}}"#,
+    ];
+    for text in texts {
+        let Some(got) = wire(&store, text).await else {
+            continue;
+        };
+        assert!(got.is_err(), "{text} -> {got:?}");
+        assert!(!got.unwrap_err().to_string().contains(HASH), "{text}");
+        assert_eq!(stored_hash(&store).await.as_deref(), Some(HASH), "{text}");
+    }
+    assert_eq!(store.calls(), 0);
+}
+
+#[tokio::test]
+async fn queries_on_the_secret_are_refused_everywhere() {
+    let store = Counting::new();
+    let lk = |op: &str, v: Value| json!({"lookup": {"field": "hash", "op": op, "value": v}});
+    let conds = [
+        lk("exact", json!(HASH)),
+        lk("in", json!([HASH, "a"])),
+        lk("range", json!(["A", "Z"])),
+        lk("isnull", json!(false)),
+        lk("startswith", json!("S")),
+        lk("gt", json!("R")),
+        // a branch canonicalisation would drop: still a query naming the secret
+        json!({"not": {"and": [{"or": [lk("exact", json!("a")), {"lookup": {"field": "id", "op": "gt", "value": 0}}]}]}}),
+        json!({"or": [lk("exact", json!("a")), "all"]}),
+    ];
+    let mut refused = 0;
+    for c in &conds {
+        for (model, filter) in [
+            ("keys.Token", c.clone()),
+            (
+                "keys.Owner",
+                json!({"via": {"relation": "tokens", "cond": c}}),
+            ),
+            (
+                "keys.Owner",
+                json!({"not": {"via": {"relation": "tokens", "cond": c}}}),
+            ),
+            (
+                "keys.Owner",
+                json!({"or": [{"lookup": {"field": "id", "op": "gt", "value": 0}}, {"via": {"relation": "tokens", "cond": {"not": c}}}]}),
+            ),
+        ] {
+            for op in ["list", "count", "delete_where", "update_where"] {
+                let mut text =
+                    json!({"id": 1, "op": op, "model": model, "query": {"filter": filter}});
+                if op == "update_where" {
+                    text["changes"] = json!({});
+                }
+                let got = wire(&store, &text.to_string()).await.expect("a request");
+                let err = got.unwrap_err();
+                assert!(
+                    matches!(err, StoreError::Query(QueryError::Secret { .. })),
+                    "{text} -> {err:?}"
+                );
+                refused += 1;
+            }
+        }
+    }
+    assert_eq!(refused, 128);
+    for order in [
+        json!([{"field": {"name": "hash", "desc": true}}]),
+        json!([{"field": {"name": "id", "desc": false}}, {"field": {"name": "hash", "desc": false}}]),
+    ] {
+        let text = json!({"id": 1, "op": "list", "model": "keys.Token", "query": {"order": order}});
+        assert!(
+            wire(&store, &text.to_string()).await.unwrap().is_err(),
+            "{order}"
+        );
+    }
+    assert_eq!(store.calls(), 0);
+    assert_eq!(stored_hash(&store).await.as_deref(), Some(HASH));
 }

@@ -7,6 +7,8 @@ import re
 
 import pytest
 from django.core.management import call_command
+from django.db.models import BooleanField, Count, ExpressionWrapper, Q
+from django.db.models.functions import Length, Substr
 
 from django_orm_bridge.export import ExportError, describe
 from django_orm_bridge.parity import rows
@@ -230,3 +232,70 @@ def test_a_childs_own_marking_adds_to_its_bases(settings, monkeypatch):
     assert field(desc, "secretive.ApiKey", "scope")["secret"] is True
     assert field(desc, "secretive.ApiKey", "key_hash")["secret"] is True     # the base's marking stays
     assert field(desc, "secretive.DeviceKey", "key_hash")["secret"] is True
+
+
+# --- an @expression may not read a secret field ----------------------------------------------------
+
+
+def _with_expression(monkeypatch, model, name, expr, returns="str"):
+    from django_orm_bridge import expression
+
+    def member(self): ...
+    member.__name__ = name
+    member.__annotations__ = {"return": returns}
+    monkeypatch.setattr(model, name, expression(expr)(member), raising=False)
+
+
+@pytest.mark.parametrize("name, build, model, read", [
+    # directly: the first characters of the hash, its length
+    ("pw_head", lambda: Substr("password", 1, 40), Account, "shapes.Account.password"),
+    ("pw_len", lambda: Length("password"), Account, "shapes.Account.password"),
+    # a condition on it: "has a usable password"
+    ("usable", lambda: ExpressionWrapper(Q(password__startswith="!"), output_field=BooleanField()),
+     Account, "shapes.Account.password"),
+    # across a relation
+    ("owner_pw", lambda: Length("owner__password"), Token, "shapes.Account.password"),
+    # in an aggregate's filter over the related rows
+    ("guessed", lambda: Count("tokens", filter=Q(tokens__owner__password__gt="m")), Account,
+     "shapes.Account.password"),
+])
+def test_an_expression_reading_a_secret_field_stops_the_export(monkeypatch, name, build, model, read):
+    _with_expression(monkeypatch, model, name, build())
+    label = f"{model._meta.label}.{name}"
+    with pytest.raises(ExportError, match=re.escape(f"{label}: an @expression may not read a secret field ({read})")):
+        describe()
+
+
+def test_an_expression_reading_a_secret_is_a_system_check_error(monkeypatch):
+    from django.core import checks
+
+    _with_expression(monkeypatch, Account, "pw_len", Length("password"), "int")
+    found = [m for m in checks.run_checks(tags=["orm_bridge"]) if m.id == "orm_bridge.E004"]
+    assert [m.msg for m in found] == [
+        "shapes.Account.pw_len: an @expression may not read a secret field (shapes.Account.password)"]
+
+
+def test_an_expression_reading_a_field_named_like_a_secret_elsewhere_is_exported(monkeypatch):
+    # Token.code is no secret; Account.password is: an expression on the code is fine
+    _with_expression(monkeypatch, Token, "code_len", Length("code"), "int")
+    describe()
+
+
+def test_a_secret_primary_key_stops(settings):
+    settings.ORM_BRIDGE = {"SECRET_FIELDS": ["shapes.Token.id"]}
+    with pytest.raises(ExportError, match=re.escape(
+            "shapes.Token.id is the primary key, which cannot be secret: it names the row in every answer, "
+            "relation and URL; mark another field")):
+        describe()
+
+
+def test_a_description_carrying_an_expression_over_a_secret_marks_it(desc):
+    """Defensive: the export refuses such a member; one in a description anyway is marked secret,
+    so the support crate refuses it in a query read from data and through the data API."""
+    from tests.helpers import model
+
+    account = model(desc, "shapes.Account")
+    account["members"].append({"name": "pw_head", "kind": "expression", "rust": "generated", "returns": "str",
+                               "sql": '(SELECT SUBSTRING(U0."password", 1, 40) FROM "shapes_account" U0)'})
+    text = render(desc).always["src/generated/shapes/account.rs"]
+    assert re.search(r'ExpressionMeta::new\("pw_head", [^)]*\)\s*\.secret\(\),', text), text

@@ -83,6 +83,10 @@ pub struct ExpressionMeta {
     pub kind: FieldKind,
     /// Whether the annotation allows `None`.
     pub nullable: bool,
+    /// Whether the member reads a secret field: the export refuses such a member, so a generated
+    /// crate has none; a description that carries one anyway is marked so, and no query read from
+    /// data, nor the data API, uses it (it would be an oracle on the secret).
+    pub secret: bool,
 }
 
 /// The metadata of a model as one value ([`BridgeModel::META`]); a generated crate lists them all
@@ -365,7 +369,15 @@ impl ExpressionMeta {
             name,
             kind,
             nullable,
+            secret: false,
         }
+    }
+
+    /// The same member, reading a secret field: refused in a query read from data and by the
+    /// data API.
+    pub const fn secret(mut self) -> ExpressionMeta {
+        self.secret = true;
+        self
     }
 }
 

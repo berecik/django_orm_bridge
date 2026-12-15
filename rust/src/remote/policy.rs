@@ -308,9 +308,15 @@ impl<C> Policy<C> {
     /// `expression_values` (for the rows the caller may read). Panics when `M` has no such member
     /// (a mistake in the policy, found when it is built).
     pub fn expression<M: BridgeModel>(mut self, name: &'static str) -> Policy<C> {
+        let meta = M::EXPRESSIONS.iter().find(|e| e.name == name);
         assert!(
-            M::EXPRESSIONS.iter().any(|e| e.name == name),
+            meta.is_some(),
             "{} has no @expression member {name}",
+            M::LABEL
+        );
+        assert!(
+            !meta.is_some_and(|m| m.secret),
+            "{}.{name} reads a secret field: it cannot be allowed",
             M::LABEL
         );
         self.rules::<M>().expressions.push(name);

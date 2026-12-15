@@ -19,6 +19,10 @@ use crate::store::{MaybeSend, MaybeSync, Store, StoreError, json_text};
 ///
 /// `dispatch` is generic over the store, so the trait is used through a type parameter
 /// (`D: Dispatch`), not as `dyn Dispatch`.
+///
+/// **It authorises nothing**: every operation a peer sends is carried out (a `save` of a user with
+/// `is_superuser` set included). Permission checks are the server's: `serve` with a
+/// [`super::Policy`].
 pub trait Dispatch: MaybeSend + MaybeSync {
     /// The operation on the model it names, through `store`: [`dispatch_model`] for that model, or
     /// [`not_dispatched`] for an unknown label or a reserved operation.
@@ -89,6 +93,17 @@ fn write_part<M: BridgeModel, T: DeserializeOwned>(
             M::LABEL
         )));
     };
+    // a key the model does not have: refused, not dropped (a generated `New` does not refuse it)
+    if let Some(unknown) = map
+        .keys()
+        .find(|k| !M::FIELDS.iter().any(|f| f.name == k.as_str()))
+    {
+        return Err(QueryError::BadJson {
+            model: M::LABEL.to_owned(),
+            what: format!("{part}: unknown field `{unknown}`"),
+        }
+        .into());
+    }
     let named: Vec<&str> = M::FIELDS
         .iter()
         .filter(|f| f.secret && map.contains_key(f.name))
@@ -108,7 +123,8 @@ fn write_part<M: BridgeModel, T: DeserializeOwned>(
 /// `serde_json::from_value::<M::New>` ...), its result in the answer's JSON form.
 ///
 /// - What does not read as the model (a key of another type, a `New` without a required field, a
-///   field the model does not have) is [`QueryError::BadJson`], naming the field or the kind of
+///   key the model has no field of, checked against `M::FIELDS` since a generated `New` does not
+///   refuse one) is [`QueryError::BadJson`], naming the field or the kind of
 ///   value found, never the value; a query that does not fit, or an `@expression` member the model
 ///   does not have, its [`QueryError`]. Nothing reaches the store before it reads.
 /// - Secret fields: a query naming one, a `New`, `Changes` or row naming one (even as null) are
@@ -171,11 +187,28 @@ pub async fn dispatch_model<M: BridgeModel, S: Store>(
             Ok(Answer::Deleted(store.delete_where(query::<M>(q)?).await?))
         }
         Op::ExpressionValues { name, pks, .. } => {
-            if !M::EXPRESSIONS.iter().any(|e| e.name == name) {
-                return Err(QueryError::UnknownMember {
-                    model: M::LABEL.to_owned(),
-                    name,
+            match M::EXPRESSIONS.iter().find(|e| e.name == name) {
+                None => {
+                    return Err(QueryError::UnknownMember {
+                        model: M::LABEL.to_owned(),
+                        name,
+                    }
+                    .into());
                 }
+                Some(meta) if meta.secret => {
+                    return Err(QueryError::Secret {
+                        model: M::LABEL.to_owned(),
+                        field: name,
+                    }
+                    .into());
+                }
+                Some(_) => {}
+            }
+            if pks.len() > crate::query::MAX_IN {
+                return Err(QueryError::TooLarge(format!(
+                    "more than {} keys in expression_values",
+                    crate::query::MAX_IN
+                ))
                 .into());
             }
             let pks = pks

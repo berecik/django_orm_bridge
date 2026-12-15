@@ -29,6 +29,14 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
   ([docs/upgrading.md](docs/upgrading.md#upgrading-from-04)).
 
 ### Changed
+- The export refuses an `@expression` member that reads a secret field (directly, across a
+  relation, in a subquery or an aggregate's filter): `<label>.<member>: an @expression may not read
+  a secret field (<app.Model.field>)`, also the system check `orm_bridge.E004`; its value, or a
+  condition or an ordering on it, would be an oracle on the secret. A description that carries one
+  anyway gets it marked (`ExpressionMeta::secret`), and no query read from data nor the data API
+  uses it. A primary key cannot be secret (refused at export).
+- `RawQuery::validate` checks the condition before folding it to its canonical form, so a part the
+  folding drops (`or` with `all`) is checked too.
 - A query read from data (`RawQuery::validate`, a `Query<M>` deserialised) cannot order by a
   secret field (it would tell the order of the values); a store's own typed query still may.
 - `generate` warns on stderr about the custom file of each model no longer exported (it was a

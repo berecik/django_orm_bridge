@@ -959,10 +959,13 @@ impl RawQuery {
             secrets,
         };
         check_size(&self)?;
-        let mut raw = self.canonical();
+        // checked before the canonical form, so a part it would fold away (`or` with `all`) is
+        // checked too: a query naming a secret or unknown field is refused wherever it names it
+        let mut raw = self;
         if let Some(cond) = raw.filter.take() {
             raw.filter = Some(model.check(cond, None)?);
         }
+        let raw = raw.canonical();
         for key in &raw.order {
             model.check_order(key)?;
         }
@@ -1061,6 +1064,12 @@ impl Model<'_> {
                     });
                 }
                 let meta = self.member(&name)?;
+                if meta.secret && !self.secrets {
+                    return Err(QueryError::Secret {
+                        model: self.label.to_owned(),
+                        field: name,
+                    });
+                }
                 let value = check_lookup(self.label, &name, meta.kind, op, value)?;
                 Cond::Member { name, op, value }
             }
@@ -1150,7 +1159,15 @@ impl Model<'_> {
                 }
                 Ok(())
             }
-            Order::Member { name, .. } => self.member(name).map(|_| ()),
+            Order::Member { name, .. } => {
+                if self.member(name)?.secret && !self.secrets {
+                    return Err(QueryError::Secret {
+                        model: self.label.to_owned(),
+                        field: name.clone(),
+                    });
+                }
+                Ok(())
+            }
             Order::Distance { field, point, .. } => {
                 let meta = self.field(field)?;
                 geographic(self.label, field, meta.kind, Op::DistanceLte)?;

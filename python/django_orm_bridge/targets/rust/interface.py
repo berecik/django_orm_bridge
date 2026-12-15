@@ -259,9 +259,22 @@ def expressions(entity) -> list[str]:
         if member["kind"] != "expression":
             continue
         kind, nullable = expression_kind(member["returns"])
-        found.append(_call(f"{SUPPORT}::ExpressionMeta::new", [
-            _string(member["name"]), types.FIELD_KIND + kind, "true" if nullable else "false"], "        "))
+        args = [_string(member["name"]), types.FIELD_KIND + kind, "true" if nullable else "false"]
+        if not reads_secret(entity, member):
+            found.append(_call(f"{SUPPORT}::ExpressionMeta::new", args, "        "))
+            continue
+        one = _call(f"{SUPPORT}::ExpressionMeta::new", args, "        ", ".secret(),")
+        found.append(one if "\n" not in one
+                     else _call(f"{SUPPORT}::ExpressionMeta::new", args, "        ", "") + "\n        .secret(),")
     return found
+
+
+def reads_secret(entity, member) -> bool:
+    """Whether an `@expression` member's SQL names a secret column of its model. The export refuses
+    such a member; a description that carries one anyway (written by hand, or by an older
+    version) gets it marked secret, so no query read from data and no remote request uses it."""
+    sql = member.get("sql") or ""
+    return any(f'"{f["column"]}"' in sql for f in entity.desc["fields"] if f.get("secret"))
 
 
 def column_kind(entity, f: dict, entities) -> str:
