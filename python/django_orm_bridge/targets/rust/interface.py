@@ -190,7 +190,8 @@ def _relation_meta(rel: dict, entities) -> str:
         f"<{entities[rel['target']].path}::Model as {SUPPORT}::BridgeModel>::FIELDS"], indent, "")
     lines = [head, _call(".on", [_string(rel[k]) for k in ("field", "column", "target_field", "target_column")],
                          indent + "    ", ""),
-             f"{indent}    .target_table(<{entities[rel['target']].path}::Model as {SUPPORT}::BridgeModel>::TABLE)"]
+             f"{indent}    .target_table(<{entities[rel['target']].path}::Model as {SUPPORT}::BridgeModel>::TABLE)",
+             f"{indent}    .target_relations(|| <{entities[rel['target']].path}::Model as {SUPPORT}::BridgeModel>::RELATIONS)"]
     if "on_delete" in rel:
         lines.append(f"{indent}    .on_delete({_on_delete(rel)})")
     if rel["through"]:

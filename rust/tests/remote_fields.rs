@@ -433,7 +433,8 @@ async fn a_fixed_field_of_a_row_the_caller_may_not_read_cannot_be_guessed() {
     assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:?}");
     let (answer, bulk, saved, _) = &seen[0];
     assert_eq!(answer, &Err(refused("todo.Todo.stamp")));
-    assert_eq!(bulk, &Err(refused("todo.Todo.stamp")));
+    // a bulk write acts on rows the caller may read: with no read rule it is refused outright
+    assert_eq!(bulk, &Err(refused("todo.Todo")));
     assert_eq!(saved, &Err(refused("todo.Todo.stamp")));
     assert_eq!(store.get::<Todo>(1).await.unwrap().unwrap().title, "theirs");
 }

@@ -165,7 +165,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
                         "BRIDGE_MEDIA_URL": settings.MEDIA_URL})
     assert result.returncode == 0, result.stdout
     assert "warning" not in result.stdout, result.stdout
-    assert ran_tests(result.stdout) == {"remote_serve": 4, "parity": 2}, result.stdout
+    assert ran_tests(result.stdout) == {"remote_serve": 5, "parity": 2}, result.stdout
     assert (f"remote serve: {n_queries} queries answered as Django through RemoteStore, serve and SeaOrmStore"
             in result.stdout), result.stdout
     assert f"websocket: {n_queries} queries answered as Django over a WebSocket on localhost" in result.stdout

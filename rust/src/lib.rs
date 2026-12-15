@@ -196,7 +196,7 @@ pub use error::BridgeError;
 pub use geometry::Geometry;
 pub use model::{
     BridgeModel, DefaultOrdering, Expression, ExpressionMeta, Field, FieldKind, FieldMeta,
-    ModelMeta, OnDelete, OrderMeta, Rel, RelationKind, RelationMeta, Through,
+    ModelMeta, OnDelete, OrderMeta, Rel, RelationKind, RelationMeta, TargetRelations, Through,
 };
 pub use query::{
     Cond, Distance, ExactValue, FieldType, IntoValue, Join, Joined, Local, LookupValue, MAX_DEPTH,

@@ -954,7 +954,7 @@ impl RawQuery {
         let model = Model {
             label: M::LABEL,
             fields: M::FIELDS,
-            relations: M::RELATIONS,
+            relations: Some(M::RELATIONS),
             expressions: M::EXPRESSIONS,
             secrets,
         };
@@ -980,9 +980,12 @@ impl RawQuery {
 struct Model<'a> {
     label: &'a str,
     fields: &'static [FieldMeta],
-    relations: &'static [RelationMeta],
+    /// The model's relations; `None` for a related model whose relations its relation does not
+    /// give ([`RelationMeta::target_relations`]).
+    relations: Option<&'static [RelationMeta]>,
     expressions: &'static [ExpressionMeta],
-    /// Whether conditions on secret fields are accepted (a store's own typed query).
+    /// Whether the query is a store's own, in this process: conditions on secret fields are
+    /// accepted, and a relation step inside a step (a server's composed narrowing).
     secrets: bool,
 }
 
@@ -1074,7 +1077,10 @@ impl Model<'_> {
                 Cond::Member { name, op, value }
             }
             Cond::Via { relation, cond } => {
-                if let Some(outer) = across {
+                // a query read from data crosses one relation; a store's own (a server's
+                // narrowing composed into a step) may cross more, where the relations are known
+                let known = self.relations.is_some();
+                if let (Some(outer), false) = (across, self.secrets && known) {
                     return Err(QueryError::NestedVia {
                         model: self.label.to_owned(),
                         relation: outer.to_owned(),
@@ -1083,6 +1089,7 @@ impl Model<'_> {
                 }
                 let meta = self
                     .relations
+                    .unwrap_or_default()
                     .iter()
                     .find(|r| r.name == relation)
                     .ok_or_else(|| QueryError::UnknownRelation {
@@ -1092,7 +1099,7 @@ impl Model<'_> {
                 let target = Model {
                     label: meta.target,
                     fields: meta.target_fields,
-                    relations: &[],
+                    relations: meta.target_relations.map(crate::TargetRelations::get),
                     expressions: &[],
                     secrets: self.secrets,
                 };

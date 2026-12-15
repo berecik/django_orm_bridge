@@ -771,7 +771,9 @@ impl Writer {
             label: rel.target,
             table: alias.clone(),
             fields: rel.target_fields,
-            relations: &[],
+            // a step inside the step (a server's narrowing composed into a request): a nested
+            // EXISTS, evaluated in the same statement
+            relations: rel.target_relations.map_or(&[][..], |r| r.get()),
             members: &[],
             expression: no_expression,
         };
@@ -1147,6 +1149,70 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_step_inside_a_step_is_a_nested_exists() {
+        const INT: FieldKind = FieldKind::Int { bits: 64 };
+        static LIST: &[FieldMeta] = &[
+            FieldMeta::new("id", "id", INT, false),
+            FieldMeta::new("family_id", "family_id", INT, false),
+        ];
+        static TODO: &[FieldMeta] = &[
+            FieldMeta::new("id", "id", INT, false),
+            FieldMeta::new("list_id", "list_id", INT, false),
+        ];
+        static TODO_RELATIONS: &[RelationMeta] =
+            &[
+                RelationMeta::new("list", RelationKind::ForeignKey, "t.List", LIST)
+                    .on("list_id", "list_id", "id", "id")
+                    .target_table("list"),
+            ];
+        static LIST_RELATIONS: &[RelationMeta] = &[
+            RelationMeta::new("todos", RelationKind::Reverse, "t.Todo", TODO)
+                .on("id", "id", "list_id", "list_id")
+                .target_table("todo")
+                .target_relations(|| TODO_RELATIONS),
+            RelationMeta::new("untold", RelationKind::Reverse, "t.Todo", TODO)
+                .on("id", "id", "list_id", "list_id")
+                .target_table("todo"),
+        ];
+        let scope = Scope {
+            label: "t.List",
+            table: "list".to_owned(),
+            fields: LIST,
+            relations: LIST_RELATIONS,
+            members: &[],
+            expression: no_expression,
+        };
+        let nested = |relation: &str| Cond::Via {
+            relation: relation.to_owned(),
+            cond: Box::new(Cond::Via {
+                relation: "list".to_owned(),
+                cond: Box::new(Cond::Lookup {
+                    field: "family_id".to_owned(),
+                    op: Op::Exact,
+                    value: serde_json::json!(1),
+                }),
+            }),
+        };
+        let expr = Writer::default()
+            .cond(&scope, &nested("todos"), false)
+            .unwrap();
+        let sql = SqlQuery::select()
+            .expr(expr)
+            .to_owned()
+            .to_string(sea_orm::sea_query::PostgresQueryBuilder);
+        assert_eq!(
+            sql,
+            r#"SELECT EXISTS(SELECT 1 FROM "todo" AS "orm_bridge_v1" WHERE "orm_bridge_v1"."list_id" = "list"."id" AND EXISTS(SELECT 1 FROM "list" AS "orm_bridge_v2" WHERE "orm_bridge_v2"."id" = "orm_bridge_v1"."list_id" AND "orm_bridge_v2"."family_id" = 1))"#
+        );
+        // a relation that does not give its target's relations: refused, not guessed
+        assert!(
+            Writer::default()
+                .cond(&scope, &nested("untold"), false)
+                .is_err()
+        );
+    }
 
     #[test]
     fn like_patterns_take_wildcards_literally() {

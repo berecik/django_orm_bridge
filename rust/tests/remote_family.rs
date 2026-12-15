@@ -84,13 +84,15 @@ model!(
         field("name", FieldKind::Text, false)
     ],
     &[
-        reverse("lists", "todos.TodoList", TodoList::FIELDS, "family_id"),
+        reverse("lists", "todos.TodoList", TodoList::FIELDS, "family_id")
+            .target_relations(|| TodoList::RELATIONS),
         reverse(
             "memberships",
             "families.Membership",
             Membership::FIELDS,
             "family_id"
-        ),
+        )
+        .target_relations(|| Membership::RELATIONS),
     ],
     &[]
 );
@@ -107,7 +109,8 @@ model!(
         field("family_id", INT, false),
         field("user_id", INT, false)
     ],
-    &[fk("family", "families.Family", Family::FIELDS, "family_id")],
+    &[fk("family", "families.Family", Family::FIELDS, "family_id")
+        .target_relations(|| Family::RELATIONS)],
     &[]
 );
 
@@ -124,8 +127,10 @@ model!(
         field("title", FieldKind::Text, false)
     ],
     &[
-        fk("family", "families.Family", Family::FIELDS, "family_id"),
-        reverse("todos", "todos.Todo", Todo::FIELDS, "list_id"),
+        fk("family", "families.Family", Family::FIELDS, "family_id")
+            .target_relations(|| Family::RELATIONS),
+        reverse("todos", "todos.Todo", Todo::FIELDS, "list_id")
+            .target_relations(|| Todo::RELATIONS),
     ],
     &[ExpressionMeta::new("open_count", INT, false)]
 );
@@ -140,7 +145,7 @@ model!(
         field("done", FieldKind::Bool, false),
         field("created_by_id", INT, true)
     ],
-    &[fk("list", "todos.TodoList", TodoList::FIELDS, "list_id")],
+    &[fk("list", "todos.TodoList", TodoList::FIELDS, "list_id").target_relations(|| TodoList::RELATIONS)],
     &[]
 );
 

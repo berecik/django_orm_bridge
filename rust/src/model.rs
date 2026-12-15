@@ -317,6 +317,44 @@ pub struct RelationMeta {
     pub through: Option<Through>,
     /// A forward relation's `on_delete` (the other kinds: `DoNothing`).
     pub on_delete: OnDelete,
+    /// The target model's relations (its `BridgeModel::RELATIONS`), so a store can follow a
+    /// relation step inside a step: a server's narrowing that crosses a relation, composed inside
+    /// a step of a request. `None` when not given ([`Self::target_relations`]): a step inside a
+    /// step across this relation is then refused.
+    pub target_relations: Option<TargetRelations>,
+}
+
+/// The relations of a relation's target, read when needed: a function, because two models that
+/// reach each other cannot hold each other's relations as constants.
+#[derive(Clone, Copy)]
+pub struct TargetRelations(fn() -> &'static [RelationMeta]);
+
+impl TargetRelations {
+    /// The target's relations.
+    pub fn get(self) -> &'static [RelationMeta] {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for TargetRelations {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TargetRelations(..)")
+    }
+}
+
+// equal when they give the same relations: a function's address is no identity
+impl PartialEq for TargetRelations {
+    fn eq(&self, other: &TargetRelations) -> bool {
+        std::ptr::eq(self.get(), other.get())
+    }
+}
+
+impl Eq for TargetRelations {}
+
+impl std::hash::Hash for TargetRelations {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self.get(), state);
+    }
 }
 
 /// The table between the two sides of a many-to-many relation: its row links the row whose
@@ -417,6 +455,7 @@ impl RelationMeta {
             target_table: "",
             through: None,
             on_delete: OnDelete::DoNothing,
+            target_relations: None,
         }
     }
 
@@ -438,6 +477,16 @@ impl RelationMeta {
     /// The target model's table.
     pub const fn target_table(mut self, table: &'static str) -> RelationMeta {
         self.target_table = table;
+        self
+    }
+
+    /// The target model's relations, `|| Target::RELATIONS`: a store can then follow a relation
+    /// step inside a step across this relation (a server's narrowing composed into a request).
+    pub const fn target_relations(
+        mut self,
+        relations: fn() -> &'static [RelationMeta],
+    ) -> RelationMeta {
+        self.target_relations = Some(TargetRelations(relations));
         self
     }
 

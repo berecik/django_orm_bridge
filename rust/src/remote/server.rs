@@ -44,6 +44,10 @@ pub struct Limits {
     /// a client: a database driver's text, a statement, a row's values, a constraint's name, the
     /// caller's own values. Log it on the server; never send it to a client.
     pub on_error: Option<ErrorHook>,
+    /// The most relation steps (`via`) in one request, counted after the policy's narrowings are
+    /// composed in (default 16): a request with more is refused before any store call, with a
+    /// text naming the limit. A step into a model whose read rule crosses a relation counts two.
+    pub relation_steps: usize,
 }
 
 /// The operator's error hook ([`Limits::on_error`]): a plain function, so the limits stay `Copy`
@@ -73,6 +77,7 @@ impl Default for Limits {
             message_bytes: 1 << 20,
             send_timeout: std::time::Duration::from_secs(30),
             on_error: None,
+            relation_steps: 16,
         }
     }
 }
@@ -94,6 +99,12 @@ impl Limits {
     /// the wire ([`Limits::on_error`]).
     pub fn on_error(mut self, hook: fn(u64, &StoreError)) -> Limits {
         self.on_error = Some(ErrorHook(hook));
+        self
+    }
+
+    /// The same limits with at most `n` relation steps in one request ([`Limits::relation_steps`]).
+    pub fn relation_steps(mut self, n: usize) -> Limits {
+        self.relation_steps = n;
         self
     }
 
@@ -295,13 +306,7 @@ where
         match serde_json::from_str::<Request>(&text) {
             Ok(Request { id, op }) => {
                 running.push(Box::pin(answer(
-                    checked,
-                    models,
-                    policy,
-                    ctx,
-                    id,
-                    op,
-                    limits.on_error,
+                    checked, models, policy, ctx, id, op, limits,
                 )));
             }
             Err(error) => {
@@ -537,10 +542,13 @@ async fn answer<S: Store, D: Dispatch, C>(
     ctx: &C,
     id: u64,
     op: super::protocol::Op,
-    on_error: Option<ErrorHook>,
+    limits: Limits,
 ) -> String {
+    let on_error = limits.on_error;
     let result = async {
         let planned = policy.apply(ctx, op)?;
+        // the cost of the request bounded before the store is asked anything
+        within_steps(&planned, limits.relation_steps)?;
         let model = planned.model();
         match models.visit(
             model,
@@ -561,167 +569,34 @@ async fn answer<S: Store, D: Dispatch, C>(
     response(id, result)
 }
 
-/// The plan with every nested relation step resolved: a narrowing that crosses a relation, put
-/// inside a step of the request, is a step inside a step, which no store runs (a condition
-/// crosses one relation). Each such inner step, a condition on the outer step's model, becomes
-/// the keys of that model's rows that meet it (`pk in [...]`), read from the store first: the
-/// same rows, so the narrowing composes through any number of relations. The keys are bounded
-/// (`MAX_IN`); more are refused.
-async fn resolved<S: Store, D: Dispatch>(
-    store: &S,
-    models: &D,
-    label: &'static str,
-    planned: Planned,
-) -> Result<Planned, StoreError> {
-    Ok(match planned {
-        Planned::Read {
-            model,
-            query,
-            answer,
-        } => Planned::Read {
-            model,
-            query: resolve_query(store, models, label, query).await?,
-            answer,
-        },
-        Planned::UpdateWhere {
-            model,
-            query,
-            changes,
-            rule,
-            max,
-            read,
-            fixed,
-        } => Planned::UpdateWhere {
-            model,
-            query: resolve_query(store, models, label, query).await?,
-            changes,
-            rule,
-            max,
-            read,
-            fixed,
-        },
-        Planned::DeleteWhere {
-            model,
-            query,
-            cascade,
-        } => Planned::DeleteWhere {
-            model,
-            query: resolve_query(store, models, label, query).await?,
-            cascade,
-        },
-        other => other,
-    })
-}
-
-async fn resolve_query<S: Store, D: Dispatch>(
-    store: &S,
-    models: &D,
-    label: &'static str,
-    mut query: RawQuery,
-) -> Result<RawQuery, StoreError> {
-    let Some(filter) = query.filter.take() else {
-        return Ok(query);
+/// Refuses a plan whose query holds more than `max` relation steps, the policy's included.
+fn within_steps(planned: &Planned, max: usize) -> Result<(), StoreError> {
+    let query = match planned {
+        Planned::Read { query, .. }
+        | Planned::UpdateWhere { query, .. }
+        | Planned::DeleteWhere { query, .. } => query,
+        _ => return Ok(()),
     };
-    // the inner steps, in the order a walk meets them: (the model they are a condition on, the step)
-    let mut inner = Vec::new();
-    collect_inner(models, label, &filter, None, &mut inner)?;
-    let mut resolved = Vec::with_capacity(inner.len());
-    for (target, step) in inner {
-        let meta = models.model(target).ok_or_else(|| not_allowed(label))?;
-        let keys = visited(
-            models,
-            target,
-            Keys {
-                store,
-                filter: step,
-            },
-        )
-        .ok_or_else(|| not_allowed(label))?
-        .await?;
-        if keys.len() > crate::query::MAX_IN {
-            return Err(QueryError::TooLarge(format!(
-                "{target}: its narrowing reaches more than {} rows across a relation",
-                crate::query::MAX_IN
-            ))
-            .into());
-        }
-        resolved.push(Cond::Lookup {
-            field: meta.pk.to_owned(),
-            op: Lookup::In,
-            value: Value::Array(keys),
-        });
-    }
-    let mut resolved = resolved.into_iter();
-    query.filter = Some(replace_inner(filter, false, &mut resolved));
-    Ok(query)
-}
-
-/// The steps inside steps of `cond` (a condition on `label`), each with the model it is a
-/// condition on.
-fn collect_inner<D: Dispatch>(
-    models: &D,
-    label: &str,
-    cond: &Cond,
-    inside: Option<&'static str>,
-    found: &mut Vec<(&'static str, Cond)>,
-) -> Result<(), StoreError> {
-    match cond {
-        Cond::Via { relation, cond } => match inside {
-            Some(target) => found.push((
-                target,
-                Cond::Via {
-                    relation: relation.clone(),
-                    cond: cond.clone(),
-                },
-            )),
-            None => {
-                let meta = models.model(label).ok_or_else(|| not_allowed(label))?;
-                let rel = meta.relation(relation).ok_or_else(|| not_allowed(label))?;
-                collect_inner(models, rel.target, cond, Some(rel.target), found)?;
+    let mut steps = 0usize;
+    let mut stack: Vec<&Cond> = query.filter.iter().collect();
+    while let Some(cond) = stack.pop() {
+        match cond {
+            Cond::Via { cond, .. } => {
+                steps += 1;
+                if steps > max {
+                    return Err(QueryError::TooLarge(format!(
+                        "more than {max} relation steps in one request, the policy's narrowings included (the server's limit)"
+                    ))
+                    .into());
+                }
+                stack.push(cond);
             }
-        },
-        Cond::And(parts) | Cond::Or(parts) => {
-            for part in parts {
-                collect_inner(models, label, part, inside, found)?;
-            }
+            Cond::And(parts) | Cond::Or(parts) => stack.extend(parts),
+            Cond::Not(inner) | Cond::Secret(inner) => stack.push(inner),
+            _ => {}
         }
-        Cond::Not(inner) | Cond::Secret(inner) => {
-            collect_inner(models, label, inner, inside, found)?;
-        }
-        _ => {}
     }
     Ok(())
-}
-
-/// `cond` with its inner steps replaced, in the walk's order, by the conditions resolved.
-fn replace_inner(cond: Cond, inside: bool, resolved: &mut impl Iterator<Item = Cond>) -> Cond {
-    match cond {
-        Cond::Via { relation, cond } if inside => {
-            let _ = (relation, cond);
-            resolved
-                .next()
-                .expect("one resolved condition per inner step")
-        }
-        Cond::Via { relation, cond } => Cond::Via {
-            relation,
-            cond: Box::new(replace_inner(*cond, true, resolved)),
-        },
-        Cond::And(parts) => Cond::And(
-            parts
-                .into_iter()
-                .map(|p| replace_inner(p, inside, resolved))
-                .collect(),
-        ),
-        Cond::Or(parts) => Cond::Or(
-            parts
-                .into_iter()
-                .map(|p| replace_inner(p, inside, resolved))
-                .collect(),
-        ),
-        Cond::Not(inner) => Cond::Not(Box::new(replace_inner(*inner, inside, resolved))),
-        Cond::Secret(inner) => Cond::Secret(Box::new(replace_inner(*inner, inside, resolved))),
-        other => other,
-    }
 }
 
 struct Execute<'a, S, D> {
@@ -795,7 +670,6 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
     models: &D,
     planned: Planned,
 ) -> Result<Answer, StoreError> {
-    let planned = resolved(store, models, M::LABEL, planned).await?;
     match planned {
         Planned::Read { query, answer, .. } => match answer {
             ReadAnswer::Row => {
@@ -1511,24 +1385,8 @@ impl<M: BridgeModel> AtomicUnit for UpdateWhereUnit<M> {
                 "more than {max} rows: narrow the query"
             )));
         }
-        if let Some((first, _)) = self.named.first() {
-            // every row one the caller may read, or the fixed fields are not compared at all
-            let all = rows
-                .iter()
-                .map(|r| key_of::<M>(&r.pk()))
-                .collect::<Result<Vec<_>, _>>()?;
-            let readable = match &self.shows {
-                Some(read) => {
-                    store
-                        .count(within::<M>(keys_in::<M>(all.clone()), read)?)
-                        .await?
-                }
-                None => 0,
-            };
-            if readable != all.len() as u64 {
-                return Err(not_allowed(&format!("{}.{first}", M::LABEL)));
-            }
-        }
+        // the query is within the read rule (`Policy::apply`): every row is one the caller may
+        // read, so comparing a fixed field tells nothing new
         for row in &rows {
             unchanged(row, &self.named)?;
         }

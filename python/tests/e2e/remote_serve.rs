@@ -182,6 +182,29 @@ async fn the_policy_on_the_database() {
     let hidden = through(&store, &through_shop, me.clone(), async |r| r.count(by_title("renamed twice")).await).await.unwrap();
     assert_eq!(hidden, 0);
 
+    // a bulk write acts only on rows the caller may also read: with update and delete rules wider
+    // than the read rule, a guess at the hidden product's title changes nothing and answers as a
+    // wrong guess does
+    let tick_any = Policy::<Staff>::deny_all()
+        .read::<product::Model, _>(|s: &Staff| Some(product::fields::SHOP_ID.exact(s.shop)))
+        .update::<product::Model, _>(|_| Some(Q::all()))
+        .delete::<product::Model, _>(|_| Some(Q::all()));
+    let held = store.get::<product::Model>(other.id).await.unwrap();
+    let mut answers = Vec::new();
+    for prefix in ["renamed", "wrong"] {
+        let guess = || Query::<product::Model>::all().filter(product::fields::ID.exact(other.id) & product::fields::TITLE.startswith(prefix)).unwrap();
+        let answer = through(&store, &tick_any, me.clone(), async |r| {
+            let updated = r.update_where(guess(), serde_json::from_value(json!({"price_cents": 1})).unwrap()).await;
+            let deleted = r.delete_where(guess()).await;
+            (updated, deleted)
+        })
+        .await;
+        answers.push(answer);
+    }
+    assert_eq!(answers[0], answers[1], "ORACLE: a bulk write tells the hidden title");
+    assert_eq!(answers[0].0, Ok(0));
+    assert_eq!(store.get::<product::Model>(other.id).await.unwrap(), held);
+
     // Review Focus 2: a product moved to the other shop is refused, and rolled back
     let refused = Err(StoreError::Refused("shop.Product: not allowed".into()));
     let a_product = store.list(Query::<product::Model>::all().filter(product::fields::SHOP_ID.exact(mine)).unwrap()).await.unwrap()[0].clone();
@@ -277,6 +300,53 @@ async fn the_policy_on_the_database() {
     }
     store.rollback().await.unwrap();
     println!("remote policy: the via oracle, a moved row on both stores, an unnamed member, cascades");
+}
+
+/// A narrowing that crosses a relation, composed into a step, is a nested `EXISTS` on the
+/// database: no cap on the rows it reaches, no row fetched to compose it. A shop with 150 000
+/// products answers as one with three.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shop_with_150000_products() {
+    use sea_orm::ConnectionTrait;
+    if std::env::var("BRIDGE_QUERIES_FILE").is_err() {
+        println!("150 000 products: skipped (BRIDGE_QUERIES_FILE is not set)");
+        return;
+    }
+    let base = SeaOrmStore::new(connect().await);
+    let store = base.begin().await.unwrap();
+    let (mine, _, other) = two_shops(&store).await;
+    store
+        .connection()
+        .execute_unprepared(&format!(
+            "INSERT INTO {} (shop_id, title, price_cents) SELECT {mine}, 'bulk' || g, g FROM generate_series(1, 150000) g",
+            <product::Model as django_orm_bridge::BridgeModel>::TABLE
+        ))
+        .await
+        .unwrap();
+    let me = Staff { shop: mine };
+    let through_shop = Policy::<Staff>::deny_all()
+        .read::<shop::Model, _>(|_| Some(Q::all()))
+        .read::<product::Model, _>(|s: &Staff| Some(product::fields::SHOP.via(shop::fields::ID.exact(s.shop))))
+        .update::<shop::Model, _>(|_| Some(Q::all()));
+    let by_title = |title: &str| {
+        Query::<shop::Model>::all().filter(shop::fields::PRODUCTS.via(product::fields::TITLE.exact(title))).unwrap()
+    };
+    let started = std::time::Instant::now();
+    let (found, hidden, with_any, products) = through(&store, &through_shop, me, async |r| {
+        (
+            r.count(by_title("bulk77777")).await,
+            r.count(by_title(&other.title)).await,
+            r.count(Query::<shop::Model>::all().filter(shop::fields::PRODUCTS.exists()).unwrap()).await,
+            r.count(Query::<product::Model>::all()).await,
+        )
+    })
+    .await;
+    assert_eq!(found, Ok(1));
+    assert_eq!(hidden, Ok(0));
+    assert_eq!(with_any, Ok(1));
+    assert!(products.unwrap() > 150_000);
+    store.rollback().await.unwrap();
+    println!("150 000 products: a nested step on the database in {:?}", started.elapsed());
 }
 
 #[tokio::test(flavor = "multi_thread")]

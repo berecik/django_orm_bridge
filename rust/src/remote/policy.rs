@@ -47,8 +47,10 @@
 //!   outside it answers `None`, as a missing row. Inside every relation step (`via`) into a model
 //!   `T`, `T`'s own read narrowing is ANDed too (a condition is an oracle: counting parents by
 //!   their children tells about the children); a step into a model the caller may not read is
-//!   refused. A narrowing of `T` that itself crosses a relation cannot go inside another step
-//!   (a condition crosses one relation only), so such a step is refused.
+//!   refused. A narrowing of `T` that itself crosses a relation becomes a step inside the step,
+//!   which the store evaluates in the same query (a nested `EXISTS`): no row is fetched to
+//!   compose it. A request's own condition crosses one relation per step; the steps of one
+//!   request, the policy's included, are bounded ([`super::Limits::relation_steps`]).
 //! - **`@expression` members** are computed in the database over rows the caller may not see:
 //!   a condition, an ordering or `expression_values` on one is refused unless the policy names
 //!   it ([`Policy::expression`]); `expression_values` answers only the rows within the narrowing.
@@ -56,8 +58,9 @@
 //!   and after an update, before a delete. [`Planned`] carries the conditions; the server checks
 //!   them on the stored rows in one atomic unit, rolled back on refusal. A row outside the update
 //!   or delete narrowing is answered as a missing one. `update_where` and `delete_where` are
-//!   narrowed by the write rule (and the relation steps by the read rules), and the rows an
-//!   `update_where` changes are checked after it as one update's.
+//!   narrowed by the write rule **and the read rule** (and the relation steps by the read rules):
+//!   a bulk write acts only on rows the caller may read, so its condition cannot probe the
+//!   others; the rows an `update_where` changes are checked after it as one update's.
 //! - **Fields** the server owns, three rules (a typed client sends every field of `New` it holds
 //!   plainly, and every field in a `save`):
 //!   - [`Policy::set_on_insert`] **forces** the value on an insert (and a `save` that inserts):
@@ -201,7 +204,7 @@ pub enum Planned {
         /// The caller's rules on the models a delete can reach.
         cascade: Cascade,
     },
-    /// `update_where` on `query` (narrowed by the update rule); every row changed must satisfy
+    /// `update_where` on `query` (narrowed by the update and read rules); every row changed must satisfy
     /// `rule` after. At most `max` rows (more is refused, nothing changed).
     UpdateWhere {
         /// The model's label.
@@ -219,7 +222,7 @@ pub enum Planned {
         /// The fields the changes may name only with their stored value.
         fixed: Vec<&'static str>,
     },
-    /// `delete_where` on `query`, narrowed by the delete rule, and what it cascades into within
+    /// `delete_where` on `query`, narrowed by the delete and read rules, and what it cascades into within
     /// `cascade`.
     DeleteWhere {
         /// The model's label.
@@ -348,9 +351,10 @@ impl<C> Policy<C> {
     }
 
     /// Reads of `M`: `None` refuses them to this caller; `Some(q)` narrows every read by `q`
-    /// ([`Q::all`] for every row). A narrowing that crosses a relation (`FAMILY.via(...)`) narrows
-    /// the reads of `M` itself, but a condition of a request across a relation into `M` is then
-    /// refused: a condition crosses one relation only, so `M`'s narrowing cannot go inside it.
+    /// ([`Q::all`] for every row), and every relation step of a request into `M`. A narrowing that
+    /// crosses a relation (`LIST.via(...)`) goes inside such a step as a step of its own, which the
+    /// store evaluates in the same query. Bulk writes (`update_where`, `delete_where`) act only on
+    /// rows within it.
     pub fn read<M: BridgeModel, D>(
         mut self,
         rule: impl Fn(&C) -> Option<Q<M, D>> + MaybeSend + MaybeSync + 'static,
@@ -370,9 +374,9 @@ impl<C> Policy<C> {
     }
 
     /// Updates of `M` (`update`, `save` of a stored row, `update_where`): the row must satisfy the
-    /// condition before and after. A rule wider than the read rule may write rows the caller may
-    /// not read: the answer then shows no row (an `update_where` counts only the rows it may
-    /// read).
+    /// condition before and after. A rule wider than the read rule lets `update` and `save` write
+    /// rows the caller may not read, by key: the answer then shows no row. `update_where` acts only
+    /// on rows within both rules, so its condition cannot read a row the caller may not.
     pub fn update<M: BridgeModel, D>(
         mut self,
         rule: impl Fn(&C) -> Option<Q<M, D>> + MaybeSend + MaybeSync + 'static,
@@ -382,6 +386,7 @@ impl<C> Policy<C> {
     }
 
     /// Deletes of `M` (`delete`, `delete_where`): the row must satisfy the condition before.
+    /// `delete_where` acts only on rows within the read rule too.
     pub fn delete<M: BridgeModel, D>(
         mut self,
         rule: impl Fn(&C) -> Option<Q<M, D>> + MaybeSend + MaybeSync + 'static,
@@ -543,9 +548,11 @@ impl<C> Policy<C> {
                 self.member(rules, name)?;
             }
         }
+        // each model's read narrowing built once per request, however many steps reach it
+        let mut narrowings = HashMap::new();
         let filter = match raw.filter.take() {
             None => None,
-            Some(cond) => Some(self.steps(rules, ctx, cond)?),
+            Some(cond) => Some(self.steps(rules, ctx, cond, &mut narrowings)?),
         };
         raw.filter = Some(match filter {
             None => rule,
@@ -566,19 +573,31 @@ impl<C> Policy<C> {
         }
     }
 
-    /// The caller's condition with the target's read narrowing inside each relation step.
-    fn steps(&self, rules: &Rules<C>, ctx: &C, cond: Cond) -> Result<Cond, StoreError> {
+    /// The caller's condition with the target's read narrowing inside each relation step: a
+    /// narrowing that crosses a relation itself is then a step inside the step, which the store
+    /// evaluates in the same query (a nested `EXISTS`). `narrowings`: the narrowings built so far.
+    fn steps(
+        &self,
+        rules: &Rules<C>,
+        ctx: &C,
+        cond: Cond,
+        narrowings: &mut HashMap<&'static str, Cond>,
+    ) -> Result<Cond, StoreError> {
         Ok(match cond {
             Cond::Via { relation, cond } => {
                 let meta = rules
                     .meta
                     .relation(&relation)
                     .ok_or_else(|| not_allowed(rules.meta.label))?;
-                let target = self.model(meta.target)?;
-                // a narrowing that crosses a relation itself goes inside the step too: the server
-                // resolves such a nested step into the keys it reaches before the store runs the
-                // query (a store's condition crosses one relation)
-                let narrowing = self.rule(target, &target.read, ctx)?;
+                let narrowing = match narrowings.get(meta.target) {
+                    Some(narrowing) => narrowing.clone(),
+                    None => {
+                        let target = self.model(meta.target)?;
+                        let narrowing = self.rule(target, &target.read, ctx)?;
+                        narrowings.insert(meta.target, narrowing.clone());
+                        narrowing
+                    }
+                };
                 Cond::Via {
                     relation,
                     cond: Box::new(match *cond {
@@ -594,16 +613,16 @@ impl<C> Policy<C> {
             Cond::And(parts) => Cond::And(
                 parts
                     .into_iter()
-                    .map(|c| self.steps(rules, ctx, c))
+                    .map(|c| self.steps(rules, ctx, c, narrowings))
                     .collect::<Result<_, _>>()?,
             ),
             Cond::Or(parts) => Cond::Or(
                 parts
                     .into_iter()
-                    .map(|c| self.steps(rules, ctx, c))
+                    .map(|c| self.steps(rules, ctx, c, narrowings))
                     .collect::<Result<_, _>>()?,
             ),
-            Cond::Not(inner) => Cond::Not(Box::new(self.steps(rules, ctx, *inner)?)),
+            Cond::Not(inner) => Cond::Not(Box::new(self.steps(rules, ctx, *inner, narrowings)?)),
             other => other,
         })
     }
@@ -770,9 +789,11 @@ impl<C> Policy<C> {
             Op::UpdateWhere { query, changes, .. } => {
                 let rule = self.rule(rules, &rules.update, ctx)?;
                 let changes = self.writable(rules, "Changes", changes)?;
+                // only rows the caller may also read: the condition selects among those
+                let read = self.rule(rules, &rules.read, ctx)?;
                 Planned::UpdateWhere {
                     model,
-                    query: self.narrow(rules, ctx, query, rule.clone())?,
+                    query: self.narrow(rules, ctx, query, Cond::And(vec![rule.clone(), read]))?,
                     changes: Value::Object(changes),
                     rule,
                     max: self.max_rows,
@@ -782,9 +803,11 @@ impl<C> Policy<C> {
             }
             Op::DeleteWhere { query, .. } => {
                 let rule = self.rule(rules, &rules.delete, ctx)?;
+                // only rows the caller may also read: the condition selects among those
+                let read = self.rule(rules, &rules.read, ctx)?;
                 Planned::DeleteWhere {
                     model,
-                    query: self.narrow(rules, ctx, query, rule)?,
+                    query: self.narrow(rules, ctx, query, Cond::And(vec![rule, read]))?,
                     cascade: self.cascade(ctx),
                 }
             }

@@ -722,7 +722,10 @@ fn related_keys(
         state.full(through.label, &needed_by)?;
     }
     let target_kind = kind_of(rel.target_fields, rel.target_field);
-    let none = Steps::default();
+    // a step inside the step (a server's narrowing composed into a request): its keys once
+    let mut inner = Steps::default();
+    let target_relations = rel.target_relations.map_or(&[][..], |r| r.get());
+    inner.prepare(state, &target, target_relations, cond)?;
     let mut keys = HashSet::new();
     for row in state
         .tables
@@ -733,7 +736,7 @@ fn related_keys(
         let Some(value) = row.get(rel.target_field).filter(|v| !v.is_null()) else {
             continue;
         };
-        if target.matches(state, &none, row, cond)? == Some(true) {
+        if target.matches(state, &inner, row, cond)? == Some(true) {
             keys.insert(key_of(target_kind, value));
         }
     }
