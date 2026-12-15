@@ -452,7 +452,8 @@ fn fields_a_request_may_not_set() {
         Planned::Insert {
             model: "library.Book",
             new: json!({"title": "x", "author_id": 1}),
-            after: book::AUTHOR_ID.exact(1).into_cond()
+            after: book::AUTHOR_ID.exact(1).into_cond(),
+            read: Some(book::AUTHOR_ID.exact(1).into_cond())
         }
     );
     // a save may carry them (the row as read), but not change them: checked on the stored row

@@ -615,6 +615,15 @@ fn query_of<M: BridgeModel>(query: Query<M>) -> Result<RawQuery, StoreError> {
     Ok(query.into_raw().validate::<M>()?.into_raw())
 }
 
+/// A write the server made whose row this caller may not read: the write is done, the row is not
+/// given (`Row(None)` in answer to `insert`, `update` or `save`).
+fn written_unreadable(label: &str) -> StoreError {
+    StoreError::NotCached {
+        model: label.to_owned(),
+        what: "the row written, which this caller may not read (the write was made)".to_owned(),
+    }
+}
+
 fn unexpected(op: &str, answer: &Answer) -> StoreError {
     StoreError::Backend(format!(
         "the server answered {op} with {}, not what it gives",
@@ -711,6 +720,7 @@ impl Store for RemoteStore {
         };
         match self.call(op).await? {
             Answer::Row(Some(row)) => decode(M::LABEL, row),
+            Answer::Row(None) => Err(written_unreadable(M::LABEL)),
             other => Err(unexpected("insert", &other)),
         }
     }
@@ -728,6 +738,7 @@ impl Store for RemoteStore {
         };
         match self.call(op).await? {
             Answer::Row(Some(row)) => decode(M::LABEL, row),
+            Answer::Row(None) => Err(written_unreadable(M::LABEL)),
             other => Err(unexpected("update", &other)),
         }
     }
@@ -740,6 +751,7 @@ impl Store for RemoteStore {
         };
         match self.call(op).await? {
             Answer::Row(Some(row)) => decode(M::LABEL, row),
+            Answer::Row(None) => Err(written_unreadable(M::LABEL)),
             other => Err(unexpected("save", &other)),
         }
     }

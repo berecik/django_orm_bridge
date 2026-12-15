@@ -25,15 +25,20 @@
 //! | `get` | `model`, `pk` | `{"row":<row or null>}` |
 //! | `list` | `model`, `query` | `{"rows":[<row>...]}` |
 //! | `count` | `model`, `query` | `{"count":<n>}` |
-//! | `insert` | `model`, `new` | `{"row":<row as stored>}` |
-//! | `update` | `model`, `pk`, `changes` | `{"row":<row as stored>}` |
-//! | `save` | `model`, `row` | `{"row":<row as stored>}` |
+//! | `insert` | `model`, `new` | `{"row":<row as stored>}`, or `{"row":null}`: written, not readable |
+//! | `update` | `model`, `pk`, `changes` | `{"row":<row as stored>}`, or `{"row":null}` |
+//! | `save` | `model`, `row` | `{"row":<row as stored>}`, or `{"row":null}` |
 //! | `delete` | `model`, `pk` | `{"deleted":{"total":<n>,"by_model":[["<label>",<n>]...]}}` |
 //! | `update_where` | `model`, `query`, `changes` | `{"count":<rows matched>}` |
 //! | `delete_where` | `model`, `query` | `{"deleted":...}` |
 //! | `expression_values` | `model`, `name`, `pks` | `{"values":[[<pk>,<value>]...]}` |
 //! | `subscribe` | `model`, `query` | reserved: refused in protocol 1 |
 //! | `unsubscribe` | `subscription` | reserved: refused in protocol 1 |
+//!
+//! A write's answer shows the row only when the caller may read it: `{"row":null}` to a write
+//! is "written, but not a row this caller may read" (`RemoteStore` reports it as
+//! `StoreError::NotCached`); `update_where` counts and `delete`'s `Deleted` count only the rows the
+//! caller may read.
 //!
 //! An error ([`WireError`]) is `{"kind":"<kind>",<its keys>}`: `does_not_exist` (`model`),
 //! `multiple_objects_returned` (`model`, `at_least`), `backend`, `conflict`, `foreign_key`

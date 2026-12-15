@@ -78,10 +78,15 @@ fn refused(label: &str) -> StoreError {
     StoreError::Refused(format!("{label}: not allowed"))
 }
 
+/// The rows of every model, each table in key order (an undone write may move a row's position).
 async fn rows(store: &MemoryStore) -> Vec<Vec<serde_json::Value>> {
     library::REGISTRY
         .iter()
-        .map(|m| store.rows_json(m.label).unwrap())
+        .map(|m| {
+            let mut rows = store.rows_json(m.label).unwrap();
+            rows.sort_by_key(|r| r.to_string());
+            rows
+        })
         .collect()
 }
 

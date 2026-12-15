@@ -220,7 +220,11 @@ async fn under_an_allow_all_policy_the_client_answers_as_the_store() {
 #[tokio::test]
 async fn a_write_that_leaves_the_writers_rows_is_undone() {
     let (remote, store) = mine(own_books(), 1).await;
-    let before = store.rows_json("library.Book").unwrap();
+    let sorted = |mut rows: Vec<Value>| {
+        rows.sort_by_key(|r| r.to_string());
+        rows
+    };
+    let before = sorted(store.rows_json("library.Book").unwrap());
     let refused =
         |e: StoreError| assert_eq!(e, StoreError::Refused("library.Book: not allowed".into()));
     // an update moving my book to another author
@@ -251,7 +255,7 @@ async fn a_write_that_leaves_the_writers_rows_is_undone() {
     let mut book: Book = store.get::<Book>(1).await.unwrap().unwrap();
     book.author_id = 2;
     refused(remote.save(book).await.unwrap_err());
-    assert_eq!(store.rows_json("library.Book").unwrap(), before);
+    assert_eq!(sorted(store.rows_json("library.Book").unwrap()), before);
     // within the narrowing, the same writes go through
     let mine = remote
         .update::<Book>(1, row(json!({"title": "Mine"})))
@@ -981,4 +985,71 @@ async fn a_disconnect_mid_unit_rolls_it_back() {
         .unwrap();
     assert!(ended.is_ok(), "{ended:?}");
     assert_eq!(memory.get::<Book>(1).await.unwrap(), before);
+}
+
+/// Review I1: a write rule wider than the read rule does not read past it: the row written is
+/// not answered (`NotCached` on the client: the write was made), a bulk update and a delete count
+/// only the rows the caller may read.
+#[tokio::test]
+async fn a_write_answer_shows_only_what_the_caller_may_read() {
+    // author 1 reads only their own books, but may write any
+    let policy = Policy::deny_all()
+        .read::<Book, _>(|r: &Reader| Some(book::AUTHOR_ID.exact(r.author)))
+        .insert::<Book, _>(|_| Some(Q::all()))
+        .update::<Book, _>(|_| Some(Q::all()))
+        .delete::<Book, _>(|_| Some(Q::all()))
+        .update::<Review, _>(|_| Some(Q::all()))
+        .delete::<Note, _>(|_| Some(Q::all()));
+    let (remote, store) = mine(policy, 1).await;
+    let not_shown = |e: StoreError| {
+        assert!(
+            matches!(e, StoreError::NotCached { ref model, .. } if model == "library.Book"),
+            "{e:?}"
+        )
+    };
+    // an update of another's book: made, not shown
+    not_shown(
+        remote
+            .update::<Book>(3, row(json!({"title": "retitled"})))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(
+        store.get::<Book>(3).await.unwrap().unwrap().title,
+        "retitled"
+    );
+    // an insert of a book of another author: made, not shown
+    not_shown(
+        remote
+            .insert::<Book>(row(
+                json!({"author_id": 2, "title": "theirs", "pages": 1, "price": null}),
+            ))
+            .await
+            .unwrap_err(),
+    );
+    // my own: shown
+    assert_eq!(
+        remote
+            .update::<Book>(1, row(json!({"title": "mine"})))
+            .await
+            .unwrap()
+            .title,
+        "mine"
+    );
+    // every book retitled: the answer counts mine only (2 of 5)
+    assert_eq!(
+        remote
+            .update_where(Query::<Book>::all(), row(json!({"pages": 1})))
+            .await
+            .unwrap(),
+        2
+    );
+    // a delete of another's book counts nothing
+    assert_eq!(remote.delete::<Book>(4).await.unwrap(), Deleted::default());
+    assert_eq!(store.get::<Book>(4).await.unwrap(), None);
+    // my book 1 with its note (deletable, unreadable): the book only
+    assert_eq!(
+        remote.delete::<Book>(1).await.unwrap(),
+        Deleted::from_counts([("library.Book".into(), 1)])
+    );
 }

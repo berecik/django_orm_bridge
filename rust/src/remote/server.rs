@@ -599,18 +599,27 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
             }
             ReadAnswer::Count => Ok(Answer::Count(store.count(typed::<M>(query)?).await?)),
         },
-        Planned::Insert { new, after, .. } => {
+        Planned::Insert {
+            new,
+            after,
+            read: shows,
+            ..
+        } => {
             let new = write_part::<M, M::New>("New", new)?;
             let stored = store.atomic(InsertUnit::<M> { new, after }).await?;
-            Ok(Answer::Row(Some(row_of(&stored)?)))
+            written(store, &stored, &shows).await
         }
         Planned::Update {
-            pk, changes, rule, ..
+            pk,
+            changes,
+            rule,
+            read: shows,
+            ..
         } => {
             let pk = read::<M, M::Pk>("the key", pk)?;
             let changes = write_part::<M, M::Changes>("Changes", changes)?;
             let stored = store.atomic(UpdateUnit::<M> { pk, changes, rule }).await?;
-            Ok(Answer::Row(Some(row_of(&stored)?)))
+            written(store, &stored, &shows).await
         }
         Planned::Save {
             row,
@@ -618,6 +627,7 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
             insert,
             readonly,
             on_insert,
+            read: shows,
             ..
         } => {
             let typed_row = write_part::<M, M>("the row", row.clone())?;
@@ -631,7 +641,7 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
                 marker: std::marker::PhantomData,
             };
             let stored = store.atomic(unit).await?;
-            Ok(Answer::Row(Some(row_of(&stored)?)))
+            written(store, &stored, &shows).await
         }
         Planned::Delete {
             pk, rule, cascade, ..
@@ -650,6 +660,7 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
             changes,
             rule,
             max,
+            read: shows,
             ..
         } => {
             if query.is_sliced() {
@@ -662,6 +673,7 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
                 changes,
                 rule,
                 max,
+                shows,
             };
             Ok(Answer::Count(store.atomic(unit).await?))
         }
@@ -696,6 +708,25 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
             ))
         }
     }
+}
+
+/// The answer of a write: the row as stored, when the caller may read it; otherwise `Row(None)`,
+/// "written, but not a row this caller may read" (`RemoteStore` gives `NotCached` for it). A
+/// write rule wider than the read rule must not read past it.
+async fn written<M: BridgeModel, S: Store>(
+    store: &S,
+    stored: &M,
+    shows: &Option<Cond>,
+) -> Result<Answer, StoreError> {
+    let visible = match shows {
+        Some(rule) => holds::<M, S>(store, &stored.pk(), rule).await?,
+        None => false,
+    };
+    Ok(Answer::Row(if visible {
+        Some(row_of(stored)?)
+    } else {
+        None
+    }))
 }
 
 struct InsertUnit<M: BridgeModel> {
@@ -829,21 +860,26 @@ impl<M: BridgeModel, D: Dispatch> AtomicUnit for DeleteUnit<'_, M, D> {
             return Ok(Deleted::default());
         }
         let key = key_of::<M>(&self.pk)?;
-        let set = within_cascade(store, self.models, &self.cascade, M::LABEL, vec![key]).await?;
-        let deleted = store.delete::<M>(self.pk).await?;
-        still_within(store, self.models, M::LABEL, set).await?;
-        Ok(readable(deleted, &self.cascade))
+        let walk = within_cascade(
+            store,
+            self.models,
+            &self.cascade,
+            M::LABEL,
+            vec![key.clone()],
+        )
+        .await?;
+        let answer = shown(
+            store,
+            self.models,
+            &self.cascade,
+            M::LABEL,
+            walk.deleted(M::LABEL, M::PK, vec![key]),
+        )
+        .await?;
+        store.delete::<M>(self.pk).await?;
+        still_within(store, self.models, M::LABEL, walk.set).await?;
+        Ok(answer)
     }
-}
-
-/// What a delete removed, counting only the models the caller may read.
-fn readable(deleted: Deleted, cascade: &Cascade) -> Deleted {
-    Deleted::from_counts(
-        deleted
-            .by_model
-            .into_iter()
-            .filter(|(label, _)| cascade.readable(label)),
-    )
 }
 
 /// Checks, before a delete of the rows `keys` of `root`, every row its `on_delete` rules reach,
@@ -860,7 +896,7 @@ async fn within_cascade<S: Store, D: Dispatch>(
     cascade: &Cascade,
     root: &'static str,
     keys: Vec<Value>,
-) -> Result<Vec<SetRows>, StoreError> {
+) -> Result<Walk, StoreError> {
     use crate::model::{OnDelete, RelationKind};
 
     let refused = || not_allowed(root);
@@ -874,6 +910,7 @@ async fn within_cascade<S: Store, D: Dispatch>(
         .map(|t| t.label)
         .collect();
     let mut set_rows = Vec::new();
+    let mut deleted = Vec::new();
     let mut seen: std::collections::HashSet<(&'static str, String)> = Default::default();
     let mut reached = 0usize;
     let mut work = vec![(root, keys)];
@@ -927,6 +964,12 @@ async fn within_cascade<S: Store, D: Dispatch>(
                 let rule = if deletes {
                     if links.contains(meta.label) && !cascade.named(meta.label) {
                         // the link rows of a many-to-many follow the rows they link
+                        deleted.push(SetRows {
+                            label: meta.label,
+                            pk: meta.pk,
+                            keys: found.clone(),
+                            rule: Cond::All,
+                        });
                         work.push((meta.label, found));
                         continue;
                     }
@@ -960,6 +1003,12 @@ async fn within_cascade<S: Store, D: Dispatch>(
                     return Err(refused());
                 }
                 if deletes {
+                    deleted.push(SetRows {
+                        label: meta.label,
+                        pk: meta.pk,
+                        keys: found.clone(),
+                        rule: rule.clone(),
+                    });
                     work.push((meta.label, found));
                 } else {
                     set_rows.push(SetRows {
@@ -972,7 +1021,62 @@ async fn within_cascade<S: Store, D: Dispatch>(
             }
         }
     }
-    Ok(set_rows)
+    Ok(Walk {
+        set: set_rows,
+        deleted,
+    })
+}
+
+/// What a delete reaches: the rows it sets to NULL or a default, the rows it deletes through
+/// CASCADE.
+struct Walk {
+    set: Vec<SetRows>,
+    deleted: Vec<SetRows>,
+}
+
+/// What a delete removes, as its answer counts it: per model, only the rows the caller may read
+/// (counted before the delete). A delete whose rows the caller may not read says nothing of them.
+async fn shown<S: Store, D: Dispatch>(
+    store: &S,
+    models: &D,
+    cascade: &Cascade,
+    root: &'static str,
+    rows: Vec<(&'static str, &'static str, Vec<Value>)>,
+) -> Result<Deleted, StoreError> {
+    let mut counts = Vec::new();
+    for (label, pk, keys) in rows {
+        let Some(read) = cascade.read(label) else {
+            continue;
+        };
+        if keys.is_empty() {
+            continue;
+        }
+        let these = Cond::Lookup {
+            field: pk.to_owned(),
+            op: Lookup::In,
+            value: Value::Array(keys),
+        };
+        let filter = Cond::And(vec![read.clone(), these]);
+        let n = visited(models, label, Count { store, filter })
+            .ok_or_else(|| not_allowed(root))?
+            .await?;
+        counts.push((label.to_owned(), n));
+    }
+    Ok(Deleted::from_counts(counts))
+}
+
+impl Walk {
+    /// The rows deleted, `root`'s first.
+    fn deleted(
+        &self,
+        root: &'static str,
+        pk: &'static str,
+        keys: Vec<Value>,
+    ) -> Vec<(&'static str, &'static str, Vec<Value>)> {
+        let mut all = vec![(root, pk, keys)];
+        all.extend(self.deleted.iter().map(|d| (d.label, d.pk, d.keys.clone())));
+        all
+    }
 }
 
 /// Rows a delete sets to NULL or to a default, and the update rule they must still satisfy.
@@ -1076,6 +1180,7 @@ struct UpdateWhereUnit<M: BridgeModel> {
     changes: M::Changes,
     rule: Cond,
     max: u64,
+    shows: Option<Cond>,
 }
 
 impl<M: BridgeModel> AtomicUnit for UpdateWhereUnit<M> {
@@ -1106,12 +1211,17 @@ impl<M: BridgeModel> AtomicUnit for UpdateWhereUnit<M> {
         let changed = store.update_where(these, self.changes).await?;
         // every row changed still within the narrowing
         let kept = store
-            .count(within::<M>(keys_in::<M>(keys), &self.rule)?)
+            .count(within::<M>(keys_in::<M>(keys.clone()), &self.rule)?)
             .await?;
         if kept != n {
             return Err(not_allowed(M::LABEL));
         }
-        Ok(changed)
+        // the answer counts the rows changed that the caller may read
+        let _ = changed;
+        match &self.shows {
+            Some(read) => store.count(within::<M>(keys_in::<M>(keys), read)?).await,
+            None => Ok(0),
+        }
     }
 }
 
@@ -1139,14 +1249,27 @@ impl<M: BridgeModel, D: Dispatch> AtomicUnit for DeleteWhereUnit<'_, M, D> {
                 .iter()
                 .map(|r| key_of::<M>(&r.pk()))
                 .collect::<Result<Vec<_>, _>>()?;
-            let set = within_cascade(store, self.models, &self.cascade, M::LABEL, keys).await?;
-            let deleted = store.delete_where(self.query).await?;
-            still_within(store, self.models, M::LABEL, set).await?;
-            return Ok(readable(deleted, &self.cascade));
+            let walk =
+                within_cascade(store, self.models, &self.cascade, M::LABEL, keys.clone()).await?;
+            let answer = shown(
+                store,
+                self.models,
+                &self.cascade,
+                M::LABEL,
+                walk.deleted(M::LABEL, M::PK, keys.clone()),
+            )
+            .await?;
+            // the rows listed, not the query once more: a row added since is not deleted unchecked
+            let these = typed::<M>(RawQuery {
+                filter: Some(keys_in::<M>(keys)),
+                default_ordering: false,
+                ..RawQuery::default()
+            })?;
+            store.delete_where(these).await?;
+            still_within(store, self.models, M::LABEL, walk.set).await?;
+            return Ok(answer);
         }
-        // a sliced query: the store refuses it, with Django's message
-        let deleted = store.delete_where(self.query).await?;
-        Ok(readable(deleted, &self.cascade))
+        Err(QueryError::Sliced(crate::store::DELETE_SLICED).into())
     }
 }
 
