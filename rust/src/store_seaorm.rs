@@ -968,8 +968,14 @@ where
 
     async fn list<M: BridgeModel>(&self, query: Query<M>) -> Result<Vec<M>, StoreError> {
         let ops = ops::<M>()?;
+        let for_update = query.raw().for_update;
         match select_statement(&ops, query, true)? {
-            Some(select) => self.rows(&ops, &select).await,
+            Some(mut select) => {
+                if for_update {
+                    select.lock(sea_orm::sea_query::LockType::Update);
+                }
+                self.rows(&ops, &select).await
+            }
             None => Ok(Vec::new()),
         }
     }

@@ -35,6 +35,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     library_app::tour(&store).await?;
 
     writes(&store).await?;
+    after_the_squat(&url).await?;
+    Ok(())
+}
+
+/// Lem's keys ahead of the sequence were refused: Ursula K. Le Guin's next insert takes the next
+/// key, as it would have without him.
+async fn after_the_squat(url: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let transport = connect(url, [("Authorization", "Bearer le-guin")]).await?;
+    let (store, driver) = RemoteStore::connect(transport, library_models::remote::SCHEMA).await?;
+    tokio::spawn(driver);
+    let me = author::Model::objects(&store)
+        .get(author::fields::NAME.startswith("Ursula"))
+        .await?;
+    let made = book::Model::objects(&store)
+        .create(book::New {
+            id: None,
+            author_id: me.id,
+            title: "The Lathe of Heaven".into(),
+            subtitle: None,
+            price: Decimal::new(1200, 2),
+            published: None,
+        })
+        .await?;
+    println!("Ursula K. Le Guin's next insert: {}", made.title);
+    made.delete(&store).await?;
     Ok(())
 }
 
@@ -59,6 +84,32 @@ async fn writes(store: &RemoteStore) -> Result<(), StoreError> {
         })
         .await?;
     println!("Created: {} | {}", made.title, made.price);
+
+    // the key is the database's: one chosen ahead of the sequence would make another author's
+    // next insert fail, so the policy refuses it (`Policy::client_keys` allows it per model)
+    for ahead in 1..=3 {
+        let squat = book::Model::objects(store)
+            .create(book::New {
+                id: Some(made.id + ahead),
+                author_id: lem.id,
+                title: "Squatting".into(),
+                subtitle: None,
+                price: Decimal::new(100, 2),
+                published: None,
+            })
+            .await;
+        match squat {
+            Err(StoreError::Refused(why)) if ahead == 1 => {
+                println!("Choosing the next key: refused ({why})")
+            }
+            Err(StoreError::Refused(_)) => {}
+            other => {
+                return Err(StoreError::Backend(format!(
+                    "expected a refusal: {other:?}"
+                )));
+            }
+        }
+    }
 
     // Book.objects.filter(id=made.id).update(price=Decimal("15.00"))
     let mine = || book::Model::objects(store).filter(book::fields::ID.exact(made.id));

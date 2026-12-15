@@ -304,6 +304,8 @@ def _field_meta(entity, f: dict, entities) -> str:
         chain.append(f".max_length({int(f['max_length'])})")
     if types.is_secret(_field_desc(entity, f)):
         chain.append(".secret()")
+    if types.is_generated_key(_field_desc(entity, f)):
+        chain.append(".generated()")
     if not chain:
         return _call(f"{SUPPORT}::FieldMeta::new", args, "        ")
     one = _call(f"{SUPPORT}::FieldMeta::new", args, "        ", "".join(chain) + ",")

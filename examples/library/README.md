@@ -285,6 +285,7 @@ Authors without books: Anonymous
 Authors with a book over 10.00: 2
 Dune: DoesNotExist (library.Book)
 Created: The Cyberiad | 14.50
+Choosing the next key: refused (library.Book: the key is assigned by the service)
 Updated the price of 1 book
 Moving it to Ursula K. Le Guin: refused (library.Book: not allowed)
 It is still by author 2, at 15.00
@@ -293,11 +294,15 @@ Deleting an author: refused (library.Author: not allowed)
 Authors with 3 books or more: Stanisław Lem
 Deleted: 1 row
 Books now: 4
+Ursula K. Le Guin's next insert: The Lathe of Heaven
 ```
 
 What each line shows:
 
 - The tour's lines are the offline run's: the same calls answer the same through the wire.
+- A key the database assigns is not the client's: a key chosen ahead of the sequence would make
+  the next insert of another author fail on PostgreSQL (an explicit key does not advance the
+  sequence), so the policy refuses it unless it names the model in `client_keys`.
 - The move to another author is checked on the stored row inside one transaction: the row would
   leave the caller's update rule, so the update is undone and refused.
 - Another author's book is outside the update rule's narrowing: the update finds no row.

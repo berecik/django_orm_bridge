@@ -747,6 +747,11 @@ pub struct RawQuery {
     #[serde(default, skip_serializing_if = "is_default")]
     /// `none()`: no row at all.
     pub empty: bool,
+    #[serde(skip)]
+    /// `select_for_update()`: the rows read are locked until the end of the transaction they are
+    /// read in (`SeaOrmStore`: `FOR UPDATE`; `MemoryStore` runs one unit at a time and needs no
+    /// lock). Never in the JSON form: a store's own query, in a unit of its own.
+    pub for_update: bool,
 }
 
 impl Default for RawQuery {
@@ -761,6 +766,7 @@ impl Default for RawQuery {
             limit: None,
             distinct: false,
             empty: false,
+            for_update: false,
         }
     }
 }
@@ -1485,6 +1491,14 @@ impl<M> Query<M> {
     /// `distinct()`.
     pub fn distinct(self) -> Result<Query<M>, QueryError> {
         self.raw.distinct().map(Query::with)
+    }
+
+    /// `select_for_update()`: the rows a `list` reads are locked until the end of the transaction
+    /// (`SeaOrmStore`: `FOR UPDATE`), as Django's; useful inside [`crate::Store::atomic`]. A count
+    /// locks nothing.
+    pub fn select_for_update(mut self) -> Query<M> {
+        self.raw.for_update = true;
+        self
     }
 
     /// `[start:stop]`, see [`RawQuery::slice`].

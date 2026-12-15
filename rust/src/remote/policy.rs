@@ -119,6 +119,8 @@ struct Rules<C> {
     expressions: Vec<&'static str>,
     readonly: Vec<&'static str>,
     on_insert: Vec<(&'static str, Setter<C>)>,
+    /// Whether a request may choose the key of a row it inserts, where the database assigns it.
+    client_keys: bool,
 }
 
 fn validate<M: BridgeModel>(raw: RawQuery) -> Result<RawQuery, QueryError> {
@@ -128,6 +130,11 @@ fn validate<M: BridgeModel>(raw: RawQuery) -> Result<RawQuery, QueryError> {
 /// The refusal of what the policy does not allow: the same text whether a row exists or not.
 pub(crate) fn not_allowed(what: &str) -> StoreError {
     StoreError::Refused(format!("{what}: not allowed"))
+}
+
+/// The refusal of a key the caller chose where the database assigns it.
+pub(crate) fn key_assigned(what: &str) -> StoreError {
+    StoreError::Refused(format!("{what}: the key is assigned by the service"))
 }
 
 /// A request as the server carries it out: queries narrowed, the conditions the stored rows must
@@ -191,6 +198,8 @@ pub enum Planned {
         on_insert: Vec<(&'static str, Value)>,
         /// The read rule's condition: the row written is answered only within it.
         read: Option<Cond>,
+        /// Whether the save may insert a row with the caller's key (else it only updates).
+        client_key: bool,
     },
     /// A delete of the row `pk`, if it satisfies `rule` (else answered as missing: nothing deleted),
     /// and what it cascades into within `cascade`.
@@ -347,6 +356,7 @@ impl<C> Policy<C> {
             expressions: Vec::new(),
             readonly: Vec::new(),
             on_insert: Vec::new(),
+            client_keys: false,
         })
     }
 
@@ -430,6 +440,21 @@ impl<C> Policy<C> {
             self.rules::<M>().readonly.push(name);
         }
         self
+    }
+
+    /// A request may choose the key of a row of `M` it inserts, where the database assigns it
+    /// (an `AutoField`): by default it may not (`"<label>: the key is assigned by the service"`),
+    /// as a key chosen ahead of the sequence would make other callers' inserts fail. A key the
+    /// database does not assign (a UUID primary key) is the client's anyway. Allow it for keys
+    /// made offline.
+    pub fn client_keys<M: BridgeModel>(mut self) -> Policy<C> {
+        self.rules::<M>().client_keys = true;
+        self
+    }
+
+    /// Whether a request may choose the key of `rules`' rows.
+    fn key_chosen(&self, rules: &Rules<C>) -> bool {
+        rules.client_keys || !rules.meta.field(rules.meta.pk).is_some_and(|f| f.generated)
     }
 
     /// The server's value of a field on insert (`created_by` from the caller): an insert (and a
@@ -722,6 +747,9 @@ impl<C> Policy<C> {
             Op::Insert { new, .. } => {
                 let after = self.rule(rules, &rules.insert, ctx)?;
                 let mut new = self.writable(rules, "New", new)?;
+                if !self.key_chosen(rules) && new.get(rules.meta.pk).is_some_and(|v| !v.is_null()) {
+                    return Err(key_assigned(model));
+                }
                 // a read-only field (not set on insert) is the store's: left out, or null
                 for name in &rules.readonly {
                     if rules.on_insert.iter().any(|(set, _)| set == name) {
@@ -778,6 +806,7 @@ impl<C> Policy<C> {
                     readonly,
                     on_insert: self.on_insert(rules, ctx)?,
                     read: self.readable(rules, ctx),
+                    client_key: self.key_chosen(rules),
                 }
             }
             Op::Delete { pk, .. } => Planned::Delete {

@@ -661,6 +661,17 @@ async fn holds<M: BridgeModel, S: Store>(
     Ok(store.count(within::<M>(key_is::<M>(pk)?, rule)?).await? == 1)
 }
 
+/// The row `pk` if it satisfies `rule`, locked until the unit ends (`select_for_update`): what a
+/// write decides on cannot change under it before it commits.
+async fn locked<M: BridgeModel, S: Store>(
+    store: &S,
+    pk: &M::Pk,
+    rule: &Cond,
+) -> Result<Option<M>, StoreError> {
+    let query = within::<M>(key_is::<M>(pk)?, rule)?.select_for_update();
+    Ok(store.list(query).await?.into_iter().next())
+}
+
 fn row_of<M: BridgeModel>(row: &M) -> Result<Value, StoreError> {
     serde_json::to_value(row).map_err(|e| json_error(M::LABEL, &e))
 }
@@ -732,6 +743,7 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
             readonly,
             on_insert,
             read: shows,
+            client_key,
             ..
         } => {
             let typed_row = write_part::<M, M>("the row", row.clone())?;
@@ -743,6 +755,7 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
                 readonly,
                 on_insert,
                 read: shows.clone(),
+                client_key,
                 marker: std::marker::PhantomData,
             };
             answered(store.atomic(Shown { unit, shows }).await?)
@@ -922,24 +935,16 @@ impl<M: BridgeModel> AtomicUnit for UpdateUnit<M> {
     type Output = M;
 
     async fn run<S: Store>(self, store: &S) -> Result<M, StoreError> {
-        // outside the narrowing: as a missing row (the store's own answer to one)
-        if !holds::<M, S>(store, &self.pk, &self.rule).await? {
+        // outside the narrowing: as a missing row (the store's own answer to one); within it,
+        // locked
+        let Some(before) = locked::<M, S>(store, &self.pk, &self.rule).await? else {
             return Err(StoreError::DoesNotExist {
                 model: M::LABEL.to_owned(),
             });
-        }
+        };
         let first = self.named.first().map(|(name, _)| *name);
         guessable::<M, S>(store, &self.pk, &self.read, first).await?;
-        if !self.named.is_empty() {
-            let before =
-                store
-                    .get::<M>(self.pk.clone())
-                    .await?
-                    .ok_or_else(|| StoreError::DoesNotExist {
-                        model: M::LABEL.to_owned(),
-                    })?;
-            unchanged(&before, &self.named)?;
-        }
+        unchanged(&before, &self.named)?;
         let stored = store.update::<M>(self.pk.clone(), self.changes).await?;
         if !holds::<M, S>(store, &self.pk, &self.rule).await? {
             return Err(not_allowed(M::LABEL));
@@ -956,6 +961,7 @@ struct SaveUnit<M: BridgeModel> {
     readonly: Vec<&'static str>,
     on_insert: Vec<(&'static str, Value)>,
     read: Option<Cond>,
+    client_key: bool,
     marker: std::marker::PhantomData<fn() -> M>,
 }
 
@@ -971,11 +977,16 @@ impl<M: BridgeModel> AtomicUnit for SaveUnit<M> {
             readonly,
             on_insert,
             read,
+            client_key,
             ..
         } = self;
-        if let Some(rule) = &update
-            && holds::<M, S>(store, &pk, rule).await?
-        {
+        // an update or an insert is decided here, in the unit, on the locked row: a row committed
+        // meanwhile is updated only within the update rule, and an insert never overwrites one
+        let within = match &update {
+            Some(rule) => locked::<M, S>(store, &pk, rule).await?,
+            None => None,
+        };
+        if let (Some(stored), Some(rule)) = (within, &update) {
             // an update: the fields a request may not set are as stored (compared only on a row
             // the caller may read)
             let first = readonly
@@ -983,13 +994,6 @@ impl<M: BridgeModel> AtomicUnit for SaveUnit<M> {
                 .copied()
                 .find(|name| row.get(*name).is_some());
             guessable::<M, S>(store, &pk, &read, first).await?;
-            let stored =
-                store
-                    .get::<M>(pk.clone())
-                    .await?
-                    .ok_or_else(|| StoreError::DoesNotExist {
-                        model: M::LABEL.to_owned(),
-                    })?;
             let stored = row_of(&stored)?;
             for name in &readonly {
                 if row.get(*name) != stored.get(*name) {
@@ -1002,8 +1006,13 @@ impl<M: BridgeModel> AtomicUnit for SaveUnit<M> {
             }
             return Ok(saved);
         }
+        // an insert with the caller's key: where the database assigns keys, only if the policy
+        // allows it (the same answer whether the key is taken or not)
+        if !client_key {
+            return Err(super::policy::key_assigned(M::LABEL));
+        }
         // the key is taken by a row the caller may not update
-        if store.get::<M>(pk.clone()).await?.is_some() {
+        if locked::<M, S>(store, &pk, &Cond::All).await?.is_some() {
             return Err(not_allowed(M::LABEL));
         }
         let Some(rule) = insert else {
@@ -1022,7 +1031,10 @@ impl<M: BridgeModel> AtomicUnit for SaveUnit<M> {
                 None => {}
             }
         }
-        let saved = store.save(write_part::<M, M>("the row", row)?).await?;
+        // an INSERT: a row committed with the key meanwhile is a conflict, never overwritten
+        let saved = store
+            .insert::<M>(write_part::<M, M::New>("the row", row)?)
+            .await?;
         if !holds::<M, S>(store, &saved.pk(), &rule).await? {
             return Err(not_allowed(M::LABEL));
         }
@@ -1041,8 +1053,8 @@ impl<M: BridgeModel, D: Dispatch> AtomicUnit for DeleteUnit<'_, M, D> {
     type Output = Deleted;
 
     async fn run<S: Store>(self, store: &S) -> Result<Deleted, StoreError> {
-        // outside the narrowing: as a missing row, nothing deleted
-        if !holds::<M, S>(store, &self.pk, &self.rule).await? {
+        // outside the narrowing: as a missing row, nothing deleted; within it, locked
+        if locked::<M, S>(store, &self.pk, &self.rule).await?.is_none() {
             return Ok(Deleted::default());
         }
         let key = key_of::<M>(&self.pk)?;
@@ -1376,9 +1388,10 @@ impl<M: BridgeModel> AtomicUnit for UpdateWhereUnit<M> {
     async fn run<S: Store>(self, store: &S) -> Result<u64, StoreError> {
         let max = self.max;
         let rows: Vec<M> = store
-            .list(Query::from_raw(
-                self.query.into_raw().slice(0, Some(max.saturating_add(1))),
-            ))
+            .list(
+                Query::from_raw(self.query.into_raw().slice(0, Some(max.saturating_add(1))))
+                    .select_for_update(),
+            )
             .await?;
         if rows.len() as u64 > max {
             return Err(StoreError::Refused(format!(
@@ -1433,9 +1446,10 @@ impl<M: BridgeModel, D: Dispatch> AtomicUnit for DeleteWhereUnit<'_, M, D> {
         if !self.query.raw().is_sliced() {
             let limit = crate::query::MAX_IN as u64;
             let rows: Vec<M> = store
-                .list(Query::from_raw(
-                    self.query.clone().into_raw().slice(0, Some(limit + 1)),
-                ))
+                .list(
+                    Query::from_raw(self.query.clone().into_raw().slice(0, Some(limit + 1)))
+                        .select_for_update(),
+                )
                 .await?;
             if rows.len() as u64 > limit {
                 return Err(not_allowed(M::LABEL));

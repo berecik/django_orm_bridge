@@ -269,6 +269,9 @@ pub struct FieldMeta {
     /// in characters, as Django validates it; `None` when Django gives none. Carried for a front's
     /// forms; no store checks it (the database's column does).
     pub max_length: Option<u32>,
+    /// A key the database assigns (Django's `AutoField`, `BigAutoField`, `SmallAutoField`): a
+    /// remote client may not choose it unless the policy allows it (`Policy::client_keys`).
+    pub generated: bool,
 }
 
 /// How a relation reaches the other model.
@@ -398,7 +401,14 @@ impl FieldMeta {
             nullable,
             secret: false,
             max_length: None,
+            generated: false,
         }
+    }
+
+    /// The same column, a key the database assigns ([`Self::generated`]).
+    pub const fn generated(mut self) -> FieldMeta {
+        self.generated = true;
+        self
     }
 
     /// The same column, secret ([`crate::secret`]).
