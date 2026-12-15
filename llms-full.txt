@@ -1063,7 +1063,8 @@ too, and the QuerySet class it names is judged the same way: `Manager.from_query
 `QS.as_manager()` are plain when `QS` is, while `BaseManager.from_queryset(QS)`, which copies every
 QuerySet method onto the manager, is refused; write `Manager.from_queryset(QS)`, or declare it in
 `PLAIN_MANAGERS`. The manager instance may hold only what Django sets on it (`model`, `name`, `_db`,
-...): `objects.get_queryset = ...` on an instance is refused. The rule judges the manager's classes
+...): `objects.get_queryset = ...` on an instance is refused, and so is a manager `db_manager()`
+bound to a database or to router hints. The rule judges the manager's classes
 and instance as they are when the tool runs; code that changes a manager afterwards is outside what
 the tool can see. A manager the tool cannot know is plain is the project's to declare:
 `ORM_BRIDGE["PLAIN_MANAGERS"]` ([types-and-settings.md](types-and-settings.md)). `<Model>.shared`
@@ -1743,6 +1744,10 @@ docs/stores.md
 Where the rows are: the `Store` trait a queryset runs on, the contract a store implements, and the
 two stores, `MemoryStore` (plain Rust, WebAssembly) and `SeaOrmStore` (PostgreSQL, feature `seaorm`).
 
+A store reads one database, the connection it was given; Django's `using()`, `db_manager()` and
+database routers are not carried, so a project that routes models to several databases gives each
+store the right connection ([differences-from-django.md](differences-from-django.md)).
+
 ## Choosing a store
 
 | | `MemoryStore` | `SeaOrmStore` |
@@ -2234,6 +2239,13 @@ here is meant to give Django's answer; a difference not listed is a bug.
 **Known limits.** A foreign key to the parent of a multi-table inheritance stops `generate`
 (`<app.Child>: no field id to point a relation at`): the child inherits the reverse relation, whose
 target field is the parent's key.
+
+A store reads one database, the connection it was given. Django's multi-database features
+(`using()`, `db_manager()`, database routers) are not carried: a project that routes models to
+several databases must give each store the right connection, and members are translated as if every
+model were in the store's database. `using()` is outside the shared interface (`QuerySet.using is
+not in the shared interface: the store decides the database`), and a manager bound by
+`db_manager()` to a database or to router hints is not plain (`Manager()._db = "<alias>"`).
 
 - Signals and model validation (`clean`, `full_clean`, validators) do not run for writes from Rust.
 - A secret field is `Option<T>` in Rust, `None` meaning "not read": `save()` of a row whose secret

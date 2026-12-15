@@ -163,3 +163,9 @@ class Wraps(SharedModel):
     watcher = models.ForeignKey(Watcher, on_delete=models.CASCADE, related_name="wraps")
     visible = models.BooleanField(default=True)
     objects = WrapsM()
+
+
+class Elsewhere(SharedModel):
+    """A manager bound to another database by `db_manager()` (the recheck 4, S1)."""
+    watcher = models.ForeignKey(Watcher, on_delete=models.CASCADE, related_name="elsewhere")
+    objects = models.Manager().db_manager("other")

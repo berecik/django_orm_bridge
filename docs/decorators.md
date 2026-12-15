@@ -184,7 +184,8 @@ too, and the QuerySet class it names is judged the same way: `Manager.from_query
 `QS.as_manager()` are plain when `QS` is, while `BaseManager.from_queryset(QS)`, which copies every
 QuerySet method onto the manager, is refused; write `Manager.from_queryset(QS)`, or declare it in
 `PLAIN_MANAGERS`. The manager instance may hold only what Django sets on it (`model`, `name`, `_db`,
-...): `objects.get_queryset = ...` on an instance is refused. The rule judges the manager's classes
+...): `objects.get_queryset = ...` on an instance is refused, and so is a manager `db_manager()`
+bound to a database or to router hints. The rule judges the manager's classes
 and instance as they are when the tool runs; code that changes a manager afterwards is outside what
 the tool can see. A manager the tool cannot know is plain is the project's to declare:
 `ORM_BRIDGE["PLAIN_MANAGERS"]` ([types-and-settings.md](types-and-settings.md)). `<Model>.shared`

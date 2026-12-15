@@ -884,9 +884,39 @@ def test_the_manager_instance_is_judged_too():
     # what Django sets itself: attached and auto-created managers, db_manager(), as_manager()
     assert plain_reason(Shop._default_manager) is None
     assert plain_reason(Shop._base_manager) is None
-    assert plain_reason(Product._default_manager.db_manager("default", hints={"x": 1})) is None
     assert set(vars(Shop._base_manager)) <= {"model", "name", "_db", "_hints", "creation_counter",
                                              "_constructor_args", "auto_created", "_built_with_as_manager"}
+
+
+def test_a_manager_bound_to_a_database_is_not_plain(settings):
+    # S1 of recheck 4: `db_manager()` binds a manager to a database (`_db`), or to router hints
+    # (`_hints`, which Django passes to `router.db_for_read`); a store reads one database
+    from django.apps import apps
+    from django.db import models
+
+    from django_orm_bridge.translate import plain_reason
+
+    assert models.Manager()._db is None and plain_reason(models.Manager()) is None
+    assert plain_reason(models.Manager().db_manager("other")) == 'Manager()._db = "other"'
+    assert plain_reason(Product._default_manager.db_manager(hints={"instance": None})) == \
+        "ManagerFromProductQuerySet()._hints = {'instance': None}"
+    settings.INSTALLED_APPS = [*settings.INSTALLED_APPS, "tests.example.checked"]
+    watcher, elsewhere = apps.get_model("checked", "Watcher"), apps.get_model("checked", "Elsewhere")
+    assert refused("def f(self) -> int:\n    return Elsewhere.objects.filter(watcher=self).count()\n", watcher,
+                   Elsewhere=elsewhere) == (
+        'Elsewhere.objects is a custom manager, whose rows Rust does not know (Manager()._db = "other"): '
+        "use Elsewhere.shared, " + PLAIN_HINT.split(", ", 1)[1])
+    assert refused("def f(self) -> int:\n    return self.elsewhere.count()\n", watcher) == (
+        "self.elsewhere reads checked.Elsewhere through its default manager django.db.models.manager.Manager, "
+        'a custom manager whose rows Rust does not know (Manager()._db = "other"): '
+        + PLAIN_HINT.format(model="Elsewhere"))
+
+
+@pytest.mark.parametrize("source", ["Product.shared.using('other')", "Product.objects.using('other')",
+                                    "self.products.using('other')"])
+def test_using_is_outside_the_shared_interface(source):
+    assert refused(f"def f(self) -> int:\n    return {source}.count()\n", Shop, Product=Product) == \
+        "QuerySet.using is not in the shared interface: the store decides the database"
 
 
 def test_what_typing_adds_to_a_manager_is_plain():

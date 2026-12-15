@@ -3,6 +3,10 @@
 Where the rows are: the `Store` trait a queryset runs on, the contract a store implements, and the
 two stores, `MemoryStore` (plain Rust, WebAssembly) and `SeaOrmStore` (PostgreSQL, feature `seaorm`).
 
+A store reads one database, the connection it was given; Django's `using()`, `db_manager()` and
+database routers are not carried, so a project that routes models to several databases gives each
+store the right connection ([differences-from-django.md](differences-from-django.md)).
+
 ## Choosing a store
 
 | | `MemoryStore` | `SeaOrmStore` |

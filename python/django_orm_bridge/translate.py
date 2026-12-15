@@ -416,6 +416,12 @@ def plain_reason(manager) -> str | None:
     own = next((n for n in vars(manager) if n in taken | {"_queryset_class"} and n not in _DJANGO_INSTANCE), None)
     if own:
         return f"{type(manager).__name__}().{own}"
+    # `db_manager()` binds the manager to a database, or to hints Django hands its routers
+    # (`router.db_for_read(model, **hints)`); a store reads the one database it was given
+    if getattr(manager, "_db", None) is not None:
+        return f'{type(manager).__name__}()._db = "{manager._db}"'
+    if getattr(manager, "_hints", None):
+        return f"{type(manager).__name__}()._hints = {manager._hints!r}"
     # the effective QuerySet class, as Django resolves it (the instance first, then the class)
     return judge(type(manager)) or judge(getattr(manager, "_queryset_class", dj.QuerySet))
 

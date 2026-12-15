@@ -7,6 +7,13 @@ here is meant to give Django's answer; a difference not listed is a bug.
 (`<app.Child>: no field id to point a relation at`): the child inherits the reverse relation, whose
 target field is the parent's key.
 
+A store reads one database, the connection it was given. Django's multi-database features
+(`using()`, `db_manager()`, database routers) are not carried: a project that routes models to
+several databases must give each store the right connection, and members are translated as if every
+model were in the store's database. `using()` is outside the shared interface (`QuerySet.using is
+not in the shared interface: the store decides the database`), and a manager bound by
+`db_manager()` to a database or to router hints is not plain (`Manager()._db = "<alias>"`).
+
 - Signals and model validation (`clean`, `full_clean`, validators) do not run for writes from Rust.
 - A secret field is `Option<T>` in Rust, `None` meaning "not read": `save()` of a row whose secret
   is `None` keeps the stored value (Django's `save()` writes every field, and has no "not read"),
