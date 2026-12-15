@@ -20,7 +20,7 @@ _FILE_GATE = re.compile(r'#!\[cfg\(\s*feature\s*=\s*"seaorm"\s*\)\]')
 # enum, and the write, delete and expression functions (`tests/test_generate.py` checks this list
 # against a rendered model file). Not `collect`, crate-internal and a common iterator method.
 SEAORM_ONLY = ("Entity", "Column", "PrimaryKey", "ActiveModel", "Relation", "apply_write_defaults", "insert_many",
-               "update_many", "delete_cascade")
+               "update_many", "delete_cascade", "delete_cascade_many")
 _NAMES_SEAORM = re.compile(r"\bsea_orm\b|\bActiveModelBehavior\b|\b(?:" + "|".join(SEAORM_ONLY) + r")\b|\w+_expr\b")
 
 

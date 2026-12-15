@@ -35,6 +35,12 @@ pub trait BridgeModel:
     const EXPRESSIONS: &'static [ExpressionMeta] = &[];
     /// Django's `Meta.ordering`: the order of a query that sets none.
     const ORDERING: DefaultOrdering = DefaultOrdering::Keys(&[]);
+    /// With the `seaorm` feature: how [`crate::SeaOrmStore`] reaches the model's SeaORM entity.
+    /// A generated model built with its crate's `seaorm` feature sets it
+    /// (`Some(SeaOrmOps::of::<Self>())`, from its `impl SeaOrmModel`); None (the default) makes
+    /// the SQL store refuse the model.
+    #[cfg(feature = "seaorm")]
+    const SEA_ORM: Option<crate::store_seaorm::SeaOrmOps<Self>> = None;
     /// All of the above in one value, for code that handles models by label (a store's
     /// registry).
     const META: ModelMeta = ModelMeta {
@@ -232,6 +238,9 @@ pub struct RelationMeta {
     /// The fields of the target model (its `BridgeModel::FIELDS`), so a condition across the
     /// relation can be checked without the target's type.
     pub target_fields: &'static [FieldMeta],
+    /// The target model's table (its `BridgeModel::TABLE`), for a store that follows the relation
+    /// in SQL; empty when not given ([`Self::target_table`]).
+    pub target_table: &'static str,
     /// The through table of a many-to-many relation.
     pub through: Option<Through>,
     /// A forward relation's `on_delete` (the other kinds: `DoNothing`).
@@ -303,6 +312,7 @@ impl RelationMeta {
             target_field: "",
             target_column: "",
             target_fields,
+            target_table: "",
             through: None,
             on_delete: OnDelete::DoNothing,
         }
@@ -320,6 +330,12 @@ impl RelationMeta {
         self.column = column;
         self.target_field = target_field;
         self.target_column = target_column;
+        self
+    }
+
+    /// The target model's table.
+    pub const fn target_table(mut self, table: &'static str) -> RelationMeta {
+        self.target_table = table;
         self
     }
 

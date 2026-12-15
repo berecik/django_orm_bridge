@@ -48,6 +48,15 @@ pub enum StoreError {
     /// The store's own failure (the database, the network).
     #[error("{0}")]
     Backend(String),
+    /// A unique constraint (the primary key included) refused the write: a row with the same
+    /// value is there already. A conflict, not a failure: the write may be retried as an update.
+    #[error("{0}")]
+    Conflict(String),
+    /// A foreign key refused the write: it points to no row (or a row still pointed to was
+    /// removed by the database). With Django's deferred foreign keys this comes when the
+    /// transaction commits.
+    #[error("{0}")]
+    ForeignKey(String),
     /// The store will not do it: a protected row, a write it cannot apply, a query it cannot run.
     #[error("{0}")]
     Refused(String),
@@ -116,4 +125,39 @@ pub trait Store: MaybeSend + MaybeSync {
         name: &str,
         pks: Vec<M::Pk>,
     ) -> impl Future<Output = Result<Vec<(M::Pk, Value)>, StoreError>> + MaybeSend;
+
+    /// `queryset.update(changes)`: changes every row of the query (not sliced); how many rows
+    /// matched. The default goes row by row through [`Store::list`] and [`Store::update`] (not
+    /// one statement, nor one transaction); a SQL store writes one `UPDATE`.
+    fn update_where<M: BridgeModel>(
+        &self,
+        query: Query<M>,
+        changes: M::Changes,
+    ) -> impl Future<Output = Result<u64, StoreError>> + MaybeSend {
+        async move {
+            let rows = self.list(query).await?;
+            for row in &rows {
+                self.update::<M>(row.pk(), changes.clone()).await?;
+            }
+            Ok(rows.len() as u64)
+        }
+    }
+
+    /// `queryset.delete()`: deletes every row of the query (not sliced) as `Model.delete()` does
+    /// each, following `on_delete`; how many rows were deleted in all. The default goes row by row
+    /// through [`Store::list`] and [`Store::delete`]; a SQL store collects the rows and deletes
+    /// them in one transaction.
+    fn delete_where<M: BridgeModel>(
+        &self,
+        query: Query<M>,
+    ) -> impl Future<Output = Result<u64, StoreError>> + MaybeSend {
+        async move {
+            let rows = self.list(query).await?;
+            let mut deleted = 0;
+            for row in rows {
+                deleted += self.delete::<M>(row.pk()).await?;
+            }
+            Ok(deleted)
+        }
+    }
 }

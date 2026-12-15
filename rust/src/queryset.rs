@@ -9,6 +9,9 @@ use crate::model::{BridgeModel, Field};
 use crate::query::{Order, OrderBy, Q, Query, QueryError};
 use crate::store::{Store, StoreError};
 
+const UPDATE_SLICED: &str = "Cannot update a query once a slice has been taken.";
+const DELETE_SLICED: &str = "Cannot use 'limit' or 'offset' with delete().";
+
 /// A lazy query on the rows of `M` in the store `S`.
 pub struct QuerySet<'s, M, S> {
     store: &'s S,
@@ -112,15 +115,32 @@ impl<'s, M: BridgeModel, S: Store> QuerySet<'s, M, S> {
         store.list(query).await
     }
 
-    /// `count()`.
+    /// `count()`. Across a multi-valued relation it counts each row once: Django's
+    /// `distinct().count()`.
     pub async fn count(self) -> Result<u64, StoreError> {
-        let (store, query) = self.ready()?;
+        let (store, query) = self.unordered().ready()?;
         store.count(query).await
     }
 
     /// `exists()`.
     pub async fn exists(self) -> Result<bool, StoreError> {
-        Ok(!self.slice(0, Some(1)).to_vec().await?.is_empty())
+        Ok(!self
+            .unordered()
+            .slice(0, Some(1))
+            .to_vec()
+            .await?
+            .is_empty())
+    }
+
+    /// Without its ordering when it is not sliced, as Django's `get()`, `count()` and `exists()`
+    /// ask: a `Meta.ordering` that is not carried does not stop them.
+    fn unordered(self) -> Self {
+        match &self.query {
+            Ok(q) if !q.raw().is_sliced() && !q.raw().empty => {
+                self.then(|q| Ok(Query::from_raw(q.into_raw().order_by(Vec::new())?)))
+            }
+            _ => self,
+        }
     }
 
     /// `get(q)`: the one row of the queryset that meets `q`. `DoesNotExist` when there is none,
@@ -131,7 +151,7 @@ impl<'s, M: BridgeModel, S: Store> QuerySet<'s, M, S> {
 
     /// `get()` without conditions: the queryset's only row.
     pub async fn one(self) -> Result<M, StoreError> {
-        let mut rows = self.slice(0, Some(2)).to_vec().await?;
+        let mut rows = self.unordered().slice(0, Some(2)).to_vec().await?;
         match rows.len() {
             0 => Err(StoreError::DoesNotExist {
                 model: M::LABEL.to_owned(),
@@ -194,26 +214,25 @@ impl<'s, M: BridgeModel, S: Store> QuerySet<'s, M, S> {
         self.store.insert::<M>(new).await
     }
 
-    /// `update(**changes)`: changes every row of the queryset; how many. Row by row through the
-    /// store (not one statement, nor one transaction).
+    /// `update(**changes)`: changes every row of the queryset; how many rows matched. Refused on
+    /// a sliced queryset, as Django refuses it. One statement in a SQL store
+    /// ([`Store::update_where`]).
     pub async fn update(self, changes: M::Changes) -> Result<u64, StoreError> {
-        let store = self.store;
-        let rows = self.to_vec().await?;
-        for row in &rows {
-            store.update::<M>(row.pk(), changes.clone()).await?;
+        let (store, query) = self.ready()?;
+        if query.raw().is_sliced() {
+            return Err(QueryError::Sliced(UPDATE_SLICED).into());
         }
-        Ok(rows.len() as u64)
+        store.update_where(query, changes).await
     }
 
     /// `delete()`: deletes every row of the queryset, as `Model.delete()` does each; how many rows
-    /// were deleted in all (cascades included).
+    /// were deleted in all (cascades included). Refused on a sliced queryset, as Django refuses
+    /// it. In one transaction in a SQL store ([`Store::delete_where`]).
     pub async fn delete(self) -> Result<u64, StoreError> {
-        let store = self.store;
-        let rows = self.to_vec().await?;
-        let mut deleted = 0;
-        for row in rows {
-            deleted += store.delete::<M>(row.pk()).await?;
+        let (store, query) = self.ready()?;
+        if query.raw().is_sliced() {
+            return Err(QueryError::Sliced(DELETE_SLICED).into());
         }
-        Ok(deleted)
+        store.delete_where(query).await
     }
 }

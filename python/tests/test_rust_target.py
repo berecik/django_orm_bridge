@@ -710,11 +710,13 @@ def test_expression_members_are_described(rendered):
     block = text.split("const EXPRESSIONS")[1].split("fn pk")[0]
     assert re.findall(r'ExpressionMeta::new\(\s*"(\w+)",\s*django_orm_bridge::FieldKind::(\w+(?: \{[^}]*\})?),'
                       r'\s*(\w+),?\s*\)', block) == [
-        ("product_count", "Int { bits: 64 }", "false"), ("cheap_count", "Int { bits: 64 }", "false")]
+        ("product_count", "Int { bits: 64 }", "false"), ("cheap_count", "Int { bits: 64 }", "false"),
+        ("top_price", "Int { bits: 64 }", "true")]
     # and their typed handles
     assert ('pub mod expressions {\n    use django_orm_bridge::Expression;\n\n    use super::Model;\n\n'
             '    pub const PRODUCT_COUNT: Expression<Model, i64> = Expression::new("product_count");\n'
-            '    pub const CHEAP_COUNT: Expression<Model, i64> = Expression::new("cheap_count");\n}') in text
+            '    pub const CHEAP_COUNT: Expression<Model, i64> = Expression::new("cheap_count");\n'
+            '    pub const TOP_PRICE: Expression<Model, Option<i64>> = Expression::new("top_price");\n}') in text
     assert "pub mod expressions" not in rendered["src/generated/shop/product.rs"]
     assert ("    const EXPRESSIONS: &'static [django_orm_bridge::ExpressionMeta] = &[];\n"
             in rendered["src/generated/shop/product.rs"])

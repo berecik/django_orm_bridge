@@ -41,6 +41,11 @@ PRODUCTS = [
 PLACES = [("Kraków", 19.9450, 50.0647), ("Gdańsk", 18.6466, 54.3520), ("Berlin", 13.4050, 52.5200)]
 
 
+# ẞ (no simple lower/upper pair with ß), İ (whose lower case is two code points in Rust), dotless
+# ı, a final sigma, the Kelvin sign; then %, _ and \ in a value
+CASE_SLUGS = ["ẞ", "İstanbul", "ı", "ΟΔΟΣ", "\u212a", "50%_off\\x", "50 off"]
+
+
 def load():
     shops = [Shop.objects.create(**values) for values in SHOPS]
     for i, (title, price) in enumerate(PRODUCTS):
@@ -63,6 +68,10 @@ def load():
     drinks = Category.objects.create(slug="drinks")
     food = Category.objects.create(slug="food", parent=drinks)
     Category.objects.create(slug="empty")
+    # case-insensitive lookups as PostgreSQL upper-cases (tests/e2e/queries.py), and LIKE's
+    # wildcards and escape taken literally
+    for slug in CASE_SLUGS:
+        Category.objects.create(slug=slug)
     shops[0].categories.add(drinks, food)
     shops[1].categories.add(food)
     for title, x, y in PLACES:

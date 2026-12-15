@@ -449,12 +449,18 @@ def _generated_model(entity: _Entity, relations: _Relations, pointing: list, cus
         "plain": plain,
         "comments": comments,
         "relation_enum": relation_enum,
-        "seaorm": [seaorm_only(item) for item in impls + expressions + writes.items(entity, pointing)],
+        "seaorm": [seaorm_only(item) for item in impls + expressions + writes.items(entity, pointing)
+                   + [interface.seaorm_model(entity, _pk_type(entity))]],
         "custom": custom,
         # the Rust fields keep the Django names, which the shared members' code uses; the lint
         # fires on the derive's copies of the field too, so only the module can silence it
         "allow": "#![allow(non_snake_case)]" if any(_not_snake(f["name"]) for f in entity.desc["fields"]) else "",
     })
+
+
+def _pk_type(entity: _Entity) -> str:
+    pk = next(f for f in entity.desc["fields"] if f["name"] == entity.desc["pk"])
+    return types.entry({**pk, "model": entity.label}).rust
 
 
 def _mod(modules) -> str:

@@ -186,6 +186,9 @@ def apply_write_defaults(entity) -> str:
             unset.append((name, value))
         elif default["kind"] == "opaque":
             comments.append(f"// default {_shown(default)} has no Rust value: set this column yourself ({f['name']})")
+        elif default["kind"] == "none" and types.field_kind({**f, "model": entity.label}).endswith("::File"):
+            # Django stores a FileField without a file as "" (its FieldFile's empty name), even a nullable one
+            unset.append((name, _optional(f, "String::new()")))
         elif default["kind"] == "callable":
             fits, value = _CALLABLES.get(default["path"], (None, None))
             if fits != rust:
@@ -368,9 +371,16 @@ def delete(entity, pointing: list) -> list[str]:
         "/// The number of rows deleted in total; 0 when there is no row `pk`.\n"
         f"pub async fn delete_cascade<C: sea_orm::TransactionTrait>(db: &C, pk: {pk_type}) -> "
         f"Result<u64, {bridge}::BridgeError> {{\n"
+        "    delete_cascade_many(db, vec![pk]).await\n}"
+    )
+    cascade_many = (
+        "/// Deletes the rows `pks` as Django's `QuerySet.delete()` does: one collector over all of them\n"
+        "/// (a `RESTRICT` is lifted when the restricting row goes in the same delete), in one transaction.\n"
+        f"pub async fn delete_cascade_many<C: sea_orm::TransactionTrait>(db: &C, pks: Vec<{pk_type}>) -> "
+        f"Result<u64, {bridge}::BridgeError> {{\n"
         "    let txn = db.begin().await?;\n"
         f"    let mut state = {bridge}::Deletion::default();\n"
-        "    collect(&txn, vec![pk], &mut state).await?;\n"
+        "    collect(&txn, pks, &mut state).await?;\n"
         "    let deleted = state.finish(&txn).await?;\n    txn.commit().await?;\n    Ok(deleted)\n}"
     )
     collect = (
@@ -386,7 +396,7 @@ def delete(entity, pointing: list) -> list[str]:
         f"async fn collect_unvisited(\n    {reads}: &sea_orm::DatabaseTransaction,\n    pks: Vec<{pk_type}>,\n"
         f"    state: &mut {bridge}::Deletion,\n) -> Result<(), {bridge}::BridgeError> {{\n{inner}\n}}"
     )
-    return [cascade, collect, unvisited]
+    return [cascade, cascade_many, collect, unvisited]
 
 
 def items(entity, pointing: list) -> list[str]:

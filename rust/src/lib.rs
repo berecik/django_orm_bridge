@@ -21,6 +21,8 @@ mod serde_temporal;
 pub mod settings;
 mod store;
 mod store_memory;
+#[cfg(feature = "seaorm")]
+mod store_seaorm;
 pub mod types;
 #[cfg(feature = "seaorm")]
 mod write;
@@ -44,5 +46,7 @@ pub use schema::ensure_schema;
 pub use serde_temporal::{datetime_text, serde_datetime, serde_time};
 pub use store::{MaybeSend, MaybeSync, Store, StoreError};
 pub use store_memory::MemoryStore;
+#[cfg(feature = "seaorm")]
+pub use store_seaorm::{SeaOrmModel, SeaOrmOps, SeaOrmStore, db_error};
 #[cfg(feature = "seaorm")]
 pub use write::{CollectFuture, Deletion, WriteFuture, now, time_now, today, uuid4};

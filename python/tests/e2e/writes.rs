@@ -131,7 +131,9 @@ async fn constant_defaults_are_what_django_writes() -> TestResult {
     let rust = place::ActiveModel { title: Set("rust defaults".into()), ..Default::default() }.insert(&db).await?;
     assert_eq!(rust.location, Geometry::point(0.0, 0.0, 4326)); // the real model's default
     assert_eq!(rust.location, django.location);
-    assert_eq!((rust.r#type, rust.image_file), (None, None));
+    // Django stores a FileField without a file as "", nullable or not
+    assert_eq!((&rust.r#type, rust.image_file.as_deref()), (&None, Some("")));
+    assert_eq!(rust.image_file, django.image_file);
     assert!(rust.created_date > django.created_date);
     Ok(())
 }

@@ -17,35 +17,74 @@
 //! # What every store must implement
 //!
 //! A store (SQL, in memory, remote) gives the rows of a query with these semantics; tests compare
-//! the stores with Django on the same rows.
+//! the stores with Django on the same rows (`python/tests/e2e/queries.py`).
 //!
-//! - **None.** A lookup on a NULL column is false (`isnull` aside); `Not(lookup)` on a NULL column
-//!   is true: Django's two-valued result (`exclude(price__gt=5)` keeps the rows without a price).
-//! - **`in`.** `in []` matches nothing; `Not(in [])` matches every row.
-//! - **Text.** The case-insensitive lookups compare by Unicode lower-casing.
-//!   `contains`/`startswith`/`endswith` match literally: `%` and `_` are no wildcards. Ordering
-//!   text and `gt`/`lt` on text follow the store's collation: a SQL store the database's, the
-//!   in-memory store Unicode code point order. **These can differ** (accents, case), so a query
-//!   that orders or compares text gives the same rows everywhere only where both orders agree.
-//! - **Values.** Datetimes compare as instants whatever their offset; decimals numerically.
+//! - **None, fields.** A lookup on a NULL column is false (`isnull` aside); `Not(lookup)` on a
+//!   NULL column is true: Django's two-valued result for fields (`exclude(price__gt=5)` keeps the
+//!   rows without a price; SQL: `NOT (<lookup> AND col IS NOT NULL)`).
+//! - **None, `@expression` members.** Three-valued, as Django leaves annotations: a lookup on a
+//!   NULL member is unknown, `Not(unknown)` is unknown, `And`/`Or` follow SQL's logic, and a row
+//!   whose condition is unknown is not returned (`exclude(member=x)` drops the rows where the
+//!   member is NULL).
+//! - **`in`.** `in []` matches nothing; `Not(in [])` matches every row; a `null` in the list is
+//!   dropped (as Django drops `None`).
+//! - **Text.** The case-insensitive lookups compare as Django does on PostgreSQL, `UPPER(a)` with
+//!   `UPPER(b)`: each code point by Unicode's *simple* upper-case mapping (a code point whose
+//!   upper case is not one code point stays as it is; no context: a final sigma is a sigma). A SQL
+//!   store uses the database's `UPPER`, which follows its locale: with a libc collation
+//!   (`en_US.utf8`) that is the simple mapping; with an ICU collation `upper('ß')` is `SS` and
+//!   the stores differ. `contains`/`startswith`/`endswith` match literally: `%`, `_` and `\` are
+//!   no wildcards. Ordering text and `gt`/`lt` on text follow the store's collation: a SQL store
+//!   the database's, the in-memory store code point order. **These can differ** (accents, case),
+//!   so a query that orders or compares text gives the same rows everywhere only where both
+//!   orders agree.
+//! - **Values.** Datetimes compare as instants whatever their offset; decimals numerically, and a
+//!   decimal value is never rounded to the field's scale (`price="0.001"` does not match `0.00`);
+//!   a JSON field's `exact` compares numbers numerically (`1` equals `1.0`), as `jsonb` does.
 //! - **Ordering.** NULLs come last ascending and first descending, as PostgreSQL orders them. The
-//!   keys are the query's, else the model's `Meta.ordering` ([`Query::effective_order`]); rows
-//!   equal on every key come in no defined order.
-//! - **Relations.** A relation step ([`Cond::Via`]) is existential: a row is returned once
-//!   however many related rows match, so `distinct()` never changes the result of a `via` filter
-//!   (a Django queryset across a multi-valued relation repeats the row per match unless it is
-//!   `distinct()`: the stores answer as its `distinct()` form).
-//!   Two `via`s in one condition may be met by different related rows: that is Django's
-//!   `filter(rel__a).filter(rel__b)`, not `filter(rel__a, rel__b)` across a multi-valued relation;
-//!   for one related row to meet both, put them in one `via`. `Not(via(c))` is "no related row
-//!   meets c", Django's `exclude(rel__c)`.
+//!   keys are the query's, else the model's `Meta.ordering` ([`Query::effective_order`]); every
+//!   store then orders by the primary key as the last key, so rows equal on every key, and the
+//!   slice of an unordered query, come in the same order in every store and on every run.
+//!   `get`, `count` and `exists` of an unsliced query do not order at all (Django clears the
+//!   ordering there), so a `Meta.ordering` that is not carried does not stop them.
+//! - **Relations.** A relation step ([`Cond::Via`]) is existential: "some related row meets the
+//!   condition"; a row is returned once however many related rows match, so `distinct()` never
+//!   changes the result of a `via` filter, and **`count()` across a multi-valued relation is
+//!   Django's `distinct().count()`**, not its plain `count()` (which counts a row once per
+//!   matching related row). A row with no related row (or a NULL forward key) meets no `via`.
+//!   [`Cond::All`] is the condition every row meets: `via(rel, All)` "has a related row",
+//!   `Not(via(rel, All))` "has none".
 //! - **Geography.** `dwithin`, `distance_lte` and `distance_to` take a point in SRID 4326 and
-//!   **metres**, the geodesic distance on WGS84; `validate` allows them only on a geography field
-//!   or a geometry field in SRID 4326 (a projected field is an error). A SQL store computes on the
-//!   spheroid, the in-memory store on a sphere of radius 6371008.8 m: near a threshold the two
-//!   can differ by up to about 0.5 %.
+//!   **metres**; `validate` allows them only on a geography field or a geometry field in SRID 4326
+//!   (a projected field is an error). On a `geography` column the distance is on the WGS84
+//!   spheroid (PostGIS geography); on a geometry column in SRID 4326 on a sphere of radius
+//!   6371008.8 m (PostGIS `ST_DistanceSphere`, what Django's distance lookups use there).
+//!   `dwithin` in metres on a geometry column in SRID 4326 is an extension: Django refuses it. The
+//!   in-memory store computes on the sphere for both, so on a geography column it can differ from
+//!   a SQL store by up to about 0.5 % near a threshold.
 //! - **Checks.** A store calls [`Query::check`] before it runs a typed query (a non-finite float,
 //!   say, is refused there) and [`RawQuery::validate`] on a query read from JSON.
+//!
+//! # From Django's lookups across a relation (for the translator)
+//!
+//! Django joins a relation (a LEFT JOIN where a missing row may match) and splits negated lookups
+//! across a multi-valued relation into subqueries. As conditions:
+//!
+//! | Django | condition |
+//! |---|---|
+//! | `filter(rel__f=v)` | `via(rel, f = v)` |
+//! | `filter(rel__a=x, rel__b=y)` (one call, multi-valued `rel`) | `via(rel, a = x & b = y)`: one related row meets both |
+//! | `filter(rel__a=x).filter(rel__b=y)` (two calls) | `via(rel, a = x) & via(rel, b = y)` |
+//! | `filter(rel__f__isnull=True)` | `via(rel, f isnull) \| Not(via(rel, All))` (and, on a nullable forward key, the key column `isnull` — the same rows) |
+//! | `filter(rel__isnull=True)` | `Not(via(rel, All))`; on a forward key, the key column `isnull` |
+//! | `filter(rel__isnull=False)` | `via(rel, All)` |
+//! | `exclude(rel__f=v)` | `Not(via(rel, f = v))` |
+//! | `exclude(rel__a=x, rel__b=y)` (multi-valued `rel`) | `Not(via(rel, a = x) & via(rel, b = y))`, **not** `Not(via(rel, a = x & b = y))` |
+//!
+//! A Django queryset that filters across a multi-valued relation repeats a row per matching related
+//! row unless it is `distinct()`; the stores answer as its `distinct()` form. The translator of
+//! shared members must therefore refuse such a queryset unless it is `.distinct()` (or only
+//! `exists()` / `first()` is asked of it), so that a translated `count()` means the same.
 //!
 //! # The JSON form
 //!
@@ -226,6 +265,9 @@ pub enum Cond {
         relation: String,
         cond: Box<Cond>,
     },
+    /// Every row: `via(rel, All)` is "has a related row", `Not(via(rel, All))` "has none"
+    /// (`Rel::exists`, `Rel::is_empty`). In JSON the string `"all"`.
+    All,
     And(Vec<Cond>),
     Or(Vec<Cond>),
     Not(Box<Cond>),
@@ -428,6 +470,15 @@ fn canonical_cond(cond: Cond) -> Cond {
                 (Cond::And(inner), true) | (Cond::Or(inner), false) => flat.extend(inner),
                 (other, _) => flat.push(other),
             }
+        }
+        // an empty group stays, for `validate` to refuse
+        if and && !flat.is_empty() {
+            flat.retain(|c| *c != Cond::All);
+            if flat.is_empty() {
+                return Cond::All;
+            }
+        } else if !and && flat.contains(&Cond::All) {
+            return Cond::All;
         }
         if flat.len() == 1 {
             flat.pop().expect("one part")
@@ -693,6 +744,7 @@ impl Model<'_> {
                     cond: Box::new(cond),
                 }
             }
+            Cond::All => Cond::All,
             Cond::And(parts) if parts.is_empty() => return Err(QueryError::EmptyGroup("and")),
             Cond::Or(parts) if parts.is_empty() => return Err(QueryError::EmptyGroup("or")),
             Cond::And(parts) => Cond::And(self.check_all(parts, across)?),
@@ -792,9 +844,11 @@ fn check_lookup(
             Value::Bool(_) => Ok(value),
             other => Err(bad(&other, "true or false")),
         },
+        // Django drops None from an `in` list
         Op::In => match &value {
             Value::Array(items) => items
                 .iter()
+                .filter(|v| !v.is_null())
                 .map(one)
                 .collect::<Result<_, _>>()
                 .map(Value::Array),
@@ -858,10 +912,15 @@ fn canonical_value(kind: FieldKind, value: &Value) -> Option<Value> {
         K::Float => Value::from(value.as_f64().filter(|f| f.is_finite())?),
         K::Bool => Value::Bool(value.as_bool()?),
         K::Text | K::File => Value::String(text?.to_owned()),
-        K::Decimal { scale } => Value::String(crate::serde_decimal::decimal_text(
-            &text?.parse::<Decimal>().ok()?,
-            scale,
-        )),
+        // never rounded: a value with more places than the field's scale keeps them (Django
+        // compares the value as given)
+        K::Decimal { scale } => {
+            let number = text?.parse::<Decimal>().ok()?;
+            Value::String(crate::serde_decimal::decimal_text(
+                &number,
+                scale.max(number.normalize().scale()),
+            ))
+        }
         K::DateTime => {
             let DateTimeText(moment) = serde_json::from_value(value.clone()).ok()?;
             let utc = moment.with_timezone(&chrono::FixedOffset::east_opt(0).expect("UTC"));
@@ -1334,9 +1393,10 @@ impl LookupValue for Decimal {
     /// At the field's scale, as the model writes it.
     fn to_value(&self, kind: FieldKind) -> Value {
         match kind {
-            FieldKind::Decimal { scale } => {
-                Value::String(crate::serde_decimal::decimal_text(self, scale))
-            }
+            FieldKind::Decimal { scale } => Value::String(crate::serde_decimal::decimal_text(
+                self,
+                scale.max(self.normalize().scale()),
+            )),
             _ => Value::String(self.to_string()),
         }
     }
@@ -1597,5 +1657,21 @@ impl<M, Target> Rel<M, Target> {
             relation: self.name.to_owned(),
             cond: Box::new(q.cond),
         })
+    }
+
+    /// The row has a related row: `via(rel, All)` (Django's `rel__isnull=False`, distinct).
+    pub fn exists(&self) -> Q<M, Joined> {
+        Q::new(Cond::Via {
+            relation: self.name.to_owned(),
+            cond: Box::new(Cond::All),
+        })
+    }
+
+    /// The row has no related row: `Not(via(rel, All))` (Django's `rel__isnull=True`).
+    pub fn is_empty(&self) -> Q<M, Joined> {
+        Q::new(Cond::Not(Box::new(Cond::Via {
+            relation: self.name.to_owned(),
+            cond: Box::new(Cond::All),
+        })))
     }
 }

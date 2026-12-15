@@ -290,7 +290,7 @@ only and gives its metadata with `.meta()`; queries are built from them.
 ### Queries
 
 `django_orm_bridge::Query<M>` is a Django queryset as data: a condition, an ordering, a slice,
-`distinct` and `none()`. Nothing runs it yet (the stores come next); it is plain, so it builds for
+`distinct` and `none()`. A store runs it (see "Stores"); it is plain, so it builds for
 WebAssembly. It is built from the field handles:
 
 ```rust
@@ -315,6 +315,7 @@ let q = Query::<shop::Model>::all()
 | `dwithin(point, metres)`, `distance_lte(point, metres)` | geometry fields | `f__dwithin=(p, D(m=..))` |
 | `asc()`, `desc()`, `distance_to(point).asc()` | fields, geometry fields | `order_by("f")`, `"-f"`, `Distance("f", p)` |
 | `REL.via(cond)` | a relation handle, `cond` on the related model's own fields | `rel__f__...` |
+| `REL.exists()`, `REL.is_empty()` | a relation handle | `rel__isnull=False` (distinct), `rel__isnull=True` |
 | `a & b`, `a \| b`, `!a` | conditions | `Q(a) & Q(b)`, `\|`, `~` |
 
 The `@expression` members have typed handles too, in the module `expressions` next to `fields`
@@ -324,8 +325,9 @@ them `| None`) has none.
 
 A builder takes exactly the field's own value type (`&str` too for text; nothing else converts, so
 `STOCK.exact(true)` does not compile and an integer literal takes the field's width), and
-writes it in the JSON form of the field, as the model writes it (a decimal at the field's scale, a
-datetime with its offset); a nullable field's lookups take the inner type, and None is asked with
+writes it in the JSON form of the field, as the model writes it (a decimal at the field's scale
+or with its own places when it has more: a lookup value is never rounded; a datetime with its
+offset); a nullable field's lookups take the inner type, and None is asked with
 `isnull(true)` (Django turns `f=None` into that; here `exact(None)` does not compile, and a JSON
 field's `exact(Value::Null)` gives `isnull(true)`). A condition fits
 only a query of its own model, a text lookup only a text field, and a condition across a relation
@@ -343,19 +345,50 @@ slices compose (`[5:][:3]` is offset 5, limit 3; an empty slice makes the query 
 Django's message.
 
 **Geography.** `dwithin`, `distance_lte` and `distance_to` take a point in SRID 4326 and metres,
-the geodesic distance on WGS84, and apply only to a geography field or a geometry field in SRID
-4326 (on a projected field they are an error). A SQL store computes on the spheroid, the
-in-memory store on a sphere: near a threshold the two can differ by up to about 0.5 %.
+and apply only to a geography field or a geometry field in SRID 4326 (on a projected field they
+are an error). On a `geography` column the distance is on the WGS84 spheroid (PostGIS geography);
+on a geometry column in SRID 4326 on a sphere of radius 6371008.8 m (`ST_DistanceSphere`, which
+Django's distance lookups use there). `dwithin` in metres on a geometry column is an extension:
+Django refuses it. The in-memory store computes on the sphere for both: on a geography column it
+can differ from the SQL store by up to about 0.5 % near a threshold.
 
 **What a store implements** (the full contract is the documentation of `django_orm_bridge::query`):
-a lookup on NULL is false and its negation true (Django's two-valued `exclude`); `in []` matches
-nothing; case-insensitive lookups lower-case by Unicode; `contains`/`startswith`/`endswith` take
-`%` and `_` literally; datetimes compare as instants, decimals as numbers; NULLs come last
-ascending and first descending; a `via` is existential (a row comes once, `distinct()` changes
-nothing). Text ordering and `gt`/`lt` on text follow the store's collation (the database's, or
-code point order in memory), **which can differ**. A store calls `query.check()` before it runs a
-typed query: a value no builder should give (a non-finite float, a point in another SRID) is
-refused there.
+a lookup on a NULL field is false and its negation true (Django's two-valued `exclude`), while a
+lookup on a NULL `@expression` member is unknown, through `not`/`and`/`or` as in SQL (Django leaves
+annotations three-valued, so `exclude(member=x)` drops the rows where it is NULL); `in []`
+matches nothing and a `null` in an `in` list is dropped; the case-insensitive lookups compare as
+Django does on PostgreSQL, `UPPER(a)` with `UPPER(b)`, by Unicode's simple per-code-point upper
+case (a SQL store by the database's locale: with an ICU collation `upper('ß')` is `SS`, and the
+stores differ); `contains`/`startswith`/`endswith` take `%`, `_` and `\` literally; datetimes
+compare as instants, decimals as numbers (never rounded to the field's scale), a JSON field's
+`exact` as `jsonb` does (`1` equals `1.0`); NULLs come last ascending and first descending, and
+every store orders by the primary key last, so ties and an unordered slice come in one order;
+`get`, `count` and `exists` of an unsliced query do not order (as Django), so a `Meta.ordering`
+that is not carried does not stop them. A `via` is existential: a row comes once, `distinct()`
+changes nothing, and **`count()` across a multi-valued relation is Django's
+`distinct().count()`**; a row with no related row meets no `via`. Text ordering and `gt`/`lt` on
+text follow the store's collation (the database's, or code point order in memory), **which can
+differ**. A store calls `query.check()` before it runs a typed query: a value no builder should
+give (a non-finite float, a point in another SRID) is refused there.
+
+**Django's lookups across a relation, as conditions** (Django joins with a LEFT JOIN, where a
+missing related row can match, and splits a negated lookup across a multi-valued relation into
+subqueries; checked against Django by the end-to-end test):
+
+| Django | Condition |
+|---|---|
+| `filter(rel__f=v)` | `REL.via(F.exact(v))` |
+| `filter(rel__a=x, rel__b=y)`, one call, multi-valued `rel` | `REL.via(A.exact(x) & B.exact(y))`: one related row meets both |
+| `filter(rel__a=x).filter(rel__b=y)` | `REL.via(A.exact(x)) & REL.via(B.exact(y))` |
+| `filter(rel__f__isnull=True)` | `REL.via(F.isnull(true)) \| REL.is_empty()` |
+| `filter(rel__isnull=True)` | `REL.is_empty()` (a forward key: also its column `isnull(true)`) |
+| `filter(rel__isnull=False)` | `REL.exists()` |
+| `exclude(rel__f=v)` | `!REL.via(F.exact(v))` |
+| `exclude(rel__a=x, rel__b=y)`, multi-valued `rel` | `!(REL.via(A.exact(x)) & REL.via(B.exact(y)))`, not `!REL.via(A & B)` |
+
+A Django queryset across a multi-valued relation repeats a row per matching related row unless it
+is `distinct()`; the stores answer as its `distinct()` form, so code translated from Django should
+be `.distinct()` there (the translator of shared members will refuse it otherwise).
 
 **`Meta.ordering`** is carried as `BridgeModel::ORDERING` when it names the model's own plain fields
 (`["maybe", "-value"]`); otherwise (a relation path, a relation, an expression, `"?"`) it is
@@ -372,7 +405,9 @@ not apply to a field's kind, or the value that is not of the field's kind
 value out of an integer's width; deserialising a `Query<M>` validates it. `validate` and
 `canonical()` give the canonical form a cache key is made from: an empty query is just
 `{"empty": true}`, groups of one and double negations are folded, nested groups flattened, values
-written one way per kind (a datetime at UTC, a decimal at the field's scale, a float as a float).
+written one way per kind (a datetime at UTC, a decimal at the field's scale or its own when it has
+more places, a float as a float; a `null` in an `in` list dropped). `{"via": {"relation": ..., "cond":
+"all"}}` is `REL.exists()`.
 The order of an `and`'s operands, and equivalent conditions written differently, are not
 normalised. A condition or an ordering may name an `@expression` member
 (`{"member": {"name": "product_count", "op": "gt", "value": 0}}`), described by the model's
@@ -391,7 +426,7 @@ in WebAssembly and offline:
 use models::shop::{product, shop::{self, ShopLike}};
 use django_orm_bridge::MemoryStore;
 
-let store = MemoryStore::new(models::registry());
+let store = MemoryStore::new(models::registry());   // or SeaOrmStore::new(db) with the feature seaorm
 let cheap = shop::Model::objects(&store)
     .filter(shop::fields::PRODUCTS.via(product::fields::PRICE_CENTS.lt(500)))
     .order_by([shop::fields::NAME.asc()])
@@ -409,32 +444,45 @@ let made = product::Model::objects(&store)
   `order_by`, `reverse`, `distinct`, `slice`, `none`) chain as Django's; what Django refuses (a
   filter on a sliced queryset) is kept and returned by the evaluating call: `to_vec`, `count`,
   `exists`, `get(q)` (`one()` without a condition), `first`, `last`, `values_list(field)`, and the
-  writes `create(new)`, `update(changes)` (row by row, not one statement) and `delete()`.
+  writes `create(new)`, `update(changes)` and `delete()`. A queryset's `update` and `delete` are
+  refused on a slice, with Django's messages; `update` sets no `auto_now` field (Django's
+  `QuerySet.update()` does not; `model.save()` does), and `delete` collects every row in one
+  collector, as Django's `QuerySet.delete()` (a `RESTRICT` is lifted when the restricting row goes
+  in the same delete). `count()` across a multi-valued relation counts each row once.
   `get` fails with `StoreError::DoesNotExist` or `MultipleObjectsReturned { at_least: 2 }` (it asks
   for two rows). `first()` and `last()` follow Django: the queryset's order (its own or
   `Meta.ordering`), else the key; `last()` reverses an ordered queryset.
 - **Relations** are methods of the interface `<Model>Like`, with default bodies built from the
   field accessors, so every implementation of the interface has them: a forward or reverse
   one-to-one relation is a future of the related row (`Option` when the key is nullable;
-  `DoesNotExist` when it points to nothing), a reverse or many-to-many relation a `QuerySet`. A
+  `DoesNotExist` when it points to nothing; read with the store's `get` when the key points to the
+  target's primary key), a reverse or many-to-many relation a `QuerySet`. A
   many-to-many relation whose other side has no name for it (`related_name="+"`) gives a queryset
   that fails with `StoreError::Refused` when evaluated. Their names follow the accessor rule above.
 - `model.save(&store)` writes the whole row (inserting it when its key is new),
   `model.delete(&store)` deletes as Django does (`on_delete`, from `RelationMeta`), and
   `model.refresh_from_db(&store)` reads it again. With the `seaorm` feature these inherent methods
   shadow SeaORM's `ModelTrait::delete` on `Model`: call that one as `ModelTrait::delete(model, &db)`.
+  A bare `DatabaseConnection` is no store (`SeaOrmStore` wraps it), so `model.delete(&db)` does not
+  compile rather than delete with the other semantics. They are inherent methods of `Model`: a
+  shared member written against `<Model>Like` cannot call them yet.
 - `New` (to insert): the fields without a default plain, the others `Option` (None: not given).
   `Changes` (to update): every field `Option` (None: unchanged), a nullable one `Option<Option<T>>`
   (`Some(None)`: set NULL); `Changes::default()` changes nothing. Both serialise in the JSON form of
   the model, leaving out what is not given.
-- `StoreError`: `DoesNotExist`, `MultipleObjectsReturned`, `Backend`, `Refused` (a protected row,
-  a write the store cannot apply, a `Meta.ordering` not carried), `NotCached` (an `@expression`
-  value the store does not hold), `Query` (a query that does not fit the model).
+- `StoreError`: `DoesNotExist`, `MultipleObjectsReturned`, `Backend`, `Conflict` (a unique
+  constraint, the key included: a conflict, not a failure), `ForeignKey` (a key pointing to no
+  row; with Django's deferred keys, at commit), `Refused` (a protected row, a write the store
+  cannot apply), `NotCached` (an `@expression` value the store does not hold), `Query` (a query
+  that does not fit the model, a `Meta.ordering` not carried, what Django refuses on a slice).
 
 ### Stores
 
 `django_orm_bridge::Store` is the trait every store implements: `get`, `list`, `count`, `insert`,
-`update`, `save`, `delete` and `expression_values`, each generic over the model. They return
+`update`, `save`, `delete` and `expression_values`, each generic over the model, and the bulk
+`update_where(query, changes)` and `delete_where(query)`, whose default bodies go row by row
+through the others (so a store need not write them; the SQL store makes them one statement and one
+transaction). They return
 futures that are `Send` except on `wasm32` (`MaybeSend`), so code generic over `S: Store` can be
 spawned on a multi-threaded Tokio runtime and still builds for the browser; an implementation
 writes them as `async fn`. A store implements the query contract of `django_orm_bridge::query`
@@ -444,7 +492,11 @@ writes them as `async fn`. A store implements the query contract of `django_orm_
 and evaluates every query in plain Rust: lookups, `and`/`or`/`not`, relation steps through the
 registry's metadata (forward, reverse, many-to-many through the through table's rows), ordering
 with NULLs as PostgreSQL places them, slices, and distances on a sphere of radius 6371008.8 m
-(between points; other geometries are refused). Text orders by code point. `MemoryStore::new(
+(between points; other geometries are refused). Rows are indexed by primary key (compared by kind:
+`"9.5"` and `"9.50"` are one key), a relation step is a hash set of related keys built once per
+query, and a cascading delete walks a work list: loading 20 000 rows takes about 10 ms and a
+relation step over 20 000 × 20 000 rows about 7 ms in a release build, and a chain of 100 000
+cascades needs no deep stack. Text orders by code point. `MemoryStore::new(
 models::registry())` takes the generated crate's metadata by label; `load`, `load_json` and
 `load_parity_rows` (the output of `parity --rows`) fill it, `load_expression_values` holds the
 values of `@expression` members, which a filter or an order by a member reads (a row without
@@ -453,8 +505,44 @@ nullable, an integer key is the largest one plus 1, anything else missing is ref
 store applies Django's defaults). `delete` follows `on_delete`: CASCADE, PROTECT (refused even when
 the same delete would remove the protecting row), RESTRICT (refused unless that row goes too),
 SET_NULL, SET_DEFAULT (with a constant default), DO_NOTHING; the database-level forms likewise.
-The end-to-end test runs a list of Django querysets on the example apps against it and compares
-the pks and their order (`tests/e2e/queries.py`).
+The end-to-end test runs a list of Django querysets on the example apps against it and against the
+SQL store, and compares what Django answered: the pks and their order, `count`, `exists`,
+`first`, `last`, `get` and its errors, `values_list` and the number of rows a `delete` removes
+(`tests/e2e/queries.py`).
+
+`SeaOrmStore` (feature `seaorm`) is the store of a PostgreSQL database Django migrated, through
+SeaORM: `SeaOrmStore::new(db)` wraps a `DatabaseConnection` (`connection()` lends it back for
+SeaORM code, `into_inner()` returns it), or a `DatabaseTransaction` for writes that must be
+atomic:
+
+```rust
+let store = SeaOrmStore::new(Database::connect(url).await?);
+let tx = store.begin().await?;                         // SeaOrmStore<DatabaseTransaction>
+let shop = shop::Model::objects(&tx).create(new_shop).await?;
+product::Model::objects(&tx).create(product::New { shop_id: shop.id, ..new_product }).await?;
+tx.commit().await?;                                    // or rollback(), or drop it: nothing is written
+```
+
+A query becomes one `SELECT` on the model's entity, every value a bound parameter, names taken from
+the generated metadata only. A relation step is an `EXISTS (…)` subquery (never a join, so a row
+comes once; no `DISTINCT` is written), the case-insensitive lookups `UPPER(col) LIKE UPPER($1)
+ESCAPE '\'`, a negated field lookup `NOT (… AND col IS NOT NULL)` as Django writes `exclude`, the
+geographic ones `ST_DWithin` on a geography column and `ST_DistanceSphere` on a geometry one, an
+`@expression` member its generated SQL; `store.select_sql(query)` gives the statement. Writes go
+through the generated functions, so Django's defaults, `auto_now(_add)` and a `FileField`'s empty
+name hold on `create` and `save`; a queryset's `update` is one `UPDATE` (without `auto_now`, as
+Django), `delete` the generated `delete_cascade_many` (one collector, `PROTECT` refused with
+`StoreError::Refused`). Each write runs in a transaction of its own (a savepoint inside one). The
+store never creates or alters a table. A unique violation is `StoreError::Conflict`, a dangling
+key `StoreError::ForeignKey` (Django's keys are deferred: in a transaction, at its commit). Every
+generated model implements `SeaOrmModel` (its entity, `New`/`Changes` as active models, its
+write-time values, its members' SQL, its delete), which `BridgeModel::SEA_ORM` makes reachable from
+code that knows only `M: BridgeModel`.
+
+**Known limits** (for later versions): `MemoryStore` checks no foreign key on a write (the SQL
+store gets the database's error); stores read and write whole rows only (a remote store that hides
+a column has no partial form yet), and keys `MemoryStore` assigns offline (the largest plus one)
+will collide with keys the server assigns.
 
 ## Upgrading from 0.1
 

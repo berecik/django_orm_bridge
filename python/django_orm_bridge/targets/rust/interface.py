@@ -186,7 +186,8 @@ def _relation_meta(rel: dict, entities) -> str:
         _string(rel["name"]), f"{SUPPORT}::RelationKind::{rel['kind']}", _string(rel["target"]),
         f"<{entities[rel['target']].path}::Model as {SUPPORT}::BridgeModel>::FIELDS"], indent, "")
     lines = [head, _call(".on", [_string(rel[k]) for k in ("field", "column", "target_field", "target_column")],
-                         indent + "    ", "")]
+                         indent + "    ", ""),
+             f"{indent}    .target_table(<{entities[rel['target']].path}::Model as {SUPPORT}::BridgeModel>::TABLE)"]
     if "on_delete" in rel:
         lines.append(f"{indent}    .on_delete({_on_delete(rel)})")
     if rel["through"]:
@@ -303,7 +304,9 @@ def bridge_model(entity, entities) -> str:
         f"    const RELATIONS: &'static [{SUPPORT}::RelationMeta] = "
         f"{_slice([_relation_meta(r, entities) for r in relations(entity, entities)])};\n"
         f"    const EXPRESSIONS: &'static [{SUPPORT}::ExpressionMeta] = {_slice(expressions(entity))};\n"
-        f"    const ORDERING: {SUPPORT}::DefaultOrdering = {ordering(entity)};\n\n"
+        f"    const ORDERING: {SUPPORT}::DefaultOrdering = {ordering(entity)};\n"
+        "    #[cfg(feature = \"seaorm\")]\n"
+        f"    const SEA_ORM: Option<{SUPPORT}::SeaOrmOps<Self>> = Some({SUPPORT}::SeaOrmOps::of());\n\n"
         f"    fn pk(&self) -> {pk_type} {{\n        {pk_value}\n    }}\n}}"
     )
 
@@ -395,7 +398,13 @@ def relation_accessors(entity, entities) -> list[str]:
         kind = rel["kind"]
         if kind in ("ForeignKey", "OneToOne", "ReverseOneToOne"):
             nullable = kind != "ReverseOneToOne" and rel["nullable"]
-            get = f"{model}::objects(store).get({_field_handle(target, rel['target_field'])}.exact(key)).await"
+            if kind != "ReverseOneToOne" and rel["target_field"] == target.desc["pk"]:
+                # the target's key: the store's `get`, which needs no query (nor its Meta.ordering)
+                missing = (f"{SUPPORT}::StoreError::DoesNotExist {{ model: {_string(rel['target'])}.to_owned() }}")
+                get = (f"{SUPPORT}::Store::get::<{model}>(store, key.to_owned())\n                .await?\n"
+                       f"                .ok_or_else(|| {missing})")
+            else:
+                get = f"{model}::objects(store).get({_field_handle(target, rel['target_field'])}.exact(key)).await"
             if nullable:
                 body = (f"let key = self.{types.method_name(rel['field'], entity.label)}();\n"
                         f"        async move {{\n            match key {{\n                Some(key) => {get}.map(Some),\n"
@@ -457,6 +466,69 @@ def _serde_line(items: list[str]) -> str:
     return f"    #[serde({', '.join(items)})]\n" if items else ""
 
 
+def _new_required(entity, f: dict) -> bool:
+    """Whether `New` has the field plain (it has no default, is not null, not set by Django)."""
+    return not (f["null"] or f["default"]["kind"] != "none" or f["auto_now"] or f["auto_now_add"]
+                or types.is_generated_key(_field_desc(entity, f)))
+
+
+def seaorm_model(entity, pk_type: str) -> str:
+    """`impl SeaOrmModel for Model`: what `SeaOrmStore` needs (seaorm only)."""
+    set_, not_set = "sea_orm::ActiveValue::Set", "sea_orm::ActiveValue::NotSet"
+    new, changes = [], []
+    for f in entity.desc["fields"]:
+        rust = types.rust_name(f["name"], entity.label)
+        if _new_required(entity, f):
+            new.append(f"            {rust}: {set_}(new.{rust}),")
+        elif f["null"]:
+            new.append(f"            {rust}: new.{rust}.map_or({not_set}, |v| {set_}(Some(v))),")
+        else:
+            new.append(f"            {rust}: new.{rust}.map_or({not_set}, {set_}),")
+        changes.append(f"            {rust}: changes.{rust}.map_or({not_set}, {set_}),")
+    arms = [f"            {_string(m['name'])} => Some({types.rust_name(m['name'] + '_expr', entity.label)}()),"
+            for m in entity.desc["members"] if m["kind"] == "expression"]
+    if arms:
+        expression = "        match name {\n" + "\n".join(arms) + "\n            _ => None,\n        }"
+    else:
+        expression = "        let _ = name;\n        None"
+    lines = [
+        "/// What `SeaOrmStore` needs of the model: its entity, `New` and `Changes` as active models,",
+        "/// Django's write-time values, the SQL of its `@expression` members and its delete.",
+        f"impl {SUPPORT}::SeaOrmModel for Model {{",
+        "    type Entity = Entity;",
+        "    type ActiveModel = ActiveModel;",
+        "",
+        "    fn active_new(new: New) -> ActiveModel {",
+        "        ActiveModel {",
+        *new,
+        "        }",
+        "    }",
+        "",
+        "    fn active_changes(changes: Changes) -> ActiveModel {",
+        "        ActiveModel {",
+        *changes,
+        "        }",
+        "    }",
+        "",
+        "    fn write_defaults(model: &mut ActiveModel, insert: bool) {",
+        "        apply_write_defaults(model, insert);",
+        "    }",
+        "",
+        "    fn expression(name: &str) -> Option<sea_orm::sea_query::SimpleExpr> {",
+        expression,
+        "    }",
+        "",
+        "    fn delete_cascade(",
+        "        db: &sea_orm::DatabaseTransaction,",
+        f"        pks: Vec<{pk_type}>,",
+        f"    ) -> impl std::future::Future<Output = Result<u64, {SUPPORT}::BridgeError>> + Send {{",
+        "        delete_cascade_many(db, pks)",
+        "    }",
+        "}",
+    ]
+    return "\n".join(lines)
+
+
 def write_structs(entity) -> list[str]:
     """`New` and `Changes`, in the JSON form of the model, and the serde helpers of `Changes`'
     nullable fields."""
@@ -467,9 +539,7 @@ def write_structs(entity) -> list[str]:
         inner = types.entry(fd).rust
         optional = types.serde_attrs({**fd, "null": True}, rust)
         absent = ["default", 'skip_serializing_if = "Option::is_none"']
-        required = not (f["null"] or f["default"]["kind"] != "none" or f["auto_now"] or f["auto_now_add"]
-                        or types.is_generated_key(fd))
-        if required:
+        if _new_required(entity, f):
             new.append(_serde_line(types.serde_attrs(fd, rust)) + f"    pub {rust}: {inner},")
         else:
             new.append(_serde_line(absent + optional) + f"    pub {rust}: Option<{inner}>,")
