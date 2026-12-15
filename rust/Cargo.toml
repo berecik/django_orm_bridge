@@ -1,14 +1,23 @@
 [package]
 name = "django_orm_bridge"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.94"
 description = "Support crate of the Rust models django_orm_bridge generates from Django models: plain and serialisable, SeaORM entities with the feature seaorm"
 license = "MIT"
 repository = "https://github.com/berecik/django_orm_bridge"
+documentation = "https://docs.rs/django_orm_bridge"
+homepage = "https://github.com/berecik/django_orm_bridge/blob/main/docs/README.md"
 readme = "README.md"
 keywords = ["django", "seaorm", "orm", "codegen", "wasm"]
 categories = ["database", "web-programming", "wasm"]
+# The tests need a database Django migrated and the repository's fixtures: they stay in the repository.
+exclude = ["tests/"]
+
+[package.metadata.docs.rs]
+# Everything, the `seaorm` items marked as such (`doc(cfg)` under `--cfg docsrs`).
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = []
@@ -22,7 +31,7 @@ geo-types = "0.7.21"
 ipnetwork = "0.20.0"
 geozero = { version = "0.15.1", default-features = false, features = ["with-wkb", "with-wkt", "with-geo"] }
 rust_decimal = { version = "1", default-features = false, features = ["std", "serde"] }
-sea-orm = { version = "1.1.20", optional = true, default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-chrono", "with-json", "with-uuid", "with-ipnetwork"] }
+sea-orm = { version = "1.1.20", optional = true, default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-chrono", "with-json", "with-uuid", "with-ipnetwork", "postgres-array"] }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 serde_json = "1"
 thiserror = "2.0.21"
@@ -33,3 +42,4 @@ uuid = { version = "1.29.3", default-features = false, features = ["js"] }
 
 [dev-dependencies]
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }
+trybuild = "1.0.127"

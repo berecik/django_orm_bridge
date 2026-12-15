@@ -13,7 +13,7 @@ trailing zeros and datetimes off UTC.
 from django.contrib.gis.geos import Point, Polygon
 
 from tests.example.shapes.models import Account, Area, Base, Child, Defaults, Place, Reading, Token
-from tests.example.shop.models import Product, Shop
+from tests.example.shop.models import Category, Product, Shop
 
 SHOPS = [
     {"location": Point(21.0122, 52.2297, srid=4326), "logo": "logos/a b.png", "last_ip": "192.168.0.1",
@@ -36,6 +36,15 @@ PRODUCTS = [
     ("third", 333),
 ]
 
+# Kraków, Gdańsk and Berlin are about 252, 284 and 517 km from Warsaw: no threshold of the queries
+# lies within 0.5 % of a distance
+PLACES = [("Kraków", 19.9450, 50.0647), ("Gdańsk", 18.6466, 54.3520), ("Berlin", 13.4050, 52.5200)]
+
+
+# ẞ (no simple lower/upper pair with ß), İ (whose lower case is two code points in Rust), dotless
+# ı, a final sigma, the Kelvin sign; then %, _ and \ in a value
+CASE_SLUGS = ["ẞ", "İstanbul", "ı", "ΟΔΟΣ", "\u212a", "50%_off\\x", "50 off"]
+
 
 def load():
     shops = [Shop.objects.create(**values) for values in SHOPS]
@@ -55,3 +64,56 @@ def load():
     Token.objects.create(code="b")
     for value, maybe in READINGS:
         Reading.objects.create(value=value, maybe=maybe)
+    # for the queries (tests/e2e/queries.py): categories on shops, more places
+    drinks = Category.objects.create(slug="drinks")
+    food = Category.objects.create(slug="food", parent=drinks)
+    Category.objects.create(slug="empty")
+    # case-insensitive lookups as PostgreSQL upper-cases (tests/e2e/queries.py), and LIKE's
+    # wildcards and escape taken literally
+    for slug in CASE_SLUGS:
+        Category.objects.create(slug=slug)
+    shops[0].categories.add(drinks, food)
+    shops[1].categories.add(food)
+    for title, x, y in PLACES:
+        Place.objects.create(title=title, location=Point(x, y, srid=4326), type="city")
+    review_rows()
+    second_review_rows()
+
+
+def review_rows():
+    """Review 2: rows for SQL-translation probes (appended; models without shared members, so the
+    parity counts stay)."""
+    from tests.example.shapes.models import Club, Membership, Person
+    # ties and NULLs on a nullable ordering key; extreme 64-bit keys
+    for value, maybe in [(5.0, None), (5.0, 2.0), (1.0, 2.0), (7.0, 2.0), (2.0, None)]:
+        Reading.objects.create(value=value, maybe=maybe)
+    Reading.objects.create(id=9223372036854775807, value=11.0, maybe=9.0)
+    Reading.objects.create(id=-9223372036854775808, value=12.0, maybe=None)
+    Reading.objects.create(id=9223372036854775806, value=13.0, maybe=9.0)
+    # a self-referential chain and a slug ending in a backslash
+    a = Category.objects.create(slug="ra")
+    b = Category.objects.create(slug="rb", parent=a)
+    Category.objects.create(slug="rc", parent=b)
+    Category.objects.create(slug="ends\\")
+    Category.objects.create(slug="under_score")
+    # a symmetrical self-referential many-to-many and an explicit through model
+    ann, bo, cy = (Person.objects.create(name=n) for n in ("Ann", "Bo", "Cy"))
+    Person.objects.create(name="Lonely")
+    ann.friends.add(bo)
+    bo.friends.add(cy)
+    chess = Club.objects.create(name="Chess")
+    Club.objects.create(name="Go")
+    Membership.objects.create(person=ann, club=chess, role="chair")
+    Membership.objects.create(person=bo, club=chess, invited_by=ann)
+    # decimals with places
+    for price in ("12.34", "-0.01", "999999.99", "0.01"):
+        Defaults.objects.create(price=price)
+
+
+def second_review_rows():
+    """For the fix round: a staff account and a third token (booleans and UUIDs ordered), a 0.0
+    beside the -0.0 reading, a Greek letter with ypogegrammeni."""
+    Account.objects.create(username="cid", email="cid@example.com", is_staff=True)
+    Token.objects.create(code="c")
+    Reading.objects.create(value=0.0, maybe=None)
+    Category.objects.create(slug="ᾳ")

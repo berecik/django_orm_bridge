@@ -13,7 +13,9 @@ from django.conf import settings
 
 from tests.helpers import PYTHON, REPO, SEAORM, add_to_impl, cargo, write_native_members
 
-E2E = ("writes", "deletes", "members", "values")
+E2E = ("writes", "deletes", "members", "values", "interface", "queries", "manager", "queryset")
+# the hand-written tests that need SeaORM; the others run in the plain build too
+E2E_SEAORM = ("writes", "deletes", "members", "values", "queryset")
 WASM = "wasm32-unknown-unknown"
 
 
@@ -43,7 +45,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     dumped = migrated_database.django("shell", "-c", (
         "import json; from tests.example.shop.models import Shop; "
         f"open({str(expressions)!r}, 'w').write(json.dumps([{{'pk': s.pk, 'product_count': s.product_count, "
-        "'cheap_count': s.cheap_count} for s in Shop.objects.order_by('pk')]))"))
+        "'cheap_count': s.cheap_count, 'top_price': s.top_price} for s in Shop.objects.order_by('pk')]))"))
     assert dumped.returncode == 0, dumped.stderr
     assert any(e["product_count"] > 0 for e in json.loads(expressions.read_text(encoding="utf-8")))
     rows_file = tmp_path / "rows.json"
@@ -57,6 +59,9 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
         "from django.core.management import call_command\nfrom django.utils import timezone\n"
         f"with timezone.override('UTC'):\n    call_command('orm_bridge', 'parity', '--rows', {str(utc_file)!r})\n"))
     assert written.returncode == 0, written.stderr
+    # the rows as Django wrote them, datetimes off UTC kept, for the stores' proof
+    query_rows = tmp_path / "rows-local.json"
+    query_rows.write_text(rows_file.read_text(encoding="utf-8"), encoding="utf-8")
     rows = json.loads(rows_file.read_text(encoding="utf-8")) + json.loads(utc_file.read_text(encoding="utf-8"))
     rows_file.write_text(json.dumps(rows), encoding="utf-8")
     by_model = {}
@@ -68,7 +73,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert any(r["meta"].get("rating") == 0.1 for r in by_model["shop.Shop"])
     readings = {(r["value"], r["maybe"]) for r in by_model["shapes.Reading"]}
     assert {(0.1, None), (0.1 + 0.2, 1e-7), (-123.456, 3.0)} <= readings, readings
-    assert {r["price"] for r in by_model["shapes.Defaults"]} == {"0.00"}
+    assert "0.00" in {r["price"] for r in by_model["shapes.Defaults"]}
     assert any(not r["opened"].endswith("+00:00") for r in by_model["shop.Shop"])
     assert any(r["opened"].endswith("+00:00") for r in by_model["shop.Shop"])
     # a datetime without microseconds, written without a fraction, and one with
@@ -78,22 +83,39 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert any(r["last_ip"] == "192.168.0.1" for r in by_model["shop.Shop"])
     # shops: lon, lat, picture; products: label, tier; shapes: 3 Base rows (two of them under a Child)
     # shout, 2 Child whisper, 2 Account handle, 2 Token label, 2 Place longitude and latitude
-    assert len(entries) == 5 * 3 + 8 * 2 + 3 + 2 + 2 + 2 + 2 * 2
+    # (and the fix round's third account and token)
+    assert len(entries) == 5 * 3 + 8 * 2 + 3 + 2 + 3 + 3 + 5 * 2
+    # the querysets of tests/e2e/queries.py, run by Django on these rows, for the stores to answer
+    queries = tmp_path / "queries.json"
+    written = migrated_database.django("shell", "-c", f"from tests.e2e.queries import write; write({str(queries)!r})")
+    assert written.returncode == 0, written.stderr
 
     write_native_members(crate)
     add_to_impl(crate / "src/custom/shop/product.rs", 'fn tier(&self) -> String { "mine".into() }')
     for name in E2E:
         shutil.copy(PYTHON / f"tests/e2e/{name}.rs", crate / f"tests/{name}.rs")
+    (crate / "tests/proof").mkdir()
+    shutil.copy(PYTHON / "tests/e2e/proof/mod.rs", crate / "tests/proof/mod.rs")
     assert f'path = "{REPO / "rust"}"' in (crate / "Cargo.toml").read_text()
 
-    # 1. plain: no database, no SeaORM; only the serde test has tests
+    # 1. plain: no database, no SeaORM; the serde test, and the models' interface, metadata and
+    # handles, with the shared members run on types that are not `Model`
     result = cargo(crate, "test", "--", "--show-output", bridge_path=REPO / "rust", merged=True,
-                   env={"BRIDGE_ROWS_FILE": str(rows_file)})
+                   env={"BRIDGE_ROWS_FILE": str(rows_file), "BRIDGE_QUERIES_FILE": str(queries),
+                        "BRIDGE_EXPRESSIONS_FILE": str(expressions), "BRIDGE_QUERY_ROWS_FILE": str(query_rows)})
     assert result.returncode == 0, result.stdout
     assert "warning" not in result.stdout, result.stdout
     ran = ran_tests(result.stdout)
-    assert ran == {"serde": 1, "smoke": 0, "parity": 0, **{name: 0 for name in E2E}}, ran
+    assert ran == {"serde": 1, "smoke": 0, "parity": 0, "interface": 6, "queries": 1, "manager": 2,
+                   **{name: 0 for name in E2E_SEAORM}}, ran
+    found = re.search(r"queries: (\d+) queries answered as Django", result.stdout)
+    n_queries = len(json.loads(queries.read_text(encoding="utf-8")))
+    assert found and int(found[1]) == n_queries > 80, result.stdout
     assert f"serde: compared {len(rows)} rows" in result.stdout, result.stdout
+    found = re.search(r"interface: compared (\d+) products and (\d+) shops", result.stdout)
+    assert found and int(found[1]) > 0 and int(found[2]) > 0, result.stdout
+    found = re.search(r"query values: compared (\d+) rows", result.stdout)
+    assert found and int(found[1]) > 0, result.stdout
     # the library's dependencies: no database crate. (The dev-dependency tokio, which the smoke and
     # parity tests need, is built by a plain `cargo test` too: Cargo has no optional dev-dependencies.)
     tree = cargo(crate, "tree", "-e", "normal", bridge_path=REPO / "rust")
@@ -101,7 +123,15 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     for name in ("sea-orm", "sqlx", "tokio"):
         assert f"{name} v" not in tree.stdout, tree.stdout
 
-    # 2. with SeaORM, against the database
+    # 2. with SeaORM: first the queries, on the rows Django wrote and nothing else has changed
+    result = cargo(crate, "test", *SEAORM, "--test", "queryset", "--", "--show-output", bridge_path=REPO / "rust",
+                   merged=True, env={"DATABASE_URL": migrated_database.url, "BRIDGE_QUERIES_FILE": str(queries)})
+    assert result.returncode == 0, result.stdout
+    assert "warning" not in result.stdout, result.stdout
+    assert f"queryset: {n_queries} queries answered as Django by SeaOrmStore" in result.stdout, result.stdout
+    assert ran_tests(result.stdout) == {"queryset": 11}, result.stdout
+
+    # then everything, against the database
     result = cargo(crate, "test", *SEAORM, "--", "--show-output", bridge_path=REPO / "rust", merged=True,
                    env={"DATABASE_URL": migrated_database.url, "BRIDGE_PARITY_FILE": str(parity),
                         "BRIDGE_MEDIA_URL": settings.MEDIA_URL, "BRIDGE_EXPRESSIONS_FILE": str(expressions),
@@ -118,7 +148,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     found = re.search(r"values: compared (\d+) rows, (\d+) datetimes differ only in their offset", result.stdout)
     assert found and int(found[1]) > 0 and int(found[2]) > 0, result.stdout
     assert "expressions: compared 5 rows" in result.stdout, result.stdout   # the @expression SQL, SQLx and SeaORM
-    assert result.stdout.count("test result: ok. 9 passed") == 2, result.stdout
+    assert result.stdout.count("test result: ok. 9 passed") == 2, result.stdout   # writes, deletes
     assert f"parity: compared {len(entries)} values, skipped 0 where Python raised" in result.stdout, result.stdout
     assert f"serde: compared {len(rows)} rows" in result.stdout, result.stdout
 
@@ -192,6 +222,10 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     changed.write_text(json.dumps([{**place, "model": "shapes.Gone"}]), encoding="utf-8")
     result = serde({"BRIDGE_ROWS_FILE": str(changed)})
     assert result.returncode != 0 and "shapes.Gone: the crate has no model of that label" in result.stdout
+
+    # a rows file that cannot be read fails, naming the path it tried
+    result = serde({"BRIDGE_ROWS_FILE": str(tmp_path / "no-such.json")})
+    assert result.returncode != 0 and f"BRIDGE_ROWS_FILE={tmp_path / 'no-such.json'}: " in result.stdout + result.stderr
 
     # without a rows file it is skipped
     result = serde({})

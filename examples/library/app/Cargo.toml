@@ -1,0 +1,30 @@
+[package]
+name = "library_app"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+description = "The example library's models queried like Django: in memory without a database, and on PostgreSQL"
+
+[features]
+default = []
+# The PostgreSQL binary: the models as SeaORM entities, SeaOrmStore, and a Tokio runtime.
+postgres = ["library_models/seaorm", "django_orm_bridge/seaorm", "dep:sea-orm", "dep:tokio"]
+
+[dependencies]
+# The crate generated from the Django models (`../models_rs`).
+library_models = { path = "../models_rs" }
+# The support crate from this repository; a project of its own writes `django_orm_bridge = "0.3"`.
+django_orm_bridge = { path = "../../../rust" }
+serde_json = "1"
+# Runs the in-memory queries to completion without a runtime.
+pollster = "0.4"
+sea-orm = { version = "1.1.20", optional = true, default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls"] }
+tokio = { version = "1.54.2", optional = true, features = ["macros", "rt-multi-thread"] }
+
+[[bin]]
+name = "offline"
+
+[[bin]]
+name = "postgres"
+required-features = ["postgres"]

@@ -44,7 +44,7 @@ class Target:
 # Former names of targets, still accepted, and what the command says when one is used.
 _ALIASES = {"seaorm": "rust"}
 ALIAS_NOTICES = {
-    "seaorm": 'the target "seaorm" is now "rust" (SeaORM is its feature "seaorm"); this name goes away in 0.3',
+    "seaorm": 'the target "seaorm" is now "rust" (SeaORM is its feature "seaorm"); this name goes away in 0.4',
 }
 
 

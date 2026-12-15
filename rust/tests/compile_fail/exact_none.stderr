@@ -1,0 +1,22 @@
+error[E0277]: the trait bound `std::option::Option<_>: IntoValue<rust_decimal::decimal::Decimal>` is not satisfied
+ --> tests/compile_fail/exact_none.rs:8:34
+  |
+8 |     let _ = product::PRICE.exact(None);
+  |                            ----- ^^^^ the trait `IntoValue<rust_decimal::decimal::Decimal>` is not implemented for `std::option::Option<_>`
+  |                            |
+  |                            required by a bound introduced by this call
+  |
+help: the trait `IntoValue<std::string::String>` is implemented for `&str`
+ --> src/query.rs
+  |
+  | impl IntoValue<String> for &str {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `query::<impl django_orm_bridge::Field<M, T>>::exact`
+ --> src/query.rs
+  |
+  |             pub fn exact(&self, value: impl IntoValue<T::Value>) -> Q<M>
+  |                                             ^^^^^^^^^^^^^^^^^^^ required by this bound in `query::<impl Field<M, T>>::exact`
+...
+  | lookups!(Field, "field");
+  | ------------------------ in this macro invocation
+  = note: this error originates in the macro `lookups` (in Nightly builds, run with -Z macro-backtrace for more info)

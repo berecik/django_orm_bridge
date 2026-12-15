@@ -3,6 +3,8 @@
 
 stages:
   - test
+  - build
+  - publish
 
 variables:
   # The PostGIS service below. Not a real credential.
@@ -71,6 +73,30 @@ python_floor:
     - uv run --no-sync python -c 'import django, sys; print(sys.version, django.get_version())'
     - uv run --no-sync pytest -W error -m "not rust"
 
+end_to_end_floor:
+  # the Cargo tests (the generated crates and their proof against Django, the example) on the
+  # oldest supported Python and Django, with the newest Rust
+  extends: .python
+  image: ghcr.io/astral-sh/uv:0.13.8-python3.13-trixie-slim
+  cache:
+    - *uv_cache
+    - key:
+        prefix: cargo-generated-floor
+        files:
+          - rust/Cargo.lock
+      paths:
+        - .cache/cargo
+        - .cache/rustup
+        - target/generated
+  script:
+    - apt-get install -y -qq --no-install-recommends curl ca-certificates gcc libc6-dev
+    - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --component clippy --target wasm32-unknown-unknown --default-toolchain "$RUST_VERSION"
+    - export PATH="$CARGO_HOME/bin:$PATH"
+    - rustup target add wasm32-unknown-unknown
+    - uv pip install "django~=$DJANGO_FLOOR.0"
+    - uv run --no-sync python -c 'import django, sys; print(sys.version, django.get_version())'
+    - uv run --no-sync pytest -W error -m rust
+
 rust:
   stage: test
   # the support crate's tests, on the release end_to_end installs (RUST_VERSION): without features,
@@ -93,6 +119,8 @@ rust:
     - cargo test --no-default-features
     - cargo test --features seaorm
     - cargo check --target wasm32-unknown-unknown --no-default-features
+    # the API documentation as docs.rs builds it (all features), without a broken link
+    - RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
 end_to_end:
   extends: .python
@@ -141,3 +169,85 @@ rust_floor:
     # generates the example crate, writes its native members, and runs cargo check --all-targets,
     # plain and with the seaorm feature
     - uv run pytest -W error -m rust -k test_the_crate_compiles_once_native_members_are_written
+
+.release:
+  # A release: a protected tag vX.Y.Z (v* tags are protected: Maintainers only) whose commit is on
+  # main. Both jobs below run only then, after every test job.
+  image: ghcr.io/astral-sh/uv:0.13.8-python3.15-trixie-slim
+  services: []
+  interruptible: false
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/ && $CI_COMMIT_REF_PROTECTED == "true"
+
+build_package:
+  # Builds the sdist and the wheel (the backend is pinned in python/pyproject.toml) and checks the
+  # tag against the versions of both packages. No ID token exists in this job: whatever the build
+  # runs cannot reach PyPI.
+  extends: .release
+  stage: build
+  variables:
+    # the whole history, to check that the tagged commit is on main
+    GIT_DEPTH: "0"
+  script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends git ca-certificates
+    - git fetch --quiet origin main
+    - |
+      if ! git merge-base --is-ancestor "$CI_COMMIT_SHA" origin/main; then
+        echo "the tag $CI_COMMIT_TAG points to $CI_COMMIT_SHA, which is not on main: release only from main"
+        exit 1
+      fi
+    - |
+      python3 - <<'PY'
+      import os, sys, tomllib
+      tag = os.environ["CI_COMMIT_TAG"]
+      found = {
+          "python/pyproject.toml": tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"],
+          "rust/Cargo.toml": tomllib.load(open("rust/Cargo.toml", "rb"))["package"]["version"],
+      }
+      wrong = {path: v for path, v in found.items() if tag != f"v{v}"}
+      if wrong:
+          sys.exit(f"the tag {tag} is not v + the version of {', '.join(f'{p} ({v})' for p, v in wrong.items())}")
+      PY
+    - cd python && uv build --out-dir ../dist
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 1 week
+
+publish_pypi:
+  # Publishes what build_package built to PyPI by Trusted Publishing: GitLab's OIDC token is
+  # exchanged for a short-lived upload token, so no token is stored. It builds nothing and installs
+  # nothing; the ID token exists only here. PyPI's trusted publisher names this GitLab project
+  # (namespace and project), the pipeline file .gitlab-ci.yml and the environment pypi.
+  # Never `set -x` here: it would print the tokens.
+  extends: .release
+  stage: publish
+  needs:
+    - job: build_package
+      artifacts: true
+  environment:
+    name: pypi
+  id_tokens:
+    PYPI_ID_TOKEN:
+      aud: pypi
+  script:
+    - |
+      upload_token="$(python3 - <<'PY'
+      import json, os, sys, urllib.error, urllib.request
+      request = urllib.request.Request(
+          "https://pypi.org/_/oidc/mint-token",
+          data=json.dumps({"token": os.environ["PYPI_ID_TOKEN"]}).encode(),
+          headers={"Content-Type": "application/json"},
+          method="POST",
+      )
+      try:
+          with urllib.request.urlopen(request) as answer:
+              print(json.load(answer)["token"])
+      except urllib.error.HTTPError as error:
+          # PyPI's message names what is wrong with the publisher; it holds no secret
+          print(f"PyPI refused the token exchange ({error.code}): {error.read().decode()}", file=sys.stderr)
+          sys.exit(1)
+      PY
+      )"
+      UV_PUBLISH_TOKEN="$upload_token" uv publish dist/*

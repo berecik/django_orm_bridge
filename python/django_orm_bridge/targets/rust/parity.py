@@ -32,7 +32,7 @@ def blocks(entities: dict) -> tuple[list[str], list[str], list[str]]:
         table.append(f"    ({types.rust_string(label)}, &[{names}]),")
         module = f"models::{entity.short}"
         calls = "".join(f"                {types.rust_string(m)} => {module}::Generated(&row)."
-                        f"{types.rust_name(m, label)}().py(),\n" for m in members)
+                        f"{types.method_name(m, label)}().py(),\n" for m in members)
         arms.append(
             f"        {types.rust_string(label)} => {{\n"
             f"            let key = {_KEYS[rust]};\n"

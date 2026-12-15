@@ -78,7 +78,7 @@ def test_the_rows_cannot_meet_djangos(smoke):
 
 
 def test_delete_uses_delete_cascade_and_checks_the_row_is_gone(smoke):
-    assert ('    assert_eq!(models::shop::category::delete_cascade(&db, shop_category.slug.clone()).await?, 1, '
+    assert ('    assert_eq!(models::shop::category::delete_cascade(&db, shop_category.slug.clone()).await?.total, 1, '
             '"shop.Category: only its own row");\n') in smoke
     assert ("    assert!(models::shop::shop::Entity::find_by_id(shop_shop.id).one(&db).await?.is_none(), "
             '"shop.Shop: the row is gone");\n') in smoke

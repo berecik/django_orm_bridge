@@ -45,6 +45,26 @@ def rust_name(name: str, model: str | None = None) -> str:
     return f"r#{name}" if name in KEYWORDS else name
 
 
+# Methods a generated `Model` has already, from its derives, std's blanket impls, `BridgeModel` and,
+# with the `seaorm` feature, SeaORM's model traits. A method of the model's interface or of its
+# shared members with one of these names would make `model.<name>()` ambiguous or shadowed, so it
+# takes a trailing `_` (`fn clone_(&self)`); the struct field, the JSON key, the metadata and the
+# field handle keep the Django name. Django refuses field names ending in `_`, so none collides.
+TAKEN_METHODS = frozenset("""
+    clone clone_from clone_into eq ne fmt to_owned to_string serialize deserialize into try_into from
+    try_from type_id borrow borrow_mut as_ref as_mut hash cmp partial_cmp default
+    pk field_meta relation_meta expression_meta
+    get set try_get find_related find_linked into_active_model delete try_into_model
+    objects save refresh_from_db
+""".split())
+
+
+def method_name(name: str, model: str | None = None) -> str:
+    """The Rust name of a method that reads a field or computes a member: the field's name
+    (`r#type` for a keyword), with `_` appended when `Model` has a method of that name already."""
+    return f"{name}_" if name in TAKEN_METHODS else rust_name(name, model)
+
+
 def rust_string(text: str, braces: bool = False) -> str:
     """`text` as a Rust string literal; `braces` doubles `{` and `}` for a `format!` string."""
     out = []
@@ -262,6 +282,72 @@ def entry(field: dict) -> Entry:
     return found
 
 
+# The `django_orm_bridge::FieldKind` of each built-in class of the map: what its JSON form holds.
+_KINDS = {
+    **{_M + n: "Int" for n in ("AutoField", "IntegerField", "PositiveIntegerField", "BigAutoField",
+                               "BigIntegerField", "PositiveBigIntegerField", "SmallAutoField", "SmallIntegerField",
+                               "PositiveSmallIntegerField")},
+    **{_M + n: "Text" for n in ("CharField", "TextField")},
+    _M + "FileField": "File",
+    _M + "BooleanField": "Bool",
+    _M + "FloatField": "Float",
+    _M + "DecimalField": "Decimal",
+    _M + "DateTimeField": "DateTime",
+    _M + "DateField": "Date",
+    _M + "TimeField": "Time",
+    _M + "UUIDField": "Uuid",
+    _M + "JSONField": "Json",
+    _M + "BinaryField": "Bytes",
+    _M + "GenericIPAddressField": "Ip",
+    _GEOMETRY: "Geometry",
+}
+assert _KINDS.keys() == _BUILT_IN.keys() - {_M + "ForeignKey"}
+FIELD_KIND = "django_orm_bridge::FieldKind::"
+
+
+def field_kind(field: dict) -> str:
+    """The `django_orm_bridge::FieldKind` of a column, as a Rust expression, found as its type is (a
+    relation takes the kind of the column it points to); `Other` for a class the project maps."""
+    name, found = _find(field)
+    if found is _RELATION:
+        return field_kind({**field, "class": field["target_class"], "target_class": None})
+    kind = _KINDS.get(name) if _BUILT_IN.get(name) is found else None
+    if kind is None:
+        return FIELD_KIND + "Other"
+    if kind == "Int":
+        return f"{FIELD_KIND}Int {{ bits: {found.rust.removeprefix('i')} }}"
+    if kind == "Decimal":
+        return f"{FIELD_KIND}Decimal {{ scale: {decimal_places(field)} }}"
+    if kind == "Geometry":
+        base, _, srid = geometry_type(field)
+        return f"{FIELD_KIND}Geometry {{ geography: {'true' if base == 'geography' else 'false'}, srid: {srid} }}"
+    return FIELD_KIND + kind
+
+
+
+def kind_name(field: dict) -> str:
+    """The stable name of a column's kind, as `FieldKind`'s `Display` in the support crate writes it
+    (`int64`, `decimal(2)`, `geography(4326)`, ...): what `explain` prints and the errors name."""
+    rust = field_kind(field).removeprefix(FIELD_KIND)
+    head, _, rest = rust.partition(" {")
+    values = dict(part.strip().split(": ") for part in rest.strip(" }").split(", ")) if rest else {}
+    match head:
+        case "Int":
+            return f"int{values['bits']}"
+        case "Decimal":
+            return f"decimal({values['scale']})"
+        case "Geometry":
+            return f"{'geography' if values['geography'] == 'true' else 'geometry'}({values['srid']})"
+        case "DateTime":
+            return "datetime"
+        case _:
+            return head.lower()
+
+# The Rust types that are `Copy`: an accessor of the model's interface returns them by value.
+COPY_TYPES = frozenset(["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize",
+                        "f32", "f64", "bool", "char", DATETIME, DATE, TIME, DECIMAL, UUID, IP])
+
+
 def class_rust(cls: str, name: str) -> str | None:
     """The Rust type of a field class; None for a relation, whose type is its target's."""
     found = _find({"class": cls, "model": "self", "name": name})[1]
@@ -271,6 +357,12 @@ def class_rust(cls: str, name: str) -> str | None:
 def rust_type(field: dict) -> str:
     t = entry(field).rust
     return f"Option<{t}>" if field["null"] else t
+
+
+def is_generated_key(field: dict) -> bool:
+    """Whether the field is a key the database assigns (an `AutoField`)."""
+    cls = _mro(field["class"])[1]
+    return bool(field["pk"] and cls is not None and issubclass(cls, AutoFieldMixin))
 
 
 def column_attrs(field: dict) -> list[str]:

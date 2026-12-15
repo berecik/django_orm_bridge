@@ -165,7 +165,7 @@ def _delete(entity, row: dict[str, str]) -> list[str]:
     pk = next(f for f in entity.desc["fields"] if f["name"] == entity.desc["pk"])
     key = f"{row[label]}.{types.rust_name(pk['name'], label)}"
     key = key if _rust(entity, pk) in _COPY else f"{key}.clone()"
-    return [f'    assert_eq!({module}::delete_cascade(&db, {key}).await?, 1, "{label}: only its own row");',
+    return [f'    assert_eq!({module}::delete_cascade(&db, {key}).await?.total, 1, "{label}: only its own row");',
             f'    assert!({module}::Entity::find_by_id({key}).one(&db).await?.is_none(), "{label}: the row is gone");']
 
 

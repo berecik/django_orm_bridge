@@ -22,7 +22,7 @@ def test_every_installed_model_is_exported(desc):
     names = {f'{m["app"]}.{m["name"]}' for m in desc["models"]}
     assert {"shop.Shop", "shop.Product", "shop.Category", "shop.Tagged", "shop.Shop_categories",
             "auth.User", "contenttypes.ContentType"} <= names
-    assert desc["format"] == 1
+    assert desc["format"] == 2
 
 
 def test_models_are_ordered(desc):
@@ -72,8 +72,17 @@ def test_relations(desc):
 
 def test_many_to_many(desc):
     assert model(desc, "shop.Shop")["many_to_many"] == [
-        {"name": "categories", "to": "shop.Category", "through": "shop.Shop_categories", "related_name": "shops"}
+        {"name": "categories", "to": "shop.Category", "through": "shop.Shop_categories",
+         "through_fields": ["shop", "category"], "symmetrical": False, "related_name": "shops"}
     ]
+
+
+def test_many_to_many_names_the_through_models_two_relations(desc):
+    # an explicit through model with a second relation to one side, and a symmetrical one to itself
+    m2m = {m["name"]: m for m in model(desc, "shapes.Person")["many_to_many"]}
+    assert m2m["clubs"]["through_fields"] == ["person", "club"]
+    assert m2m["friends"]["through_fields"] == ["from_person", "to_person"]
+    assert (m2m["friends"]["symmetrical"], m2m["clubs"]["symmetrical"]) == (True, False)
 
 
 def test_hidden_reverse_accessor_is_none(desc):
@@ -226,3 +235,27 @@ def test_postponed_annotations_are_exported_resolved(desc):
     assert member_desc(desc, "shapes.Club", "member_count")["returns"] == "int"
     assert member_desc(desc, "shapes.Child", "shout") == {"name": "shout", "kind": "shared", "rust": "native",
                                                           "returns": "str"}
+
+
+def test_meta_ordering(desc):
+    assert model(desc, "shapes.Reading")["ordering"] == {"keys": [["maybe", False], ["value", True]]}
+    assert model(desc, "shop.Shop")["ordering"] == {"keys": []}
+    assert model(desc, "shapes.Mod")["ordering"] == {"not_carried": "Lower(F(name)): an expression"}
+
+
+@pytest.mark.parametrize(("ordering", "expected"), [
+    (["-pk", "name"], {"keys": [["id", True], ["name", False]]}),
+    (["?"], {"not_carried": "'?': a random order"}),
+    (["owner__username"], {"not_carried": "owner__username: a relation path"}),
+    (["-owner"], {"not_carried": "-owner: a relation, which Django orders by its model's ordering"}),
+    (["gone"], {"not_carried": "gone: not a field of the model's own table"}),
+])
+def test_meta_orderings_that_are_not_carried(ordering, expected):
+    from types import SimpleNamespace
+
+    from django_orm_bridge.export import _ordering
+    from tests.example.shop.models import Shop
+
+    own = list(Shop._meta.local_fields)
+    stub = SimpleNamespace(_meta=SimpleNamespace(ordering=ordering, pk=Shop._meta.pk))
+    assert _ordering(stub, own) == expected

@@ -3,7 +3,7 @@ from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
 from django.contrib.gis.db import models as gis
 from django.db import models
-from django.db.models import Count, Q
+from django.db.models import Count, Max, Q
 
 from django_orm_bridge import expression, shared
 
@@ -54,6 +54,9 @@ class Shop(models.Model):
 
     @expression(Count("products", filter=Q(products__price_cents__lt=500, products__title__startswith="it's")))
     def cheap_count(self) -> int: ...
+
+    @expression(Max("products__price_cents"))
+    def top_price(self) -> int | None: ...
 
 
 class Product(models.Model):

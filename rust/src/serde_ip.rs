@@ -20,10 +20,12 @@ fn text(network: &IpNetwork) -> String {
     }
 }
 
+/// Writes the address alone (with its prefix when it is a network).
 pub fn serialize<S: Serializer>(network: &IpNetwork, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&text(network))
 }
 
+/// Reads an address, with or without a prefix.
 pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<IpNetwork, D::Error> {
     let text = String::deserialize(deserializer)?;
     IpNetwork::from_str(&text).map_err(serde::de::Error::custom)
@@ -33,6 +35,7 @@ pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<IpNetwo
 pub mod option {
     use super::*;
 
+    /// Writes the address, or `null`.
     pub fn serialize<S: Serializer>(
         network: &Option<IpNetwork>,
         serializer: S,
@@ -43,6 +46,7 @@ pub mod option {
         }
     }
 
+    /// Reads an address or `null`.
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<IpNetwork>, D::Error> {

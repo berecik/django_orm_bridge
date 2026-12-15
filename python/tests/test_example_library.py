@@ -1,0 +1,147 @@
+"""The runnable example `examples/library/`, kept honest: its committed crate and rows file are what
+the commands of its README produce, and its two programs print what the README says they print,
+the PostgreSQL one against a fresh database the example's Django project migrated and filled."""
+
+import os
+import re
+import subprocess
+import sys
+import uuid
+from urllib.parse import quote
+
+import django
+import psycopg
+import pytest
+from django.conf import settings
+
+from tests.helpers import REPO
+
+EXAMPLE = REPO / "examples" / "library"
+APP = EXAMPLE / "app"
+CRATE = EXAMPLE / "models_rs"
+# The arguments of the README's generate command, run in the example's directory.
+GENERATE = ("orm_bridge", "generate", "--target", "rust", "--out", "models_rs", "--crate-name", "library_models",
+            "--bridge-crate", '{ path = "../../../rust" }')
+WASM = "wasm32-unknown-unknown"
+# The Django release the committed crate was generated with: the SQL of an @expression member is
+# compiled by the installed Django, and releases write it differently (5.2: `U0."id"`, 6.1:
+# `"U0"."id"`), so `generate --check` holds only on this release.
+GENERATED_WITH = (6, 1)
+
+
+def expected_output(name: str, page=EXAMPLE / "README.md") -> str:
+    """The fenced block that follows `<!-- output: <name> -->` on a page (the example's README)."""
+    text = page.read_text(encoding="utf-8")
+    found = re.search(rf"<!-- output: {name} -->\n```text\n(.*?)```", text, re.DOTALL)
+    assert found, f"no output block {name!r} in {page}"
+    return found[1]
+
+
+class Example:
+    def __init__(self, database: str):
+        self.database = database
+        server = settings.DATABASES["default"]
+        self.url = (f"postgres://{quote(server['USER'], safe='')}:{quote(server['PASSWORD'], safe='')}"
+                    f"@{server['HOST']}:{server['PORT']}/{database}")
+
+    def django(self, *args: str) -> subprocess.CompletedProcess:
+        """`manage.py <args>` of the example project, on this database."""
+        env = {**os.environ, "LIBRARY_DB_NAME": self.database}
+        env.pop("DJANGO_SETTINGS_MODULE", None)
+        return subprocess.run([sys.executable, "manage.py", *args], cwd=EXAMPLE, env=env,
+                              capture_output=True, text=True, check=False)
+
+    @staticmethod
+    def cargo(cwd, *args: str, env=None) -> subprocess.CompletedProcess:
+        """Cargo in a crate of the example, in the target directory the generated crates share."""
+        inherited = {k: v for k, v in os.environ.items()
+                     if k not in ("DATABASE_URL", "BRIDGE_ROWS_FILE", "BRIDGE_PARITY_FILE", "BRIDGE_MEDIA_URL")}
+        return subprocess.run(["cargo", *args], cwd=cwd, text=True, capture_output=True, check=False,
+                              env={**inherited, **(env or {}), "CARGO_TARGET_DIR": str(REPO / "target" / "generated")})
+
+
+@pytest.fixture
+def example():
+    """A fresh database of its own for the example (never the tests' `test_bridge`), migrated and
+    filled with the example's fixture."""
+    server = settings.DATABASES["default"]
+    name = f"library_example_{uuid.uuid4().hex[:12]}"
+    connect = {"host": server["HOST"], "port": server["PORT"], "user": server["USER"], "password": server["PASSWORD"]}
+    with psycopg.connect(dbname="postgres", autocommit=True, **connect) as admin:
+        admin.execute(f'CREATE DATABASE "{name}"')
+        try:
+            found = Example(name)
+            for args in (("migrate", "--no-input"), ("loaddata", "library")):
+                done = found.django(*args)
+                assert done.returncode == 0, done.stderr
+            yield found
+        finally:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+@pytest.mark.rust
+def test_the_committed_crate_is_what_generate_writes(example):
+    if django.VERSION[:2] != GENERATED_WITH:
+        pytest.skip(f"the committed crate was generated with Django {GENERATED_WITH[0]}.{GENERATED_WITH[1]}, whose "
+                    f"@expression SQL differs from Django {django.get_version()}'s")
+    done = example.django(*GENERATE, "--check")
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+@pytest.mark.rust
+def test_the_library_example_is_current_and_prints_what_its_readme_says(example, tmp_path):
+    # the committed migrations and crate are what the models give
+    done = example.django("makemigrations", "--check", "--dry-run")
+    assert done.returncode == 0, done.stdout + done.stderr
+
+    # the committed rows file is what parity --rows writes on the fixture, byte for byte (the
+    # fixture fixes every key, and the many-to-many rows get theirs from a fresh sequence)
+    rows, parity = tmp_path / "rows.json", tmp_path / "parity.json"
+    done = example.django("orm_bridge", "parity", "--rows", str(rows), "--out", str(parity))
+    assert done.returncode == 0, done.stderr
+    assert rows.read_text(encoding="utf-8") == (EXAMPLE / "rows.json").read_text(encoding="utf-8")
+
+    # no database: the output of the README
+    done = example.cargo(APP, "run", "--locked", "--quiet", "--bin", "offline")
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == expected_output("offline"), done.stdout
+    assert "warning" not in done.stderr, done.stderr
+
+    # PostgreSQL: the same calls answer the same, then the create and the @expression query
+    done = example.cargo(APP, "run", "--locked", "--quiet", "--features", "postgres", "--bin", "postgres",
+                         env={"DATABASE_URL": example.url})
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == expected_output("postgres"), done.stdout
+    assert "warning" not in done.stderr, done.stderr
+    offline = expected_output("offline").split("\n", 1)[1]
+    assert offline in done.stdout
+
+    # the quick start's two programs (their files are the page's blocks, test_docs.py), built as a
+    # project of its own builds them but on this repository's support crate, print what the quick
+    # start and the README say
+    patch = f'patch.crates-io.django_orm_bridge.path="{REPO / "rust"}"'
+    quickstart = REPO / "docs" / "quickstart.md"
+    done = example.cargo(EXAMPLE / "offline", "run", "--quiet", "--config", patch)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == expected_output("offline", quickstart) == expected_output("offline", REPO / "README.md")
+    assert "warning" not in done.stderr, done.stderr
+    done = example.cargo(EXAMPLE / "postgres", "run", "--quiet", "--config", patch, env={"DATABASE_URL": example.url})
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == expected_output("postgres", quickstart), done.stdout
+    assert "warning" not in done.stderr, done.stderr
+    done = example.cargo(EXAMPLE / "offline", "check", "--target", WASM, "--config", patch)
+    assert done.returncode == 0, done.stderr
+
+    # the generated crate's own tests: serde without a database, smoke and parity with one
+    done = example.cargo(CRATE, "test", env={"BRIDGE_ROWS_FILE": str(rows)})
+    assert done.returncode == 0, done.stdout + done.stderr
+    done = example.cargo(CRATE, "test", "--features", "seaorm", "--", "--show-output",
+                         env={"DATABASE_URL": example.url, "BRIDGE_ROWS_FILE": str(rows),
+                              "BRIDGE_PARITY_FILE": str(parity)})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "parity: compared 4 values" in done.stdout, done.stdout
+    assert "serde: compared 16 rows" in done.stdout, done.stdout
+
+    # the plain build of the generated crate builds for the browser
+    done = example.cargo(CRATE, "check", "--target", WASM)
+    assert done.returncode == 0, done.stderr

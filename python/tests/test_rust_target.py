@@ -477,3 +477,435 @@ def test_a_project_decimal_type_takes_its_own_serde_module(settings, t, serde_wi
     from django_orm_bridge.targets.rust.types import serde_attrs
 
     assert serde_attrs(f, "price") == expected
+
+
+# --- the model's interface, metadata and field handles ---------------------------------------------
+
+
+def test_the_metadata_of_a_model(rendered):
+    text = rendered["src/generated/shop/product.rs"]
+    assert ("impl django_orm_bridge::BridgeModel for Model {\n"
+            "    type Pk = i64;\n"
+            "    type New = New;\n"
+            "    type Changes = Changes;\n"
+            '    const LABEL: &\'static str = "shop.Product";\n'
+            '    const TABLE: &\'static str = "shop_product";\n'
+            '    const PK: &\'static str = "id";\n') in text
+    assert "    fn pk(&self) -> i64 {\n        self.id\n    }\n" in text
+
+
+def test_fields_are_described_in_the_order_of_the_description(desc, rendered):
+    for m in desc["models"]:
+        text = rendered[f"src/generated/{m['app']}/{snake_module(m)}.rs"]
+        assert list(field_metas(text)) == [f["name"] for f in m["fields"]], m["name"]
+
+
+def field_metas(text):
+    """name -> (column, kind, nullable) of the FIELDS of a rendered model, in order."""
+    block = text.split("const FIELDS")[1].split("const RELATIONS")[0]
+    return {m[0]: m[1:] for m in re.findall(
+        r'django_orm_bridge::FieldMeta::new\(\s*"([^"]*)",\s*"([^"]*)",\s*'
+        r'django_orm_bridge::FieldKind::(\w+(?: \{[^}]*\})?),\s*(true|false),?\s*\)', block)}
+
+
+def snake_module(m):
+    from django_orm_bridge.targets.rust.crate import _module
+
+    return _module(m["name"], "").removeprefix("r#")
+
+
+def test_field_kinds_follow_the_type_table(rendered):
+    shop = rendered["src/generated/shop/shop.rs"]
+    defaults = rendered["src/generated/shapes/defaults.rs"]
+
+    def kind(text, name):
+        return field_metas(text)[name][1]
+
+    assert [kind(shop, n) for n in ("id", "name", "location", "opened", "meta", "last_ip", "logo", "owner_id")] == [
+        "Int { bits: 64 }", "Text", "Geometry { geography: false, srid: 4326 }", "DateTime", "Json", "Ip", "File",
+        "Int { bits: 32 }"]   # owner_id: auth.User's AutoField
+    assert [kind(defaults, n) for n in ("price", "day", "ref")] == ["Decimal { scale: 2 }", "Date", "Uuid"]
+    assert kind(rendered["src/generated/shapes/place.rs"], "location") == "Geometry { geography: true, srid: 4326 }"
+    assert kind(rendered["src/generated/shop/category.rs"], "parent_id") == "Text"   # a key to a slug
+    assert kind(rendered["src/generated/shapes/reading.rs"], "maybe") == "Float"
+
+
+def test_a_class_the_project_maps_is_of_kind_other(settings):
+    from django_orm_bridge.targets.rust.types import field_kind
+
+    f = {"class": "django.db.models.DurationField", "null": False, "model": "x.Y", "name": "d"}
+    settings.ORM_BRIDGE = {"TYPES": {"rust": {"django.db.models.DurationField": {"rust": "i64", "attrs": [],
+                                                                                    "sample": "1"}}}}
+    assert field_kind(f) == "django_orm_bridge::FieldKind::Other"
+    # a subclass of a built-in class the project does not map takes the built-in kind
+    assert field_kind({**f, "class": "django.db.models.SlugField"}) == "django_orm_bridge::FieldKind::Text"
+
+
+def relation_metas(text):
+    """name -> (name, kind, target, field, column, target_field, target_column, through, target path)."""
+    block = text.split("const RELATIONS")[1].split("const EXPRESSIONS")[0]
+    found = {}
+    for chunk in block.split("django_orm_bridge::RelationMeta::new(")[1:]:
+        head = re.match(r'\s*"([^"]*)",\s*django_orm_bridge::RelationKind::(\w+),\s*"([^"]*)",\s*<([\w:]+)::Model as',
+                        chunk)
+        on = re.search(r'\.on\(\s*"([^"]*)",\s*"([^"]*)",\s*"([^"]*)",\s*"([^"]*)",?\s*\)', chunk)
+        through = re.search(r'Through::new\(\s*"([^"]*)",\s*"([^"]*)",\s*\("([^"]*)", "([^"]*)"\),\s*'
+                            r'\("([^"]*)", "([^"]*)"\)', chunk)
+        found[head[1]] = (head[1], head[2], head[3], *on.groups(), through and through.groups(), head[4])
+    return found
+
+
+def test_every_relation_of_the_description_is_described(desc, rendered):
+    shop = relation_metas(rendered["src/generated/shop/shop.rs"])
+    assert shop["owner"][1:7] == ("OneToOne", "auth.User", "owner_id", "owner_id", "id", "id")
+    assert shop["products"][1:7] == ("Reverse", "shop.Product", "id", "id", "shop_id", "shop_id")
+    assert shop["categories"][1:7] == ("ManyToMany", "shop.Category", "id", "id", "slug", "slug")
+    assert shop["categories"][7] == ("shop.Shop_categories", "shop_shop_categories", "shop_id", "shop_id",
+                                     "category_id", "category_id")
+    # the other side of the many-to-many, through the same table the other way round
+    category = relation_metas(rendered["src/generated/shop/category.rs"])
+    assert category["shops"][1:7] == ("ManyToMany", "shop.Shop", "slug", "slug", "id", "id")
+    assert category["shops"][7][2:] == ("category_id", "category_id", "shop_id", "shop_id")
+    assert category["parent"][1:7] == ("ForeignKey", "shop.Category", "parent_id", "parent_id", "slug", "slug")
+    assert category["children"][1:7] == ("Reverse", "shop.Category", "slug", "slug", "parent_id", "parent_id")
+    # an explicit through model with a second relation to one side; a symmetrical many-to-many
+    person = relation_metas(rendered["src/generated/shapes/person.rs"])
+    assert (person["clubs"][7][2], person["clubs"][7][4]) == ("person_id", "club_id")
+    assert person["friends"][7][2] == "from_person_id"
+    assert "person_set" in relation_metas(rendered["src/generated/shapes/club.rs"])
+    assert relation_metas(rendered["src/generated/shapes/token.rs"])["profile"][1] == "ReverseOneToOne"
+    # one per forward, reverse and many-to-many relation of the description, each with a handle
+    for m in desc["models"]:
+        text = rendered[f"src/generated/{m['app']}/{snake_module(m)}.rs"]
+        names = ([r["name"] for r in m["relations"]] + [r["name"] for r in m["reverse"]]
+                 + [r["name"] for r in m["many_to_many"]]
+                 + [o["related_name"] for other in desc["models"] for o in other["many_to_many"]
+                    if o["to"] == f"{m['app']}.{m['name']}" and o["related_name"]])
+        assert sorted(relation_metas(text)) == sorted(names), m["name"]
+        handles = re.findall(r'pub const \w+: Rel<Model, [\w:]+> = Rel::new\("([^"]*)"\);', text)
+        assert sorted(handles) == sorted(names), m["name"]
+
+
+def test_field_handles_have_the_struct_fields_types(rendered):
+    text = rendered["src/generated/shop/shop.rs"]
+    fields = text.split("pub mod fields {")[1]
+    assert '    pub const ID: Field<Model, i64> = Field::new("id");\n' in fields
+    assert '    pub const TYPE: Field<Model, Option<String>> = Field::new("type");\n' in fields   # a keyword
+    assert '    pub const LOGO_URL: Field<Model, Option<String>> = Field::new("logo_url");\n' in fields
+    assert ('    pub const PRODUCTS: Rel<Model, crate::generated::shop::product::Model> = '
+            'Rel::new("products");\n') in fields
+    assert '    pub const MATCH: Field<Model, String> = Field::new("match");' in rendered["src/generated/shapes/token.rs"]
+    # a model without relations imports no Rel
+    assert "use django_orm_bridge::Field;\n" in rendered["src/generated/shapes/reading.rs"]
+
+
+def test_handle_names_are_upper_snake_and_never_collide():
+    from django_orm_bridge.targets.rust.interface import handle_names
+
+    assert handle_names(["price_cents", "logoUrl", "type", "shop_id", "shop"]) == [
+        "PRICE_CENTS", "LOGO_URL", "TYPE", "SHOP_ID", "SHOP"]
+    # a relation whose name a field's took yields: fields come first
+    assert handle_names(["Products", "products", "products_"]) == ["PRODUCTS", "PRODUCTS_", "PRODUCTS__"]
+
+
+def test_a_relation_named_as_a_fields_handle_still_generates(desc):
+    shop = next(m for m in desc["models"] if m["name"] == "Shop")
+    meta = next(f for f in shop["fields"] if f["name"] == "meta")
+    meta["name"] = "Products"   # Django allows it: the reverse accessor is `products`
+    text = render(desc).always["src/generated/shop/shop.rs"]
+    assert 'pub const PRODUCTS: Field<Model, django_orm_bridge::types::Json> = Field::new("Products");' in text
+    assert 'pub const PRODUCTS_: Rel<Model, crate::generated::shop::product::Model> = Rel::new("products");' in text
+
+
+def test_unusual_keys(rendered):
+    # a string key, a UUID key, a one-to-one key, a key that is a parent link
+    assert "    type Pk = String;\n" in rendered["src/generated/shop/category.rs"]
+    assert "    fn pk(&self) -> String {\n        self.slug.clone()\n    }" in rendered["src/generated/shop/category.rs"]
+    token = rendered["src/generated/shapes/token.rs"]
+    assert "    type Pk = django_orm_bridge::types::Uuid;\n" in token and "        self.id\n" in token
+    profile = rendered["src/generated/shapes/profile.rs"]
+    assert ("    type Pk = django_orm_bridge::types::Uuid;\n" in profile
+            and "    const PK: &'static str = \"token_id\";\n" in profile)
+    assert "    const PK: &'static str = \"base_ptr_id\";\n" in rendered["src/generated/shapes/child.rs"]
+
+
+def test_the_interface_trait(rendered):
+    text = rendered["src/generated/shop/shop.rs"]
+    assert ("pub trait ShopLike {\n"
+            "    fn id(&self) -> i64;\n"
+            "    fn name(&self) -> &str;\n"
+            "    fn r#type(&self) -> Option<&str>;\n"
+            "    fn location(&self) -> &django_orm_bridge::Geometry;\n"
+            "    fn opened(&self) -> django_orm_bridge::types::DateTime;\n"
+            "    fn changed(&self) -> django_orm_bridge::types::DateTime;\n"
+            "    fn meta(&self) -> &django_orm_bridge::types::Json;\n"
+            "    fn last_ip(&self) -> Option<django_orm_bridge::types::IpNetwork>;\n"
+            "    fn logo(&self) -> Option<&str>;\n"
+            "    fn logo_url(&self) -> Option<&str>;\n"
+            "    fn owner_id(&self) -> Option<i32>;\n"
+            "\n    /// The auth.User of `owner`") in text
+    assert "impl ShopLike for Model {\n" in text
+    assert "    fn r#type(&self) -> Option<&str> {\n        self.r#type.as_deref()\n    }\n" in text
+    assert "    fn location(&self) -> &django_orm_bridge::Geometry {\n        &self.location\n    }\n" in text
+    assert "    fn opened(&self) -> django_orm_bridge::types::DateTime {\n        self.opened\n    }\n" in text
+    # not sealed: nothing but the trait itself is required of an implementation
+    assert "pub trait ShopLike {" in text and "Sealed" not in text
+
+
+def test_the_accessors_of_every_type():
+    from django_orm_bridge.targets.rust.crate import _Entity
+    from django_orm_bridge.targets.rust.interface import accessor
+
+    entity = _Entity({"name": "M"}, "x.M", "x", "m")
+
+    def returns(cls, null=False, **extra):
+        return accessor(entity, {"class": cls, "null": null, "name": "f", **extra})
+
+    m = "django.db.models."
+    assert returns(m + "IntegerField") == ("i32", "self.f")
+    assert returns(m + "BooleanField", null=True) == ("Option<bool>", "self.f")
+    assert returns(m + "CharField") == ("&str", "&self.f")
+    assert returns(m + "TextField", null=True) == ("Option<&str>", "self.f.as_deref()")
+    assert returns(m + "BinaryField") == ("&[u8]", "&self.f")
+    assert returns(m + "BinaryField", null=True) == ("Option<&[u8]>", "self.f.as_deref()")
+    assert returns(m + "JSONField", null=True) == ("Option<&django_orm_bridge::types::Json>", "self.f.as_ref()")
+    for cls in ("DecimalField", "DateTimeField", "DateField", "TimeField", "UUIDField", "GenericIPAddressField"):
+        rust = f"django_orm_bridge::types::{returns(m + cls)[0].rsplit('::', 1)[1]}"
+        assert returns(m + cls) == (rust, "self.f"), cls
+
+
+def test_a_name_starting_like_a_conversion_is_allowed_on_the_trait(rendered):
+    text = rendered["src/generated/shapes/person_friends.rs"]
+    assert "#[allow(clippy::wrong_self_convention)]\npub trait PersonFriendsLike {" in text
+    assert "wrong_self_convention" not in rendered["src/generated/shop/product.rs"]
+
+
+def test_shared_members_are_default_methods_on_the_interface(rendered):
+    text = rendered["src/generated/shop/product.rs"]
+    assert ("pub trait ProductShared: ProductLike {\n"
+            "    fn label(&self) -> String {\n"
+            '        format!("{} ({})", self.title(), django_orm_bridge::__private::py_float((self.price_cents() as f64) / '
+            "(100i64 as f64)))\n    }\n") in text
+    assert "Borrow" not in text and "self.title," not in text
+    # no blanket implementation: each implementing type has its own impl
+    assert "impl<T: ProductLike> ProductShared for T" not in text
+    assert "impl ProductShared for Model {}" in rendered["src/custom/shop/product.rs"]
+
+
+def test_the_generated_wrapper_still_reaches_the_generated_bodies(rendered):
+    text = rendered["src/generated/shop/product.rs"]
+    assert "pub struct Generated<'a, T = Model>(pub &'a T);\n" in text
+    assert "impl<T: ProductLike> ProductLike for Generated<'_, T> {\n" in text
+    assert "impl<T: ProductShared> ProductShared for Generated<'_, T> {}\n" in text
+    assert ("impl<T: ProductShared> Generated<'_, T> {\n    pub fn label(&self) -> String {\n"
+            "        <Self as ProductShared>::label(self)\n    }\n") in text
+    # a native member is asked of the wrapped implementation
+    shop = rendered["src/generated/shop/shop.rs"]
+    assert ("impl<T: ShopShared> ShopShared for Generated<'_, T> {\n    fn score(&self) -> f64 {\n"
+            "        self.0.score()\n    }\n}\n") in shop
+
+
+def test_expression_members_are_described(rendered):
+    text = rendered["src/generated/shop/shop.rs"]
+    block = text.split("const EXPRESSIONS")[1].split("fn pk")[0]
+    assert re.findall(r'ExpressionMeta::new\(\s*"(\w+)",\s*django_orm_bridge::FieldKind::(\w+(?: \{[^}]*\})?),'
+                      r'\s*(\w+),?\s*\)', block) == [
+        ("product_count", "Int { bits: 64 }", "false"), ("cheap_count", "Int { bits: 64 }", "false"),
+        ("top_price", "Int { bits: 64 }", "true")]
+    # and their typed handles
+    assert ('pub mod expressions {\n    use django_orm_bridge::Expression;\n\n    use super::Model;\n\n'
+            '    pub const PRODUCT_COUNT: Expression<Model, i64> = Expression::new("product_count");\n'
+            '    pub const CHEAP_COUNT: Expression<Model, i64> = Expression::new("cheap_count");\n'
+            '    pub const TOP_PRICE: Expression<Model, Option<i64>> = Expression::new("top_price");\n}') in text
+    assert "pub mod expressions" not in rendered["src/generated/shop/product.rs"]
+    assert ("    const EXPRESSIONS: &'static [django_orm_bridge::ExpressionMeta] = &[];\n"
+            in rendered["src/generated/shop/product.rs"])
+
+
+@pytest.mark.parametrize(("returns", "expected"), [
+    ("int", ("Int { bits: 64 }", False)), ("float | None", ("Float", True)), ("None | str", ("Text", True)),
+    ("Optional[bool]", ("Bool", True)), ("Decimal", ("Other", False)), ("int | str", ("Other", False)),
+])
+def test_the_kind_of_an_expression_member(returns, expected):
+    from django_orm_bridge.targets.rust.interface import expression_kind
+
+    assert expression_kind(returns) == expected
+
+
+def test_a_relation_carries_the_fields_of_its_target(rendered):
+    text = rendered["src/generated/shop/shop.rs"]
+    assert ("            <crate::generated::shop::product::Model as django_orm_bridge::BridgeModel>::FIELDS,\n"
+            in text)
+    assert relation_metas(text)["products"][8] == "crate::generated::shop::product"
+
+
+def test_a_description_of_an_older_format_is_refused(desc):
+    # as 0.2 wrote it: format 1, no through_fields
+    old = {**desc, "format": 1}
+    for m in old["models"]:
+        for m2m in m["many_to_many"]:
+            m2m.pop("through_fields")
+    with pytest.raises(TargetError, match=r"^the description has format 1, written by another version of "
+                                          r"django_orm_bridge \(this one reads format 2: .*\); run `manage.py "
+                                          r"orm_bridge export` again with this version$"):
+        render(old)
+    # a description that says it is current but lacks the names stops on them, naming the model
+    with pytest.raises(TargetError, match=r"^auth\.Group\.permissions: the description does not name the relations "
+                                          r"of the through model auth\.Group_permissions \(through_fields\): it was "
+                                          r"written by a version before 0\.3"):
+        render({**old, "format": 2})
+
+
+# Field names that are methods `Model` has already (and `type`, a keyword): a model made of them,
+# added to the description, with a shared member named `default` that reads `eq`.
+TAKEN_FIELDS = ["clone", "eq", "ne", "fmt", "to_owned", "to_string", "serialize", "into", "try_into", "type_id",
+                "borrow", "as_ref", "hash", "cmp", "partial_cmp", "get", "set", "try_get", "find_related",
+                "find_linked", "into_active_model", "delete", "type"]
+
+NAMES_TEST = r"""
+use django_models::shapes::names::{self, NamesLike, NamesShared};
+
+fn row() -> names::Model {
+    let mut fields = serde_json::Map::new();
+    fields.insert("id".into(), 1.into());
+    for name in FIELDS {
+        fields.insert(name.to_string(), format!("{name}!").into());
+    }
+    serde_json::from_value(serde_json::Value::Object(fields)).unwrap()
+}
+
+#[test]
+fn the_methods_of_the_model_and_its_interface_meet_no_clash() {
+    let m = row();
+    // what Model has, with its interface and shared members in scope
+    let copy = m.clone();
+    assert!(m.eq(&copy) && !m.ne(&copy));
+    assert!(format!("{m:?}").contains("clone!"));
+    let owned: names::Model = m.to_owned();
+    let into: names::Model = owned.clone().into();
+    let _: Result<names::Model, _> = into.try_into();
+    let _ = std::any::Any::type_id(&m);
+    let _ = std::borrow::Borrow::<names::Model>::borrow(&m);
+    assert_eq!(serde_json::to_value(&m).unwrap()["clone"], "clone!");
+    assert_eq!(django_orm_bridge::BridgeModel::pk(&m), 1);
+    // the accessors of those fields, with `_`; the struct fields keep the Django names
+    assert_eq!((m.clone_(), m.eq_(), m.get_(), m.set_(), m.into_(), m.r#type()), ("clone!", "eq!", "get!", "set!", "into!", "type!"));
+    assert_eq!(m.clone, "clone!");
+    assert_eq!(names::fields::CLONE.name, "clone");
+    // the member `default` reads `eq`
+    assert_eq!(m.default_(), "eq!");
+    assert_eq!(names::Generated(&m).default_(), "eq!");
+}
+
+#[cfg(feature = "seaorm")]
+#[test]
+fn seaorm_s_model_methods_too() {
+    use sea_orm::ModelTrait;
+
+    let m = row();
+    assert_eq!(m.get(names::Column::Get), sea_orm::Value::String(Some(Box::new("get!".into()))));
+    assert_eq!(m.get_(), "get!");
+}
+"""
+
+
+def names_description(desc):
+    place = next(m for m in desc["models"] if m["name"] == "Place")
+    title = next(f for f in place["fields"] if f["name"] == "title")
+    key = next(f for f in place["fields"] if f["name"] == "id")
+    fields = [key] + [{**title, "name": n, "column": n} for n in TAKEN_FIELDS]
+    member = {"name": "default", "kind": "shared", "rust": "generated", "returns": "str",
+              "tree": {"op": "field", "name": "eq", "type": "str", "class": title["class"]}}
+    names = {**place, "name": "Names", "table": "shapes_names", "pk": "id", "fields": fields, "relations": [],
+             "many_to_many": [], "reverse": [], "members": [member]}
+    return {**desc, "models": [*desc["models"], names]}
+
+
+def test_accessors_of_taken_names_take_an_underscore(desc):
+    text = render(names_description(desc)).always["src/generated/shapes/names.rs"]
+    assert "    /// Reads the field `clone`: `Model` has a method `clone` already.\n    fn clone_(&self) -> &str;\n" in text
+    assert "    fn r#type(&self) -> &str;\n" in text
+    assert "    pub clone: String,\n" in text
+    assert 'pub const CLONE: Field<Model, String> = Field::new("clone");' in text
+    assert "    fn default_(&self) -> String {\n        self.eq_().to_string()\n    }\n" in text
+
+
+@pytest.mark.rust
+def test_a_model_of_taken_names_compiles_in_both_builds(tmp_path, desc):
+    from django_orm_bridge.generate import write
+    from tests.helpers import write_native_members
+
+    write(render(names_description(desc)), tmp_path)
+    write_native_members(tmp_path)
+    fields = ", ".join(f'"{n}"' for n in TAKEN_FIELDS)
+    (tmp_path / "tests/names.rs").write_text("// the conversions are the point here\n"
+                                            "#![allow(clippy::useless_conversion)]\n\n"
+                                            f"const FIELDS: &[&str] = &[{fields}];\n" + NAMES_TEST)
+    for build, tests in (((), 1), (("--features", "seaorm"), 2)):
+        result = cargo(tmp_path, "test", *build, "--test", "names", bridge_path=REPO / "rust", merged=True)
+        assert result.returncode == 0, result.stdout
+        assert f"test result: ok. {tests} passed" in result.stdout, result.stdout
+        result = cargo(tmp_path, "clippy", "--all-targets", *build, "--", "-D", "warnings", bridge_path=REPO / "rust")
+        assert result.returncode == 0, result.stderr
+
+
+def test_a_key_column_takes_the_kind_of_the_target_field(desc, rendered):
+    # a one-to-one key to a UUID key; a key to a char key
+    assert field_metas(rendered["src/generated/shapes/profile.rs"])["token_id"][1] == "Uuid"
+    assert field_metas(rendered["src/generated/shop/shop_categories.rs"])["category_id"][1] == "Text"
+    # a key to a decimal key: the scale is the target field's, not read from the key's own column
+    category = next(m for m in desc["models"] if m["name"] == "Category")
+    slug = next(f for f in category["fields"] if f["name"] == "slug")
+    slug.update({"class": "django.db.models.DecimalField", "db_type": "numeric(8, 3)", "max_length": None})
+    for m in desc["models"]:
+        for f in m["fields"]:
+            if f.get("target_class") == "django.db.models.CharField" and f["name"] in ("parent_id", "category_id"):
+                f.update({"target_class": "django.db.models.DecimalField", "db_type": "numeric(8, 2)"})
+    files = render(desc).always
+    assert field_metas(files["src/generated/shop/category.rs"])["parent_id"][1] == "Decimal { scale: 3 }"
+    assert field_metas(files["src/generated/shop/shop_categories.rs"])["category_id"][1] == "Decimal { scale: 3 }"
+
+
+def test_meta_ordering_is_carried_or_said_not_to_be(rendered):
+    assert ("    const ORDERING: django_orm_bridge::DefaultOrdering = django_orm_bridge::DefaultOrdering::Keys(&["
+            'django_orm_bridge::OrderMeta::new("maybe", false), django_orm_bridge::OrderMeta::new("value", true)]);'
+            ) in rendered["src/generated/shapes/reading.rs"]
+    assert ('django_orm_bridge::DefaultOrdering::NotCarried("Lower(F(name)): an expression")'
+            in rendered["src/generated/shapes/mod_.rs"])
+    assert "DefaultOrdering::Keys(&[]);" in rendered["src/generated/shop/shop.rs"]
+
+
+def test_the_django_like_api_is_generated(rendered):
+    shop = rendered["src/generated/shop/shop.rs"]
+    # relation accessors are default methods of the interface: a forward one as a future, nullable
+    assert ("    fn owner<S: django_orm_bridge::Store>(&self, store: &S) -> impl std::future::Future<Output = "
+            "Result<Option<crate::generated::auth::user::Model>, django_orm_bridge::StoreError>> + "
+            "django_orm_bridge::MaybeSend {\n        let key = self.owner_id();\n") in shop
+    # reverse and many-to-many ones as querysets
+    assert ("crate::generated::shop::product::Model::objects(store).filter("
+            "crate::generated::shop::product::fields::SHOP_ID.exact(key))") in shop
+    assert ("crate::generated::shop::category::Model::objects(store).filter(crate::generated::shop::category::fields::"
+            "SHOPS.via(crate::generated::shop::shop::fields::ID.exact(key)))") in shop
+    # the manager, New and Changes
+    assert "    pub fn objects<S: django_orm_bridge::Store>(store: &S) -> django_orm_bridge::QuerySet<'_, Model, S> {" in shop
+    assert "    pub async fn refresh_from_db<S: django_orm_bridge::Store>(&mut self, store: &S)" in shop
+    new = shop.split("pub struct New {")[1].split("}")[0]
+    assert "    pub location: django_orm_bridge::Geometry,\n" in new   # required: no default, not null
+    assert "    pub id: Option<i64>,\n" in new and "    pub name: Option<String>,\n" in new   # automatic key, default
+    changes = shop.split("pub struct Changes {")[1].split("\n}")[0]
+    assert '    pub logo: Option<Option<String>>,' in changes and "    pub name: Option<String>," in changes
+    # on_delete, and a constant SET_DEFAULT
+    assert ".on_delete(django_orm_bridge::OnDelete::Protect)" in shop
+    assert '.on_delete(django_orm_bridge::OnDelete::SetDefault(Some("\\"nobody\\"")))' in rendered["src/generated/rules/pet.rs"]
+    # the registry
+    assert ("    <crate::generated::shop::shop::Model as django_orm_bridge::BridgeModel>::META,\n"
+            in rendered["src/lib.rs"])
+
+
+def test_a_many_to_many_without_a_way_back_is_a_failed_queryset(desc):
+    shop = next(m for m in desc["models"] if m["name"] == "Shop")
+    shop["many_to_many"][0]["related_name"] = None
+    text = render(desc).always["src/generated/shop/shop.rs"]
+    assert ('django_orm_bridge::QuerySet::failed(store, django_orm_bridge::StoreError::Refused("shop.Shop.categories: '
+            'the related model has no relation back through the table, so the rows cannot be asked for".into()))'
+            ) in text

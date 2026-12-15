@@ -4,8 +4,8 @@ from django_orm_bridge.targets import TargetError, get_target
 from tests.example.shop.models import Product, Shop
 from tests.helpers import tree, tree_of
 
-PY_FLOAT = "django_orm_bridge::py_float"
-PRICE = "i64::from(self.price_cents)"   # an IntegerField (i32) widened: integers are i64
+PY_FLOAT = "django_orm_bridge::__private::py_float"
+PRICE = "i64::from(self.price_cents())"   # an IntegerField (i32) widened: integers are i64
 M = "django.db.models."
 
 
@@ -19,25 +19,26 @@ def p():
 
 
 def test_printer(p):
-    assert p(tree_of(Shop, "lon")) == 'self.location.x().expect("point")'
+    # every field through the model's interface, so the member runs on any implementation of it
+    assert p(tree_of(Shop, "lon")) == 'self.location().x().expect("point")'
     # superseded by the f-string decision: a float in an f-string prints as Python's str(float)
     assert p(tree_of(Product, "label")) == \
-        f'format!("{{}} ({{}})", self.title, {PY_FLOAT}((self.price_cents as f64) / (100i64 as f64)))'
+        f'format!("{{}} ({{}})", self.title(), {PY_FLOAT}((self.price_cents() as f64) / (100i64 as f64)))'
     # superseded by the integer ruling: fields widen to i64, literals are i64
     assert p(tree_of(Product, "tier")) == \
         f'if {PRICE} >= 10000i64 {{ "premium".to_string() }} else {{ "standard".to_string() }}'
-    assert "self.r#type" in p(fld("type", {"optional": "str"}, "CharField"))
+    assert "self.r#type()" in p(fld("type", {"optional": "str"}, "CharField"))
 
 
 def test_picture_narrows_the_file_and_wraps_the_value(p):
     assert p(tree_of(Shop, "picture")) == (
-        "if self.logo.as_ref().is_some_and(|v| !v.is_empty()) "
-        "{ Some(django_orm_bridge::settings::media_url(self.logo.as_deref().unwrap())) } "
-        "else { self.logo_url.clone() }")
+        "if self.logo().is_some_and(|v| !v.is_empty()) "
+        "{ Some(django_orm_bridge::settings::media_url(self.logo().unwrap())) } "
+        "else { self.logo_url().map(str::to_string) }")
 
 
 def test_lat(p):
-    assert p(tree_of(Shop, "lat")) == 'self.location.y().expect("point")'
+    assert p(tree_of(Shop, "lat")) == 'self.location().y().expect("point")'
 
 
 # --- literals -----------------------------------------------------------------------------------
@@ -70,26 +71,27 @@ def test_integer_literal_out_of_i64_stops(p):
 # --- fields -------------------------------------------------------------------------------------
 
 
-def test_fields_clone_what_is_not_copy(p):
-    assert p(fld("title", "str", "CharField")) == "self.title.clone()"
-    assert p(fld("note", {"optional": "str"}, "TextField")) == "self.note.clone()"
-    assert p(fld("ratio", {"optional": "float"}, "FloatField")) == "self.ratio"
-    assert p(fld("ok", "bool", "BooleanField")) == "self.ok"
+def test_fields_own_what_is_not_copy(p):
+    # the accessor lends text (`&str`, `Option<&str>`); the value of the member owns it
+    assert p(fld("title", "str", "CharField")) == "self.title().to_string()"
+    assert p(fld("note", {"optional": "str"}, "TextField")) == "self.note().map(str::to_string)"
+    assert p(fld("ratio", {"optional": "float"}, "FloatField")) == "self.ratio()"
+    assert p(fld("ok", "bool", "BooleanField")) == "self.ok()"
 
 
 def test_integer_fields_are_i64(p):
     assert p(fld("price_cents", "int", "IntegerField")) == PRICE
-    assert p(fld("small", "int", "SmallIntegerField")) == "i64::from(self.small)"
-    assert p(fld("id", "int", "BigAutoField")) == "self.id"
-    assert p(fld("count", {"optional": "int"}, "PositiveIntegerField")) == "self.count.map(i64::from)"
-    assert p(fld("shop_id", "int", "ForeignKey")) == "i64::from(self.shop_id)"   # width of the target unknown
+    assert p(fld("small", "int", "SmallIntegerField")) == "i64::from(self.small())"
+    assert p(fld("id", "int", "BigAutoField")) == "self.id()"
+    assert p(fld("count", {"optional": "int"}, "PositiveIntegerField")) == "self.count().map(i64::from)"
+    assert p(fld("shop_id", "int", "ForeignKey")) == "i64::from(self.shop_id())"   # width of the target unknown
 
 
 def test_mixed_integer_widths_meet_as_i64(p):
     def f(self) -> int:
         return self.shop_id + self.price_cents
 
-    assert p(tree(f)) == f"i64::from(self.shop_id) + {PRICE}"
+    assert p(tree(f)) == f"i64::from(self.shop_id()) + {PRICE}"
 
 
 def test_ip_addresses_are_python_text(p):
@@ -99,14 +101,14 @@ def test_ip_addresses_are_python_text(p):
     def compare(self) -> bool:
         return self.last_ip is not None and self.last_ip == "10.0.0.1"
 
-    assert p(tree(fstring, Shop)) == ('if self.last_ip.is_some() '
-                                      '{ format!("{}", self.last_ip.unwrap().ip().to_string()) } '
+    assert p(tree(fstring, Shop)) == ('if self.last_ip().is_some() '
+                                      '{ format!("{}", self.last_ip().unwrap().ip().to_string()) } '
                                       'else { "-".to_string() }')
-    assert p(tree(compare, Shop)) == ('self.last_ip.is_some() && '
-                                      'self.last_ip.unwrap().ip().to_string().as_str() == "10.0.0.1"')
+    assert p(tree(compare, Shop)) == ('self.last_ip().is_some() && '
+                                      'self.last_ip().unwrap().ip().to_string().as_str() == "10.0.0.1"')
     assert p(fld("last_ip", {"optional": "str"}, "GenericIPAddressField")) == \
-        "self.last_ip.map(|v| v.ip().to_string())"
-    assert p(fld("ip", "str", "GenericIPAddressField")) == "self.ip.ip().to_string()"
+        "self.last_ip().map(|v| v.ip().to_string())"
+    assert p(fld("ip", "str", "GenericIPAddressField")) == "self.ip().ip().to_string()"
     truthy_ip = {"op": "truthy", "type": "bool", "x": fld("ip", "str", "GenericIPAddressField")}
     assert p(truthy_ip) == "true"
 
@@ -146,8 +148,8 @@ def test_arithmetic(p):
         return self.title + "!" + self.title
 
     assert p(tree(add)) == f"({PRICE} + 1i64) - (2i64 * {PRICE})"
-    assert p(tree(mixed)) == "(self.price_cents as f64) * 1.5"
-    assert p(tree(concat)) == '(self.title.clone() + "!") + self.title.as_str()'
+    assert p(tree(mixed)) == "(self.price_cents() as f64) * 1.5"
+    assert p(tree(concat)) == '(self.title().to_string() + "!") + self.title()'
 
 
 def test_true_division_is_float(p):
@@ -157,8 +159,8 @@ def test_true_division_is_float(p):
     def float_by_int(self) -> float:
         return 1.5 / self.price_cents
 
-    assert p(tree(ints)) == "(self.price_cents as f64) / (3i64 as f64)"
-    assert p(tree(float_by_int)) == "1.5 / (self.price_cents as f64)"
+    assert p(tree(ints)) == "(self.price_cents() as f64) / (3i64 as f64)"
+    assert p(tree(float_by_int)) == "1.5 / (self.price_cents() as f64)"
 
 
 def test_floor_division_and_modulo_follow_python(p):
@@ -182,11 +184,11 @@ def test_floor_division_and_modulo_follow_python(p):
 
     assert p(tree(floordiv_pos)) == f"{PRICE}.div_euclid(100i64)"
     assert p(tree(mod_pos)) == f"{PRICE}.rem_euclid(7i64)"
-    assert p(tree(floordiv_neg)) == f"django_orm_bridge::py_floordiv({PRICE}, -100i64)"
-    assert p(tree(mod_field)) == f"django_orm_bridge::py_mod(7i64, {PRICE})"
+    assert p(tree(floordiv_neg)) == f"django_orm_bridge::__private::py_floordiv({PRICE}, -100i64)"
+    assert p(tree(mod_field)) == f"django_orm_bridge::__private::py_mod(7i64, {PRICE})"
     # no parentheses around a cast that is a whole argument: rustc warns about them
-    assert p(tree(float_floordiv)) == "django_orm_bridge::py_floordiv(self.price_cents as f64, 2.0)"
-    assert p(tree(float_mod)) == "django_orm_bridge::py_mod(1.5, 2i64 as f64)"
+    assert p(tree(float_floordiv)) == "django_orm_bridge::__private::py_floordiv(self.price_cents() as f64, 2.0)"
+    assert p(tree(float_mod)) == "django_orm_bridge::__private::py_mod(1.5, 2i64 as f64)"
 
 
 def test_literal_only_floor_division_has_a_typed_receiver(p):
@@ -205,7 +207,7 @@ def test_literal_only_floor_division_has_a_typed_receiver(p):
     assert p(tree(literal)) == "7i64.div_euclid(2i64)"
     assert p(tree(negative)) == "(-7i64).rem_euclid(2i64)"
     assert p(tree(grouped)) == "(1i64 + 2i64).div_euclid(3i64)"
-    assert p(tree(branch)) == "(if !self.title.is_empty() { 1i64 } else { 2i64 }).div_euclid(3i64)"
+    assert p(tree(branch)) == "(if !self.title().is_empty() { 1i64 } else { 2i64 }).div_euclid(3i64)"
 
 
 def test_str_bin_other_than_plus_stops(p):
@@ -231,8 +233,8 @@ def test_comparisons(p):
         return (self.price_cents > 1) == True  # noqa: E712
 
     assert p(tree(ints)) == f"{PRICE} != 5i64"
-    assert p(tree(mixed)) == "(self.price_cents as f64) < 2.5"
-    assert p(tree(strings)) == 'self.title.as_str() <= "m"'
+    assert p(tree(mixed)) == "(self.price_cents() as f64) < 2.5"
+    assert p(tree(strings)) == 'self.title() <= "m"'
     assert p(tree(bools)) == f"({PRICE} > 1i64) == true"
 
 
@@ -240,7 +242,7 @@ def test_bool_and_not(p):
     def f(self) -> bool:
         return not (self.price_cents > 1 and self.price_cents < 9 or self.title == "x")
 
-    assert p(tree(f)) == f'!(({PRICE} > 1i64 && {PRICE} < 9i64) || self.title.as_str() == "x")'
+    assert p(tree(f)) == f'!(({PRICE} > 1i64 && {PRICE} < 9i64) || self.title() == "x")'
 
 
 # --- None and truthiness ------------------------------------------------------------------------
@@ -255,9 +257,9 @@ def test_is_none_narrows(p):
     def g(self) -> bool:
         return self.note is None or self.note.startswith("a")
 
-    assert p(tree(f)) == ('if self.note.is_some() { self.note.as_deref().unwrap().to_uppercase() } '
+    assert p(tree(f)) == ('if self.note().is_some() { self.note().unwrap().to_uppercase() } '
                           'else { "".to_string() }')
-    assert p(tree(g)) == 'self.note.is_none() || self.note.as_deref().unwrap().starts_with("a")'
+    assert p(tree(g)) == 'self.note().is_none() || self.note().unwrap().starts_with("a")'
 
 
 def test_truthiness(p):
@@ -269,10 +271,10 @@ def test_truthiness(p):
             return "-"
         return self.note.strip()
 
-    assert p(tree(str_field)) == 'if !self.title.is_empty() { "a".to_string() } else { "b".to_string() }'
+    assert p(tree(str_field)) == 'if !self.title().is_empty() { "a".to_string() } else { "b".to_string() }'
     assert p(tree(not_optional_str)) == (
-        'if !self.note.as_ref().is_some_and(|v| !v.is_empty()) { "-".to_string() } '
-        "else { django_orm_bridge::py_strip(self.note.as_deref().unwrap()).to_string() }")
+        'if !self.note().is_some_and(|v| !v.is_empty()) { "-".to_string() } '
+        "else { django_orm_bridge::__private::py_strip(self.note().unwrap()).to_string() }")
 
 
 _CLASSES = {"str": "CharField", "file": "FileField", "int": "IntegerField", "float": "FloatField",
@@ -285,16 +287,17 @@ def truthy(t, optional=True):
 
 
 def test_truthiness_follows_python():
-    assert truthy("str") == "self.x.as_ref().is_some_and(|v| !v.is_empty())"
-    assert truthy("file") == "self.x.as_ref().is_some_and(|v| !v.is_empty())"
-    assert truthy("int") == "self.x.as_ref().is_some_and(|v| *v != 0)"
-    assert truthy("float") == "self.x.as_ref().is_some_and(|v| *v != 0.0)"
-    assert truthy("bool") == "self.x.as_ref().is_some_and(|v| *v)"
-    assert truthy("str", optional=False) == "!self.x.is_empty()"
-    assert truthy("file", optional=False) == "!self.x.is_empty()"
-    assert truthy("int", optional=False) == "self.x != 0"
-    assert truthy("float", optional=False) == "self.x != 0.0"
-    assert truthy("bool", optional=False) == "self.x"
+    # the accessor gives `Option<&str>` for text and a copy of a number or a bool
+    assert truthy("str") == "self.x().is_some_and(|v| !v.is_empty())"
+    assert truthy("file") == "self.x().is_some_and(|v| !v.is_empty())"
+    assert truthy("int") == "self.x().is_some_and(|v| v != 0)"
+    assert truthy("float") == "self.x().is_some_and(|v| v != 0.0)"
+    assert truthy("bool") == "self.x().is_some_and(|v| v)"
+    assert truthy("str", optional=False) == "!self.x().is_empty()"
+    assert truthy("file", optional=False) == "!self.x().is_empty()"
+    assert truthy("int", optional=False) == "self.x() != 0"
+    assert truthy("float", optional=False) == "self.x() != 0.0"
+    assert truthy("bool", optional=False) == "self.x()"
     for refused in ("json", "datetime"):
         with pytest.raises(TargetError, match=rf"^cannot print the truthiness of a {refused} value"):
             truthy(refused)
@@ -304,7 +307,7 @@ def test_truthiness_of_a_non_null_int(p):
     def f(self) -> str:
         return "paid" if self.price_cents else "free"
 
-    assert p(tree(f)) == 'if self.price_cents != 0 { "paid".to_string() } else { "free".to_string() }'
+    assert p(tree(f)) == 'if self.price_cents() != 0 { "paid".to_string() } else { "free".to_string() }'
 
 
 def test_url_of_a_non_null_file_checked_by_truthiness(p):
@@ -313,7 +316,7 @@ def test_url_of_a_non_null_file_checked_by_truthiness(p):
             "test": {"op": "truthy", "type": "bool", "x": doc},
             "then": {"op": "attr", "fn": "file_url", "type": "str", "x": doc},
             "else": lit(None, {"optional": "str"})}
-    assert p(node) == ("if !self.doc.is_empty() { Some(django_orm_bridge::settings::media_url(&self.doc)) } "
+    assert p(node) == ("if !self.doc().is_empty() { Some(django_orm_bridge::settings::media_url(self.doc())) } "
                        "else { None }")
 
 
@@ -321,8 +324,8 @@ def test_narrowing_through_and(p):
     def f(self) -> bool:
         return self.note is not None and self.note.endswith(self.title.lower())
 
-    assert p(tree(f)) == ("self.note.is_some() && "
-                          "self.note.as_deref().unwrap().ends_with(self.title.to_lowercase().as_str())")
+    assert p(tree(f)) == ("self.note().is_some() && "
+                          "self.note().unwrap().ends_with(self.title().to_lowercase().as_str())")
 
 
 def test_narrowing_stays_in_its_branch(p):
@@ -334,10 +337,10 @@ def test_narrowing_stays_in_its_branch(p):
     def g(self) -> str | None:
         return self.title if self.note else self.note
 
-    assert p(tree(f)) == ("if self.note.as_ref().is_some_and(|v| !v.is_empty()) "
-                          "{ self.note.clone().unwrap() } else { self.title.clone() }")
-    assert p(tree(g)) == ("if self.note.as_ref().is_some_and(|v| !v.is_empty()) "
-                          "{ Some(self.title.clone()) } else { self.note.clone() }")
+    assert p(tree(f)) == ("if self.note().is_some_and(|v| !v.is_empty()) "
+                          "{ self.note().unwrap().to_string() } else { self.title().to_string() }")
+    assert p(tree(g)) == ("if self.note().is_some_and(|v| !v.is_empty()) "
+                          "{ Some(self.title().to_string()) } else { self.note().map(str::to_string) }")
 
 
 # --- if, f-strings, calls -----------------------------------------------------------------------
@@ -360,7 +363,7 @@ def test_if_as_operand_is_parenthesised(p):
     def f(self) -> int:
         return (1 if self.title else 2) + 3
 
-    assert p(tree(f)) == "(if !self.title.is_empty() { 1i64 } else { 2i64 }) + 3i64"
+    assert p(tree(f)) == "(if !self.title().is_empty() { 1i64 } else { 2i64 }) + 3i64"
 
 
 def test_fstrings_print_python_text(p):
@@ -370,15 +373,15 @@ def test_fstrings_print_python_text(p):
     assert p(tree(f)) == (
         f'format!("{{{{x}}}} \\"{{}}\\" {{}} {{}} {{}} {{}}", {PRICE}, '
         f'if {PRICE} > 1i64 {{ "True" }} else {{ "False" }}, '
-        f'{PY_FLOAT}((self.price_cents as f64) * 0.5), "lit", self.title.to_uppercase())')
+        f'{PY_FLOAT}((self.price_cents() as f64) * 0.5), "lit", self.title().to_uppercase())')
 
 
 def test_string_methods(p):
     def f(self) -> bool:
         return self.title.lower().endswith(self.title.upper()) or self.title.strip().startswith("x")
 
-    assert p(tree(f)) == ("self.title.to_lowercase().ends_with(self.title.to_uppercase().as_str()) || "
-                          'django_orm_bridge::py_strip(self.title.as_str()).to_string().starts_with("x")')
+    assert p(tree(f)) == ("self.title().to_lowercase().ends_with(self.title().to_uppercase().as_str()) || "
+                          'django_orm_bridge::__private::py_strip(self.title()).to_string().starts_with("x")')
 
 
 # --- unknown nodes stop -------------------------------------------------------------------------

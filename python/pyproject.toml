@@ -1,6 +1,6 @@
 [project]
 name = "django-orm-bridge"
-version = "0.2.1"
+version = "0.3.0"
 description = "Django as the only schema authority: generate Rust models (serde structs, optional SeaORM entities, WASM-ready) from Django models, with model logic shared from Django"
 readme = "README.md"
 keywords = ["django", "rust", "seaorm", "orm", "codegen", "wasm", "schema", "migrations"]
@@ -26,18 +26,25 @@ dependencies = ["django>=5.2"]
 
 [project.urls]
 Repository = "https://github.com/berecik/django_orm_bridge"
-Documentation = "https://github.com/berecik/django_orm_bridge/blob/main/README.md"
+Documentation = "https://github.com/berecik/django_orm_bridge/blob/main/docs/README.md"
+Changelog = "https://github.com/berecik/django_orm_bridge/blob/main/CHANGELOG.md"
 Issues = "https://github.com/berecik/django_orm_bridge/issues"
 
 [dependency-groups]
 dev = ["pytest", "pytest-django", "psycopg[binary]", "pillow"]
 
 [build-system]
-requires = ["hatchling"]
+# Pinned: the release job builds with exactly this backend. To bump it, change the version here,
+# run `uv build` and compare the file lists of the sdist and the wheel with the previous ones.
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["django_orm_bridge"]
+
+[tool.hatch.build.targets.sdist]
+# What a build needs, nothing else: no tests, fixtures, scripts or lock file.
+include = ["django_orm_bridge", "README.md", "LICENSE", "pyproject.toml"]
 
 [tool.pytest.ini_options]
 DJANGO_SETTINGS_MODULE = "tests.example.settings"

@@ -19,14 +19,25 @@ from .decorators import members_of
 from .fields import class_path
 from .translate import TranslationError, returns_of, translate
 
-FORMAT = 1
+# The version of the description's shape; a generator refuses a description of another one.
+# 2 (0.3): many-to-many entries name their through model's relations (`through_fields`).
+FORMAT = 2
 
 
 class ExportError(Exception):
     pass
 
 
+def require_postgresql(using: str = "default") -> None:
+    """Refuse a connection that is not PostgreSQL: the expressions are compiled for it, the column
+    types are read from it, and the generated code runs on it."""
+    vendor = connections[using].vendor
+    if vendor != "postgresql":
+        raise ExportError(f"django_orm_bridge needs a PostgreSQL database (the connection {using!r} is {vendor})")
+
+
 def describe(using: str = "default") -> dict:
+    require_postgresql(using)
     connection = connections[using]
     exported = _exported_models()
     labels = {m._meta.label for m in exported}
@@ -226,6 +237,10 @@ def _many_to_many(model, field, labels) -> dict:
         "name": field.name,
         "to": _target(model, field, labels),
         "through": _target(model, field, labels, to=field.remote_field.through),
+        # the through model's relations to this model and to the target
+        "through_fields": [field.m2m_field_name(), field.m2m_reverse_field_name()],
+        # a symmetrical relation to itself stores both directions
+        "symmetrical": bool(field.remote_field.symmetrical),
         "related_name": _accessor(field.remote_field),
     }
 
@@ -288,7 +303,31 @@ def _model(model, connection, labels, migrated) -> dict:
         "many_to_many": [_many_to_many(model, f, labels) for f in meta.local_many_to_many],
         "reverse": _reverse(model, labels),
         "members": [_member(model, m, connection) for m in members_of(model)],
+        "ordering": _ordering(model, own),
     }
+
+
+def _ordering(model, own) -> dict:
+    """`Meta.ordering`: `{"keys": [[attname, descending], ...]}` when every entry names one of the
+    model's own plain fields (or `pk`), else `{"not_carried": <why>}`: a relation path, a relation
+    (Django orders by the related model's ordering), an expression, `"?"`, a parent's field."""
+    keys = []
+    for entry in model._meta.ordering:
+        if not isinstance(entry, str):
+            return {"not_carried": f"{entry!r}: an expression"}
+        desc = entry.startswith("-")
+        name = entry.removeprefix("-")
+        if name == "?":
+            return {"not_carried": "'?': a random order"}
+        if "__" in name:
+            return {"not_carried": f"{entry}: a relation path"}
+        field = model._meta.pk if name == "pk" else next((f for f in own if f.name == name), None)
+        if field is None or field not in own:
+            return {"not_carried": f"{entry}: not a field of the model's own table"}
+        if field.is_relation and not field.primary_key:
+            return {"not_carried": f"{entry}: a relation, which Django orders by its model's ordering"}
+        keys.append([field.attname, desc])
+    return {"keys": keys}
 
 
 def _expression_sql(model, member, connection) -> str:

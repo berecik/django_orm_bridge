@@ -1,602 +1,228 @@
 # django_orm_bridge
 
-Code for other ORMs, generated from Django models. Today there is one target, `rust`: a crate
-with one struct per Django model, in two builds.
+[![PyPI](https://img.shields.io/pypi/v/django-orm-bridge)](https://pypi.org/project/django-orm-bridge/)
+[![crates.io](https://img.shields.io/crates/v/django_orm_bridge)](https://crates.io/crates/django_orm_bridge)
+[![docs.rs](https://img.shields.io/docsrs/django_orm_bridge)](https://docs.rs/django_orm_bridge)
+[![License: MIT](https://img.shields.io/crates/l/django_orm_bridge)](LICENSE)
 
-- **Plain** (the default): the models as serialisable data (serde, in the JSON form below), their
-  `@shared` members, the SQL of their `@expression` members as constants, and the migrations they
-  were generated from. No database crate: it builds for `wasm32-unknown-unknown`, so the same
-  models serve a browser or any other Rust that only reads and writes JSON.
-- **`seaorm`** (the crate's feature): the same structs are also
-  [SeaORM](https://www.sea-ql.org/SeaORM/) entities, with relations, Django's write-time defaults,
-  `on_delete` and the schema check against the database.
-
-Under both lies the support crate `django_orm_bridge` (`rust/`), with the same two builds.
+django_orm_bridge generates a Rust crate from Django models on **PostgreSQL** (PostGIS for
+geometry fields; other databases are refused), so Rust code (a service, a WebAssembly
+client, an offline cache) works with the same models as the Django project without defining them
+twice. The crate has one plain, serialisable struct per model (serde; it builds for
+`wasm32-unknown-unknown`), and with its feature `seaorm` the same structs are SeaORM entities.
+Model logic marked on the Django model is carried over: `@shared` translates a Python property to
+Rust, `@expression` compiles a Django expression to SQL. Each model has Django's interface in
+Rust, `Model::objects(&store).filter(..).order_by(..)`, over a store you choose: `MemoryStore`
+(rows in memory, no database) or `SeaOrmStore` (PostgreSQL). What cannot be carried over exactly
+is refused with a message naming the model and the member or field (for a member, the file and
+line too); nothing is approximated.
 
 **The rule it enforces: Django is the only schema authority.** Tables, columns, keys and
 migrations are defined by Django models and Django migrations, nowhere else. The Rust crate is
 generated from the models, never written by hand where the generator owns it, and it refuses
 (`ensure_schema`) a database whose applied migrations are not the ones it was generated from.
-Model logic that Rust needs as well is marked on the Django model with a decorator and carried
-over: `@shared` translates a Python member to Rust, `@expression` compiles a Django expression to
-SQL.
+
+## Install
+
+```sh
+pip install django-orm-bridge        # or: uv add django-orm-bridge
+```
+
+The project's database must be PostgreSQL. Add `"django_orm_bridge"` to `INSTALLED_APPS`. The
+generated crate depends on the support crate [`django_orm_bridge`](https://crates.io/crates/django_orm_bridge) from crates.io
+(`django_orm_bridge = "0.3"`). The Python package lives in `python/`, the support crate in `rust/`.
+
+## In one page
+
+The example [`examples/library`](examples/library/README.md), whose files these are (the test
+suite compares them and runs the program); [docs/quickstart.md](docs/quickstart.md) has every
+step, from an empty directory, and the PostgreSQL program. The Django models, with one member of
+each kind (`library/models.py`):
+
+<!-- file: examples/library/library/models.py -->
+```python
+from django.db import models
+from django.db.models import Count
+
+from django_orm_bridge import expression, shared
+
+
+class Author(models.Model):
+    name = models.CharField(max_length=100)
+    born = models.DateField(null=True)
+
+    @expression(Count("books"))
+    def book_count(self) -> int: ...
+
+
+class Tag(models.Model):
+    name = models.SlugField(unique=True)
+
+
+class Book(models.Model):
+    author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="books")
+    title = models.CharField(max_length=200)
+    subtitle = models.CharField(max_length=200, null=True)
+    price = models.DecimalField(max_digits=8, decimal_places=2)
+    published = models.DateTimeField(null=True)
+    tags = models.ManyToManyField(Tag, related_name="books")
+
+    @property
+    @shared
+    def display_title(self) -> str:
+        if self.subtitle:
+            return f"{self.title}: {self.subtitle}"
+        return self.title
+```
+
+On a migrated PostgreSQL database with rows (`manage.py migrate`, `manage.py loaddata library`):
+
+```sh
+python manage.py orm_bridge generate --target rust --out models_rs --crate-name library_models
+python manage.py orm_bridge parity --rows rows.json      # every row, in the models' JSON form
+```
+
+A Rust program that queries them like Django without a database (`offline/Cargo.toml`, then
+`offline/src/main.rs`):
+
+<!-- file: examples/library/offline/Cargo.toml -->
+```toml
+[package]
+name = "library_offline"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+library_models = { path = "../models_rs" }
+django_orm_bridge = "0.3"
+pollster = "0.4"
+serde_json = "1"
+```
+
+<!-- file: examples/library/offline/src/main.rs -->
+```rust
+use django_orm_bridge::types::Decimal;
+use django_orm_bridge::{MemoryStore, StoreError};
+use library_models::library::book::{self, BookLike, BookShared};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // the rows Django wrote with `python manage.py orm_bridge parity --rows rows.json`
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string("../rows.json")?)?;
+    let store = MemoryStore::new(library_models::registry());
+    store.load_parity_rows(&rows)?;
+    store.mark_all_complete()?; // it holds every row, so queries may answer from them
+    pollster::block_on(query(&store))?;
+    Ok(())
+}
+
+async fn query(store: &MemoryStore) -> Result<(), StoreError> {
+    // Book.objects.filter(price__lt=Decimal("20.00")).order_by("-published")
+    let cheap = book::Model::objects(store)
+        .filter(book::fields::PRICE.lt(Decimal::new(2000, 2)))
+        .order_by([book::fields::PUBLISHED.desc()])
+        .to_vec()
+        .await?;
+    for b in &cheap {
+        println!("{} | {}", b.display_title(), b.price); // display_title is the @shared member
+    }
+    println!(
+        "{} is by {}",
+        cheap[0].title,
+        cheap[0].author(store).await?.name
+    );
+
+    // Book.objects.get(title="Dune")
+    match book::Model::objects(store)
+        .get(book::fields::TITLE.exact("Dune"))
+        .await
+    {
+        Err(StoreError::DoesNotExist { model }) => println!("Dune: DoesNotExist ({model})"),
+        Err(other) => return Err(other),
+        Ok(found) => println!("Dune: {}", found.id),
+    }
+    Ok(())
+}
+```
+
+`cargo run` in `offline/` prints:
+
+<!-- output: offline -->
+```text
+The Dispossessed: An Ambiguous Utopia | 12.50
+A Wizard of Earthsea | 9.99
+Solaris | 11.00
+The Dispossessed is by Ursula K. Le Guin
+Dune: DoesNotExist (library.Book)
+```
+
+On PostgreSQL the same code takes `SeaOrmStore::new(db)` in place of the `MemoryStore`, with the
+feature `seaorm` ([quickstart, step 8](docs/quickstart.md#8-query-postgresql)).
+
+## What you get
+
+- **A generated crate** with one struct per model, plain or with SeaORM, regenerated files kept
+  apart from yours: [docs/generated-crate.md](docs/generated-crate.md).
+- **Django's JSON** for every field kind, so rows Django wrote read and write back unchanged:
+  [docs/json-form.md](docs/json-form.md).
+- **Model logic from Django**: `@shared`, `@expression`, `rust="native"`, with the accepted subset
+  and every refusal: [docs/decorators.md](docs/decorators.md).
+- **Django's interface in Rust**: `objects`, lazy querysets, relation accessors, `save`, `delete`,
+  `DoesNotExist`: [docs/django-interface.md](docs/django-interface.md).
+- **Queries as data**, typed lookups with Django's rules, a canonical JSON form:
+  [docs/queries.md](docs/queries.md).
+- **Two stores** under one contract, both tested against Django's own answers:
+  [docs/stores.md](docs/stores.md).
+- **Django's write-time behaviour** (defaults, `auto_now`, `on_delete`) with SeaORM:
+  [docs/writes.md](docs/writes.md); **a schema check** at start-up:
+  [docs/schema-check.md](docs/schema-check.md).
+- **Generated tests** that prove Rust reads Django's data and computes what Python computes:
+  [docs/generated-tests.md](docs/generated-tests.md).
+- **A CLI** with `--check` for CI and `explain`: [docs/commands.md](docs/commands.md).
+- The rest: [types and settings](docs/types-and-settings.md),
+  [differences from Django](docs/differences-from-django.md), [cookbook](docs/cookbook.md),
+  [upgrading](docs/upgrading.md), [developing](docs/developing.md); the index is
+  [docs/README.md](docs/README.md).
 
 ## Supported versions
 
 The policy: the newest feature release of Python, Django and Rust, and the two before it. The
-floors today, each checked in CI (`python_floor`, `rust_floor`) as well as the newest releases:
+floors today, each checked in CI (`python_floor`, `end_to_end_floor`, `rust_floor`) as well as the
+newest releases:
 
 | | Floor | Newest tested |
 |---|---|---|
 | Python | 3.13 (`requires-python`) | 3.15 |
 | Django | 5.2 | 6.1 |
 | Rust | 1.94 (`rust-version` of the support crate and of the generated `Cargo.toml`) | 1.96 |
-
-## Install and use
-
-The public repository is [github.com/berecik/django_orm_bridge](https://github.com/berecik/django_orm_bridge), under the
-[MIT license](LICENSE). It mirrors the GitLab repository where the work and the pipeline run.
-
-The Python package lives in `python/`, the Rust support crate in `rust/`.
-
-```sh
-pip install django-orm-bridge        # or: uv add django-orm-bridge
-```
-
-The package is on [PyPI](https://pypi.org/project/django-orm-bridge/) and the support crate on
-[crates.io](https://crates.io/crates/django_orm_bridge) ([docs.rs](https://docs.rs/django_orm_bridge)).
-Coding agents: see [AGENTS.md](AGENTS.md); Claude Code users can install the skill with
-`/plugin marketplace add berecik/django_orm_bridge` and
-`/plugin install django-orm-bridge@django-orm-bridge`.
-
-Add `"django_orm_bridge"` to `INSTALLED_APPS`. The management command `orm_bridge` has three
-actions; each takes `--database` (default `default`), the connection used to compile
-`@expression` members and, for `parity`, the rows read.
-
-```sh
-# the description of every exported model, as JSON: the only input of the generators
-python manage.py orm_bridge export --output models.json
-python manage.py orm_bridge export --output models.json --check   # exit 1 with a diff if it differs
-
-# the crate of a target
-python manage.py orm_bridge generate --target rust --out ../models_rs
-python manage.py orm_bridge generate --target rust --out ../models_rs --check
-
-# the Python values of the generated @shared members on every row, for the crate's parity test,
-# and every row of every model in the JSON form of the models, for its serde test
-python manage.py orm_bridge parity --out parity.json --rows rows.json
-```
-
-`generate` also takes `--crate-name` (the package name; by default the name in
-`<out>/Cargo.toml`, or `django_models` for a new crate, so `--check` compares the generated tests,
-which name the crate, with the name it was created with; a `Cargo.toml` that names no package
-stops: `<out>/Cargo.toml names no package; pass --crate-name`) and `--bridge-crate` (the Cargo dependency on the support crate, default
-`"0.2"`, the release on crates.io;
-pass a `path` or a `git` table to use another copy; it is written as given, and must be one line
-holding a TOML inline table or a version string; one that enables the support crate's `seaorm`
-feature itself gets a warning on stderr, as the crate's default build is then not database-free).
-With `--check` it writes nothing and exits 1 listing (on stderr) `not generated: <file>`,
-`differs: <file>`, `missing: <file>`, `stale: <file>` (a generated file a write would delete) and
-what an existing `Cargo.toml` lacks (see "Upgrading from 0.1"). Run it in CI next to
-`makemigrations --check`.
-
-`--target seaorm`, the target's name in 0.1, still works and says
-`the target "seaorm" is now "rust" (SeaORM is its feature "seaorm"); this name goes away in 0.3`.
-
-The description is the same on every supported Python: a member's union annotation is written
-`X | None` (`Optional[X]` included), so `export --check` does not depend on the Python version.
-
-A file the generator would rewrite that exists without the generated header is never overwritten:
-`generate` stops before writing anything with `<file> exists and is not a generated file; move it
-away or delete it` (for example your own `tests/smoke.rs`).
-
-A write reports what it keeps: `kept: src/custom/<app>/<model>.rs (its model is gone)` and
-`kept: src/generated/<file> (not a generated file)`.
-
-## The generated crate
-
-```
-Cargo.toml                    created once, yours
-src/lib.rs                    generated: <app>::<model> re-exports, SCHEMA_VERSION
-src/schema_version.rs         generated: the migrations the crate was made from
-src/generated/<app>/<model>.rs  generated: Model, members; with seaorm relations, writes, deletes
-src/custom/mod.rs             created once, yours: declare your own modules here
-src/custom/<app>/<model>.rs   created once, yours: the custom file of each model
-tests/serde.rs                generated: every row's JSON read as its model and written back
-tests/smoke.rs                generated (seaorm): every model inserted, read, updated, deleted
-tests/parity.rs               generated (seaorm): the @shared members against Python's values
-```
-
-**One struct per model.** `Model` always derives `serde::Serialize` and `serde::Deserialize`, and
-derives SeaORM's `DeriveEntityModel` through `cfg_attr` with the feature:
-
-```rust
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[cfg_attr(feature = "seaorm", derive(sea_orm::DeriveEntityModel))]
-#[cfg_attr(feature = "seaorm", sea_orm(table_name = "shapes_place"))]
-pub struct Model {
-    #[cfg_attr(feature = "seaorm", sea_orm(primary_key))]
-    pub id: i64,
-    #[serde(rename = "type")]
-    pub r#type: Option<String>,
-    pub created_date: Option<django_orm_bridge::types::DateTime>,
-    ...
-}
-```
-
-The generated `Cargo.toml` has `[features] default = []` and
-`seaorm = ["dep:sea-orm", "django_orm_bridge/seaorm"]`, with `sea-orm` optional: the default build
-has no SeaORM, SQLx or Tokio. Everything that names SeaORM (the relations, `Related`, the write
-and delete functions, `<name>_expr()`) is behind `#[cfg(feature = "seaorm")]`; the shared members
-(`<Model>Shared`, `Generated`), the `<NAME>_SQL` constants and `SCHEMA_VERSION` are plain. Its one
-dev-dependency, `tokio` (the runtime of the smoke and parity tests), is built by a plain
-`cargo test` as well, as Cargo has no optional dev-dependencies; a library build, the WASM one
-included, never builds it. A crate that uses the models with a database asks for the feature:
-
-```toml
-django_models = { path = "../models_rs", features = ["seaorm"] }
-```
-
-**The JSON form of a model** (serde, in both builds): its keys are the struct's field names, which
-are Django's `attname`s, as `Model.objects.values()` has them: a foreign key is `shop_id`, a keyword
-is itself (`type`, not `r#type`). Its values:
-
-| Field kind | JSON |
-|---|---|
-| integers, `FloatField`, `BooleanField`, text | a number, a boolean, a string |
-| `DecimalField` | a string at the column's `decimal_places` (`"0.00"`, `"10.50"`), never a number or an exponent |
-| `DateTimeField` | ISO 8601 with a numeric offset, `+00:00` for UTC (`"2026-12-14T10:00:00.120000+01:00"`, `"2026-12-14T20:23:07+00:00"`) |
-| `DateField` / `TimeField` | `"2026-12-14"` / `"10:00:00.000005"` |
-| `UUIDField` | a string |
-| `JSONField` | the value itself |
-| `BinaryField` | an array of bytes |
-| `GenericIPAddressField` | the address, as Django holds it (`"192.168.0.1"`) |
-| `FileField`, `ImageField` | the stored name |
-| geometry | `{"srid": 4326, "wkt": "POINT (19.9354 50.054)"}` |
-| None | `null` |
-
-Datetimes and times are written as Python's `isoformat()` writes them: microseconds as six
-digits when there are some, none when there are not, and a datetime's offset as `+hh:mm`, never
-`Z` (chrono's own serde would write `Z` and three-digit fractions, so the generated fields use
-`django_orm_bridge::serde_datetime` and `serde_time`; reading accepts `Z` and any fraction).
-`parity --rows` writes the same text, so a row of Django's JSON reads into the struct and writes
-back unchanged (`tests/serde.rs`). Decimals go through `django_orm_bridge::serde_decimal` at the
-column's scale, so they stay strings whatever features other crates enable in `rust_decimal`.
-
-What is guaranteed: **JSON text** is identical for Django-written JSON read into a model and
-written back. A row **read from the database through SeaORM** equals Django's row **as a value**:
-the structs compare equal, decimals are written at the column's scale as Django writes them (a
-zero, which the database returns as `0`, too), and a datetime is the same instant but comes back
-from `timestamptz` at UTC, so its text has `+00:00` where Django's has the current time zone's
-offset. Compare datetimes as instants, not as text.
-
-### Building for WebAssembly
-
-```sh
-rustup target add wasm32-unknown-unknown
-cargo check --target wasm32-unknown-unknown      # the plain build: no feature
-```
-
-The support crate's plain build pulls in chrono, rust_decimal, uuid (with `js` on wasm32),
-ipnetwork, geo-types, geozero (WKT and WKB only), serde, serde_json and thiserror; nothing that needs a socket, a clock or
-threads. The `seaorm` feature does not build for wasm32.
-
-A model or app whose Rust module would be `mod` (a model named `Mod`) gets the module `mod_`
-(`src/generated/<app>/mod_.rs`, `models::<app>::mod_`): the file `mod.rs` is the enclosing module's
-own. Two files on one path stop generation (`two files of the crate would be written to <path>`).
-
-**The two-file rule.** A generated file starts with
-`// Generated by django_orm_bridge. Do not edit; changes are overwritten.` and is rewritten on
-every run; a generated file no model accounts for any more is deleted, and only files carrying
-that header are ever deleted (under `src/generated/` and `tests/`; your own tests in `tests/` are
-never touched). A created-once file is written only when it is missing; after that it is yours
-and the generator never compares or overwrites it. Each generated model file pulls in its custom
-file (`#[path = "../../custom/<app>/<model>.rs"] pub mod custom;`).
-
-The custom file as it is created:
-
-```rust
-use super::{Model, ShopShared};
-
-impl ShopShared for Model {}
-
-#[cfg(feature = "seaorm")]
-#[sea_orm::entity::prelude::async_trait::async_trait]
-impl sea_orm::ActiveModelBehavior for super::ActiveModel {
-    async fn before_save<C: sea_orm::ConnectionTrait>(mut self, _db: &C, insert: bool) -> Result<Self, sea_orm::DbErr> {
-        super::apply_write_defaults(&mut self, insert);
-        Ok(self)
-    }
-}
-```
-
-- **Override a shared member** by writing it in the `impl <Model>Shared for Model` block, e.g.
-  `fn tier(&self) -> String { "mine".into() }`. The generated body stays reachable as
-  `super::Generated(self).tier()`.
-- **Write a native member** (`rust="native"`, below) in the same block: the trait requires it.
-- **Add your own write logic** to `before_save` (or other `ActiveModelBehavior` hooks), keeping the
-  `super::apply_write_defaults(&mut self, insert);` call, and anything else that names SeaORM under
-  `#[cfg(feature = "seaorm")]`, so the plain build still builds.
-
-## Upgrading from 0.1
-
-0.1 generated SeaORM-only code, and its created-once files (`Cargo.toml`, the custom files) are
-yours: the generator never edits them. In order:
-
-1. **Rename the target** in scripts and CI: `--target seaorm` becomes `--target rust` (the old name
-   works, with a notice, until 0.3), and `ORM_BRIDGE["TYPES"]["seaorm"]` becomes
-   `ORM_BRIDGE["TYPES"]["rust"]` (the old key is still read, and is deprecated). Template overrides
-   under `orm_bridge/seaorm/` are still used where `orm_bridge/rust/` has none, with a warning:
-   move them. A `TYPES` entry's `rust` type must build without SeaORM (name a plain type).
-2. **Change `Cargo.toml`** before generating: until it has the feature, `generate` stops, before
-   writing anything, with `Cargo.toml has no feature "seaorm": add the [features] block and make
-   sea-orm optional (see README, Upgrading from 0.1)`, and `--check` lists the same line. Add the
-   block, `optional = true` on `sea-orm`, and `serde`, and move the support crate to `0.2`:
-
-   ```toml
-   [features]
-   default = []
-   seaorm = ["dep:sea-orm", "django_orm_bridge/seaorm"]
-
-   [dependencies]
-   django_orm_bridge = "0.2"
-   sea-orm = { version = "1.1.20", optional = true, default-features = false, features = [...as before...] }
-   serde = { version = "1", features = ["derive"] }
-   ```
-
-   Leave `features` off the support crate: the crate's own `seaorm` feature turns it on.
-3. **Generate.** The generated files are rewritten and the custom files are left byte for byte as
-   they are. The `seaorm` build works at once (`cargo test --features seaorm`): 0.1's custom
-   files only name what that build has.
-4. **Gate the custom files** for the plain build. After a write, `generate` warns, listing every
-   custom file that names SeaORM, or what the generated module has only with the feature
-   (`ActiveModel`, `Entity`, `apply_write_defaults`, ...), outside `#[cfg(feature = "seaorm")]`.
-   Put that line on each item that names SeaORM: the `use sea_orm...` lines, the `use
-   super::{ActiveModel, ..., apply_write_defaults}` line (split off what the plain build has, `use
-   super::{Model, <Model>Shared};`) and the `impl ActiveModelBehavior` block with its
-   `#[async_trait]`:
-
-   ```rust
-   #[cfg(feature = "seaorm")]
-   use sea_orm::entity::prelude::*;
-   ```
-
-   or put `#![cfg(feature = "seaorm")]` on a file that is only for the database.
-5. **Ask for the feature** where the models are used with a database:
-   `django_models = { ..., features = ["seaorm"] }`. Code that named SeaORM's types for columns
-   (`DateTimeWithTimeZone`, `Decimal`, `Json`, ...) gets the same types under
-   `django_orm_bridge::types`.
-
-## Decorators
-
-```python
-from django_orm_bridge import expression, shared
-
-class Product(models.Model):
-    price_cents = models.IntegerField(default=0)
-
-    @property
-    @shared
-    def tier(self) -> str:
-        if self.price_cents >= 10000:
-            return "premium"
-        else:
-            return "standard"
-
-class Shop(models.Model):
-    @expression(Count("products"))
-    def product_count(self) -> int: ...
-
-    @shared(rust="native")
-    def score(self) -> float:
-        ...   # anything; Rust gets its own implementation
-```
-
-A return annotation is required on every member (`<qualname>: a return type annotation is
-required`). Postponed annotations (`from __future__ import annotations`, or a quoted annotation)
-are evaluated in the member's module; one that cannot be stops: `<file>:<line>: the return
-annotation '<text>' cannot be resolved: <error>`. `rust=` takes `"generated"` (the default) or
-`"native"`; anything else raises `ValueError` when the model is defined.
-
-### `@shared`: Python translated to Rust
-
-The member's source is translated to an expression tree and printed as Rust. The generated body
-is the default method of `<Model>Shared`; call it on a model as `shop.lon()` with the trait in
-scope. Only this subset is accepted:
-
-| Construct | Accepted |
-|---|---|
-| Function | a method or `@property` with `self` as the only parameter; an optional docstring |
-| Return annotation | `int`, `float`, `bool`, `str`, or one of them `\| None` (`Optional[...]`) |
-| Statements | `return` and `if` / `elif` / `else` that return on every path; statements after an `if` without `else` are its `else` |
-| Fields | `self.<field>` of the model's own table (fields of abstract bases included, not those of a multi-table parent): integer fields (`int`), `FloatField` (`float`), `BooleanField` (`bool`), `CharField`, `TextField`, `SlugField`, `EmailField`, `URLField`, `FilePathField`, `GenericIPAddressField` (`str`); a foreign key's own column `self.<name>_id`; a point field's `.x` and `.y`; a file field's `.url` once its truthiness is checked, when the field is stored in a plain `FileSystemStorage` on `MEDIA_URL`; other field types only in a `None` test |
-| Literals | `int`, `float`, `bool`, `str`, `None`; a negative number |
-| Arithmetic | `+ - * / // %` on numbers (`/` always gives a float); `str + str` |
-| Comparisons | one operator, no chains: `== != < <= > >=` on numbers and on strings, `== !=` on bools; `is None` / `is not None` on a nullable field (not a file field) |
-| Logic | `and`, `or`, `not`; `x if c else y`; a condition may test a field's truthiness (`int`, `float`, `bool`, `str`, file) |
-| Strings | f-strings with plain `{expr}` of `int`, `float`, `bool`, `str` (no `!r`, no format spec); `.lower()`, `.upper()`, `.strip()`, `.startswith(s)`, `.endswith(s)` |
-| None | a nullable field must be narrowed first: `if self.f is not None`, `if self.f`, and chains of `and` / `or` narrow it |
-
-Python's semantics are kept: `//` and `%` floor, `/` divides as floats, a float in an f-string
-prints as Python's `str(float)`, truthiness is Python's, integers are `i64`, an IP address field
-is the text Python holds, a file URL is `settings::media_url` joined like Django's
-`FileSystemStorage.url` (set the base with `django_orm_bridge::settings::set_media_url`, Django's
-`MEDIA_URL`; the default is `/media/`).
-
-Anything else stops `export` and `generate`; nothing is approximated. The refusals, each
-prefixed with `<file>:<line>: `:
-
-- `unsupported construct: <construct>` (any construct outside the table, including an
-  unsupported annotation)
-- `unsupported construct: truthiness of <type> field self.<field>`
-- `self.<field> can be None here; handle None first`
-- `self.<field> can be empty here; check it first` (a file's `.url` without a truthiness check)
-- `self.<field> is not a field of <Model>`
-- `self.<field> is a relation; members that follow a relation are not translated`
-- `self.<field> is a field of the parent model <app.Parent>; members that reach a parent row are not
-  translated` (multi-table inheritance: the column is in the parent's table, not the child's entity)
-- `self.<field>.url: the field is stored in <storage class>, whose URLs are not translated (only a
-  plain FileSystemStorage on MEDIA_URL is); write the member with rust="native"` (S3 or any other
-  storage, or a `FileSystemStorage` with its own `location` or `base_url`)
-- `the return annotation '<text>' cannot be resolved: <error>`
-- `returns <type> on some path but is annotated <type>`
-- `source of <qualname> is not available: <error>`
-
-The `rust` target can also refuse: `<app.Model>.<member>: no Rust type for the annotation <annotation>`,
-`<app.Model>.<member>: no Rust type for the result type <type>`, `self.<field>: no faithful
-conversion of <rust type> to a Python <type>` (a field mapped by `TYPES` to another Rust type) and
-`integer literal <value> does not fit i64`.
-
-### `@expression`: a Django expression as SQL
-
-`@expression(<Django expression>)` makes the member a read-only value computed by the database
-(reading it on a saved instance runs one query; it needs a saved row). The export compiles the
-expression to SQL correlated to the model's own table, and the generated file gets the SQL as a
-constant, in both builds, and with the `seaorm` feature an expression built from it:
-
-```rust
-pub const PRODUCT_COUNT_SQL: &str = "(SELECT COUNT(...) ... WHERE \"U0\".\"id\" = (\"shop_shop\".\"id\") ...)";
-pub fn product_count_expr() -> sea_orm::sea_query::SimpleExpr  // Expr::cust(PRODUCT_COUNT_SQL)
-```
-
-With SeaORM, as a column, in a filter and in an order:
-
-```rust
-use sea_orm::sea_query::ExprTrait;   // gt, gte, eq... on the expression
-
-let rows: Vec<(i64, i64)> = shop::Entity::find()
-    .select_only()
-    .column(shop::Column::Id)
-    .expr_as(shop::product_count_expr(), "product_count")
-    .filter(shop::product_count_expr().gt(0))
-    .order_by_desc(shop::product_count_expr())
-    .into_tuple()
-    .all(&db)
-    .await?;
-```
-
-With SQLx (or any SQL), the constant:
-
-```rust
-let rows: Vec<(i64, i64)> = sqlx::query_as(&format!("SELECT id, {} FROM shop_shop", shop::PRODUCT_COUNT_SQL))
-    .fetch_all(&pool)
-    .await?;
-```
-
-The limit: the SQL is a correlated subquery that names the outer table by its real name
-(`"shop_shop"."id"`), so the outer query must select from that table without an alias. A native
-expression (`rust="native"`) has no SQL constant.
-
-An expression that does not compile stops the export:
-`<app.Model>.<member>: cannot compile the expression to SQL: <error>`.
-
-### `rust="native"`
-
-`@shared(rust="native")` and `@expression(..., rust="native")` are not translated: the trait
-`<Model>Shared` requires them and you write them in the custom file. A native shared member is
-`fn <name>(&self) -> <type>`; a native expression is `fn <name>_expr() -> SimpleExpr` (no
-`self`), declared and written under `#[cfg(feature = "seaorm")]`, and the generated file still
-exposes the free function `<name>_expr()`, so callers use one spelling either way. A native expression whose SQL does not compile is accepted.
-
-## Types and settings
-
-| Django field | Rust type |
-|---|---|
-| `AutoField`, `IntegerField`, `PositiveIntegerField` | `i32` |
-| `BigAutoField`, `BigIntegerField`, `PositiveBigIntegerField` | `i64` |
-| `SmallAutoField`, `SmallIntegerField`, `PositiveSmallIntegerField` | `i16` |
-| `CharField`, `TextField`, `FileField` (and their subclasses) | `String` |
-| `BooleanField` | `bool` |
-| `FloatField` | `f64` |
-| `DecimalField` | `django_orm_bridge::types::Decimal` (`rust_decimal`) |
-| `DateTimeField` / `DateField` / `TimeField` | `django_orm_bridge::types::{DateTime, Date, Time}` (`chrono`, a `DateTime` with its offset) |
-| `UUIDField` | `django_orm_bridge::types::Uuid` |
-| `JSONField` | `django_orm_bridge::types::Json` (`serde_json::Value`) |
-| `BinaryField` | `Vec<u8>` |
-| `GenericIPAddressField` | `django_orm_bridge::types::IpNetwork` (`ipnetwork`), JSON through `django_orm_bridge::serde_ip` |
-| `GeometryField` and its subclasses (`geometry(<type>,<srid>)` and `geography(<type>,<srid>)` columns, 2D) | `django_orm_bridge::Geometry` |
-| `ForeignKey`, `OneToOneField` | the type of the column it points to |
-
-A nullable column is `Option<T>`. A field class is matched with its bases, most specific first.
-A spatial column travels as EWKB: `select_as = "bytea"` and `save_as = "geometry"` (or
-`"geography"` for `geography=True`), which PostGIS casts both ways. `Geometry` holds 2D geometries
-of every kind (`Geometry::point(x, y, srid)`, `Geometry::from_wkt(wkt, srid)`); a column with a Z or
-M coordinate (`dim=3`) stops generation (`<app.Model>.<field>: <db type> columns are not supported;
-django_orm_bridge::Geometry holds 2D geometries only`), as reading it would drop the coordinate.
-Field names that are Rust keywords become raw identifiers (`r#type`). An unmapped class stops:
-`<app.Model>.<field>: no rust type for <class>; add it to ORM_BRIDGE['TYPES']['rust']`.
-
-The `ORM_BRIDGE` setting:
-
-```python
-ORM_BRIDGE = {
-    # app labels or app.Model labels (any case); without INCLUDE every model is exported
-    "INCLUDE": ["shop", "auth.User"],
-    "EXCLUDE": ["shop.Tagged"],
-    # per target, a field class (dotted path) -> its Rust type (one that builds without SeaORM),
-    # SeaORM column attributes and a sample value, and optionally "serde_with", a module for
-    # #[serde(with = ...)]. The key "seaorm" (0.1's) is still read, and is deprecated: use "rust"
-    "TYPES": {"rust": {
-        "django.db.models.DurationField": {"rust": "i64", "attrs": [], "sample": "1"},
-    }},
-}
-```
-
-An entry that is no installed app or model stops (`ORM_BRIDGE['INCLUDE'] names '<entry>', which
-is not an installed app or model`), and so does a relation to an excluded model (`<app.Model>.<field>
-points to <app.Model>, which is excluded`). Proxy models are not exported (a relation to a proxy
-points to its concrete model); unmanaged ones are.
-
-## Writes from Rust
-
-Django fills field defaults and `auto_now` in `Model.save()`, and follows `on_delete` in Python:
-the database does neither. Each generated model file has:
-
-- **`apply_write_defaults(model, insert)`**, called by the custom file's `before_save`: on insert,
-  the default of every column left `NotSet` and the `auto_now_add` timestamps (set even over a value
-  given, as Django does); on every save, the `auto_now` timestamps. Defaults applied: JSON
-  constants, `Decimal`, `UUID`, `date`, `time`, aware `datetime`, a 2D GEOS `Point` (one without an
-  SRID takes the field's, as Django saves it), and the callables `dict`, `list`, `timezone.now`,
-  `uuid.uuid4`. A default with no exact Rust form is a comment in that function: set the column
-  yourself. That is another callable (a `functools.partial` too), a constant that does not fit the
-  column, a naive `datetime` (its instant depends on Django's `TIME_ZONE`), an aware `time`, a
-  point in another SRID (Django would transform it), another geometry, or any other object. The
-  description (`export`) carries such a constant as `{"kind": "constant", "type": ..., "value":
-  <text>}`, and anything else as `{"kind": "opaque", "repr": ...}`.
-- **`insert_many(db, rows)`**: `Entity::insert_many` with the write defaults applied to every row.
-  The rows of one call may set different columns: a column some row sets is inserted for every
-  row, as NULL where a row leaves it `NotSet` and no write default fills it.
-- **`update_many()`**: `Entity::update_many()` with the `auto_now` columns already set to now.
-- **`delete_cascade(db, pk)`**: deletes the row as Django's `Model.delete()` does, in one
-  transaction, and returns the number of rows deleted (0 when there is no row `pk`). Like Django's
-  collector it finds every row first and writes after: `PROTECT` refuses the whole delete before
-  anything is written (`BridgeError::Protected`); `RESTRICT` refuses unless the same delete removes
-  the restricting rows; `CASCADE` deletes them in turn (each row once, cycles included);
-  `SET_NULL` and `SET_DEFAULT` (a constant default) update them; `DO_NOTHING` and the
-  database-level `DB_*` forms are left to the database.
-
-## `ensure_schema`
-
-```rust
-django_orm_bridge::ensure_schema(&db, &django_models::SCHEMA_VERSION).await?;
-```
-
-Compares `django_migrations` with the migrations the crate was generated from, for the apps the
-crate covers (rows of other apps are ignored): every expected migration must be applied and no
-other migration of those apps may be. A squashed migration counts as applied when it is or when
-everything it replaces is, and what it replaces is never unexpected. `hash` identifies the
-generated list and is not compared. Errors: `BridgeError::Schema { missing, unexpected }` and
-`BridgeError::NoMigrationsTable`. Call it on a connection, not inside a transaction (a missing
-table aborts the transaction).
-
-Once a squash is transitioned (the migrations it replaced deleted from the app, and its `replaces`
-removed), Django ignores the rows those migrations left in `django_migrations`; `ensure_schema`
-reports them as unexpected. Clear them with `python manage.py migrate <app> --prune` (or delete the rows
-by app and name).
-
-## The generated tests
-
-`tests/serde.rs` runs in the plain build; the other two need the feature and the database of
-`DATABASE_URL`. A CI job for a generated crate, with `rows.json` and `parity.json` written by
-`manage.py orm_bridge parity --rows rows.json --out parity.json` on the same database:
-
-```sh
-BRIDGE_ROWS_FILE=rows.json cargo test                     # plain: serde.rs
-DATABASE_URL=... BRIDGE_PARITY_FILE=parity.json BRIDGE_MEDIA_URL=... cargo test --features seaorm
-cargo check --target wasm32-unknown-unknown               # the plain build for the browser
-```
-
-`parity --rows` is what the serde test reads: the rows Django holds, in the JSON form, so the
-test proves that Rust reads Django's data and writes it as Django would, without a database. Each
-entry is `{"model": "app.Model", "row": {...}}`; a model with `FloatField` columns also gets
-`"floats"`, the exact bits of each as hex (`{"value": "0x3fb999999999999a", "maybe": null}`), which
-the test compares with `f64::to_bits()` of the field read: comparing JSON numbers as numbers
-would not catch a lossy parse, nor tell `-0.0` from `0.0`.
-
-- **`tests/serde.rs`** reads every row of `manage.py orm_bridge parity --rows rows.json` as its
-  model and writes it back, comparing the JSON exactly: `BRIDGE_ROWS_FILE=rows.json cargo test
-  --test serde`. A datetime is written in Django's current time zone; a naive one (`USE_TZ =
-  False`) stops `parity --rows`, as the JSON form needs an offset. It fails on a model the
-  crate does not have, on a row that differs or does not read, and on a file with entries none of
-  which it compared. Without `BRIDGE_ROWS_FILE` it is skipped.
-
-- **`tests/smoke.rs`** first calls `ensure_schema`, then inserts one row of every managed model,
-  parents first, from the type map's samples, reads it back and compares every column it set,
-  updates one column and compares it, and deletes its rows children first through
-  `delete_cascade`. It runs in a transaction with constraints checked immediately and rolls it
-  back, so it leaves no rows behind even when it fails (sequences of auto-increment keys still
-  advance). Unmanaged models are not inserted.
-  A model that needs a row of itself, or a cycle of non-nullable relations, stops generation:
-  `smoke test: cycle of required relations through <models>`.
-- **`tests/parity.rs`** checks that the generated bodies compute what Python computes. Write the
-  Python values with `manage.py orm_bridge parity --out parity.json` on a database with rows, then
-  run `BRIDGE_PARITY_FILE=parity.json BRIDGE_MEDIA_URL=<MEDIA_URL> DATABASE_URL=<same database>
-  cargo test --features seaorm --test parity`. Two integers compare as integers; any other two
-  numbers compare as `f64` with `==`, so a float compares exactly (the file holds the shortest
-  text of each double, read back exactly), `-0.0` equals `0.0`, and an int equals a float of the
-  same value (an int beyond 2^53 is rounded to `f64` first). Infinities and NaN are written
-  `{"float": "inf"}`, `{"float": "-inf"}`, `{"float": "nan"}` and compare by that text, so NaN
-  equals NaN. A row on which the Python member raised `ZeroDivisionError` or `OverflowError`, the
-  accepted differences below, is skipped and counted; any other exception stops `orm_bridge
-  parity`, naming model, pk and member, and so does a primary key with no JSON form (only ints,
-  strings and UUIDs have one). The test fails on a member the crate does not have, and on a file
-  with entries none of which it compared. Without `BRIDGE_PARITY_FILE` it is skipped.
-
-## Differences from Django
-
-- Signals and model validation (`clean`, `full_clean`, validators) do not run for writes from Rust.
-- SeaORM's own `Entity::insert_many` / `Entity::update_many` skip the write defaults; use the
-  generated `insert_many` / `update_many`.
-- The generated `update_many` refreshes `auto_now` columns, where Django's `QuerySet.update` does not.
-- Django's implicit `""` for a non-null text field without a default is not applied: an insert
-  that leaves it `NotSet` fails on the `NOT NULL` constraint.
-- `DateField` / `TimeField` `auto_now(_add)` take the date or time in the process's local time
-  zone (`TZ`), where Django uses its `TIME_ZONE`.
-- True division (`/`) by zero gives `inf` or `NaN` where Python raises `ZeroDivisionError`; `//`
-  and `%` by zero panic where Python raises.
-- Integers are `i64`: arithmetic that leaves its range overflows where Python's integers grow.
-  True division converts both integers to `f64` first, so above 2^53 it can differ from Python,
-  which divides the exact integers, and Python raises `OverflowError` for an integer too large for
-  a float where Rust's `i64` never is.
-- `delete_cascade` finds the rows to follow with one `IN (...)` list per relation and step, not in
-  batches as Django does: a delete that reaches more than 65,535 rows through one relation fails
-  on PostgreSQL's limit of bind parameters.
-- `delete_cascade` reports only the first refusal, uses one error variant
-  (`BridgeError::Protected`) for both `PROTECT` and `RESTRICT`, and does not mirror signals,
-  multi-table inheritance parents or generic relations.
-- The key of an automatic many-to-many table (`User.groups.through`) is described as the
-  migration state builds it under the current `DEFAULT_AUTO_FIELD`, which is what a migration
-  creates today. A table created before that setting changed keeps its older key type; the export
-  cannot see that, and the smoke test (reading the key back) fails on it.
-- Setters and members that follow a relation (`self.shop.name`) are not translated; write them
-  natively. So are members that read a field of a multi-table parent (a child inherits them: override
-  them in the child with `@shared(rust="native")`), and `.url` of a file field on a storage other
-  than the plain `FileSystemStorage`.
-- Geometry is 2D; columns with a third coordinate stop generation.
-
-## Adding a target
-
-A target is a package `django_orm_bridge/targets/<name>/` whose module exposes `target`, an
-instance of `django_orm_bridge.targets.Target`: its `render(description, crate_name,
-bridge_crate)` returns a `django_orm_bridge.generate.Rendered` (files rewritten every run, and
-files created once). Its templates live in `django_orm_bridge/templates/orm_bridge/<name>/`, and a
-project overrides one by putting a template of the same name in its own templates. `generate
---target <name>` then works with the same two-file rule.
-
-## Developing
-
-```sh
-docker compose up -d db                     # PostGIS on 127.0.0.1:5444
-cd python && uv run pytest -W error         # -m "not rust" skips the tests that run Cargo
-cd rust && cargo test --no-default-features && cargo test --features seaorm
-cd rust && cargo check --target wasm32-unknown-unknown --no-default-features
-```
-
-The example project (`python/tests/example/`) reads its database from `BRIDGE_DB_HOST`,
-`BRIDGE_DB_PORT`, `BRIDGE_DB_NAME`, `BRIDGE_DB_USER` and `BRIDGE_DB_PASSWORD`; the support crate's
-tests from `BRIDGE_DATABASE_URL`. `tests/test_e2e.py` generates the example crate, fills a fresh
-database through the Django ORM, writes the parity and rows files and runs the crate's tests with
-`tests/e2e/*.rs` added, in three builds: plain (`cargo test`, only the serde test has tests),
-with `--features seaorm` against the database (smoke, parity and `tests/e2e/*.rs`), and `cargo
-check --target wasm32-unknown-unknown` (needs `rustup target add wasm32-unknown-unknown`).
-`tests/data/crate_0_1/` is a crate as 0.1.0 generated it, which the tests upgrade.
+| PostgreSQL (PostGIS for geometry fields) | what the Django release requires (14 for Django 5.2); only 18 is tested | 18 (PostGIS 3.6) |
+| SeaORM (feature `seaorm`) | 1.1.x (SQLx 0.8) | 1.1.20 |
+
+0.3 is built on **SeaORM 1.1.x** (SQLx 0.8). The support crate's public API names types of
+SeaORM, chrono, rust_decimal, uuid, serde_json and ipnetwork (`types::IpNetwork` is ipnetwork
+0.20, SeaORM 1.1's, in the plain build too), so a new major version of any of them is a breaking
+release of this crate; SeaORM 2 support is planned as such a release. `python_floor` runs the
+tests without Cargo and `end_to_end_floor` the Cargo tests (the generated crates, their proof
+against Django, the example) on the floors of Python and Django.
+
+## For coding agents (Claude Code, and others)
+
+- [AGENTS.md](AGENTS.md): the rules, for a project that uses the tool and for this repository;
+  every generated crate also gets an `AGENTS.md` of its own. In detail:
+  [docs/for-agents.md](docs/for-agents.md).
+- A Claude Code skill (`skills/django-orm-bridge/`), installed as a plugin:
+  `/plugin marketplace add berecik/django_orm_bridge`, then
+  `/plugin install django-orm-bridge@django-orm-bridge`.
+- [llms.txt](llms.txt): an index of the documentation with raw URLs, one page at a time;
+  [llms-full.txt](llms-full.txt): this README and every docs page in one file.
+- [Context7](https://context7.com): the library is listed there; `context7.json` sets what it
+  indexes and its rules.
+- `python manage.py orm_bridge explain <app.Model>[.<member>] [--format json]`: what the tool makes
+  of a model or member (the Rust method, the SQL, or the refusal) without generating anything.
+
+## Project
+
+The public repository is [github.com/berecik/django_orm_bridge](https://github.com/berecik/django_orm_bridge).
+It mirrors the GitLab repository where the work and the pipeline run.
+[CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) ·
+[MIT license](LICENSE)

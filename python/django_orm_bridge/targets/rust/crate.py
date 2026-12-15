@@ -2,8 +2,10 @@
 
 Every model gets a generated file (rewritten on every run) and a custom file (created once). The
 generated file holds `Model`, one struct that always derives serde and is a SeaORM entity with the
-crate's `seaorm` feature, and `<Model>Shared`, a trait whose default methods are the generated
-bodies of the `@shared` members; with the feature, also the relations, the write and delete
+crate's `seaorm` feature; its interface `<Model>Like`, metadata (`BridgeModel`) and field handles
+(`fields`, see `interface.py`); and `<Model>Shared: <Model>Like`, a trait whose default methods are
+the generated bodies of the `@shared` members, written against the interface, so they run on any
+implementation of it; with the feature, also the relations, the write and delete
 functions and a `<name>_expr()` function per `@expression` member. The custom file implements the
 trait and, with the feature, `ActiveModelBehavior`, so overriding a member there survives every
 regeneration. The crate's `tests/` gets a serde test, which needs no database, and a smoke test and
@@ -23,9 +25,10 @@ from pathlib import Path
 from django.template import Context, Engine, TemplateDoesNotExist, engines
 from django.template.backends.django import DjangoTemplates
 
+from ...export import FORMAT
 from ...generate import CUSTOM_DIR, GENERATED_DIR, GENERATED_HEADER, TESTS_DIR, Rendered
 from .. import TargetError
-from . import parity, serde, smoke, types, writes
+from . import interface, parity, serde, smoke, types, writes
 from .names import snake, upper_camel
 from .printer import print_expr
 
@@ -33,12 +36,12 @@ HEADER_GENERATED = GENERATED_HEADER
 HEADER_ONCE = "// Created once by django_orm_bridge. This file is yours; it is never overwritten."
 
 # The oldest Rust release the generated crate builds on, as the support crate's `rust-version`:
-# two releases before the newest one in use (see the README's supported versions).
+# two releases before the newest one in use (see the supported versions in the README).
 RUST_VERSION = "1.94"
 # The SeaORM line and features of the support crate (`rust/Cargo.toml`), plus decimals.
 SEA_ORM_VERSION = "1.1.20"
 SEA_ORM_FEATURES = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-chrono", "with-json", "with-uuid",
-                    "with-ipnetwork", "with-rust_decimal"]
+                    "with-ipnetwork", "postgres-array", "with-rust_decimal"]
 
 # The crate's own top-level modules, which an app module must not shadow.
 _CRATE_MODULES = (GENERATED_DIR.removeprefix("src/"), CUSTOM_DIR.removeprefix("src/"))
@@ -63,7 +66,7 @@ _legacy_used: list[str] = []
 def _template(name: str):
     """`orm_bridge/rust/<name>.tmpl` from the project's Django template engine, so a project overrides
     one by name. A project's override under the former folder, `orm_bridge/seaorm/`, is used where
-    the project has none under `orm_bridge/rust/` (and reported, as that name goes away in 0.3)."""
+    the project has none under `orm_bridge/rust/` (and reported, as that name goes away in 0.4)."""
     engine = next((e.engine for e in engines.all() if isinstance(e, DjangoTemplates)), None) or _fallback_engine()
     found = engine.get_template(f"orm_bridge/rust/{name}.tmpl")
     if Path(found.origin.name).resolve().is_relative_to(_OWN_TEMPLATES):
@@ -372,43 +375,70 @@ def _expression(entity: _Entity, member: dict) -> tuple[str | None, str | None, 
     return None, constant, function
 
 
+def _generated_method(label: str, member: dict) -> tuple[str, str, str]:
+    """A generated `@shared` member's method name, return type and body expression."""
+    name = types.method_name(member["name"], label)
+    _, optional = _annotation(member, label)
+    tree = member["tree"]
+    expr = print_expr(tree)
+    returns = _tree_type(tree["type"], f"{label}.{member['name']}")
+    if optional and not isinstance(tree["type"], dict):
+        expr, returns = f"Some({expr})", f"Option<{returns}>"
+    return name, returns, expr
+
+
+def shared_method(label: str, member: dict) -> str:
+    """The default method a generated `@shared` member becomes in `<Model>Shared`."""
+    name, returns, expr = _generated_method(label, member)
+    return f"fn {name}(&self) -> {returns} {{\n    {expr}\n}}"
+
+
 def _shared(entity: _Entity) -> tuple[list[str], list[str]]:
-    """The trait of the shared members and the struct holding their generated bodies when there are
-    some, and the SQL constants of the `@expression` members; and their functions, which name SeaORM."""
-    methods, bodies, constants, expressions = [], [], [], []
+    """The trait of the shared members, whose default methods are the generated bodies, written
+    against the model's interface; the `Generated` wrapper when there are some; the SQL constants of
+    the `@expression` members. And the members' functions, which name SeaORM."""
+    methods, generated, natives, constants, expressions = [], [], [], [], []
     for member in entity.desc["members"]:
         if member["kind"] == "expression":
             declared, constant, function = _expression(entity, member)
-            methods += [declared] if declared else []
+            if declared:
+                methods.append(declared)
+                name = types.rust_name(f"{member['name']}_expr", entity.label)
+                natives.append(f"    {CFG_SEAORM}\n    fn {name}() -> sea_orm::sea_query::SimpleExpr {{\n"
+                               f"        T::{name}()\n    }}")
             constants += [constant] if constant else []
             expressions.append(function)
             continue
-        name = types.rust_name(member["name"], entity.label)
+        name = types.method_name(member["name"], entity.label)
         declared, optional = _annotation(member, entity.label)
         if member["rust"] == "native":
             methods.append(f"    fn {name}(&self) -> {declared};")
+            natives.append(f"    fn {name}(&self) -> {declared} {{\n        self.0.{name}()\n    }}")
             continue
-        tree = member["tree"]
-        expr = print_expr(tree)
-        returns = _tree_type(tree["type"], f"{entity.label}.{member['name']}")
-        if optional and not isinstance(tree["type"], dict):
-            expr, returns = f"Some({expr})", f"Option<{returns}>"
-        bodies.append(f"    pub fn {name}(&self) -> {returns} {{\n        {expr}\n    }}")
-        methods.append(f"    fn {name}(&self) -> {returns} {{\n"
-                       f"        Generated(std::borrow::Borrow::borrow(self)).{name}()\n    }}")
-    doc = (f"/// The shared members of {entity.label}: generated from the Python source, or written natively\n"
-           "/// in the custom file, which may also override a generated one.\n")
-    head = f"pub trait {entity.trait}: std::borrow::Borrow<Model>"
+        _, returns, expr = _generated_method(entity.label, member)
+        methods.append(f"    fn {name}(&self) -> {returns} {{\n        {expr}\n    }}")
+        generated.append(f"    pub fn {name}(&self) -> {returns} {{\n"
+                         f"        <Self as {entity.trait}>::{name}(self)\n    }}")
+    like = interface.like_trait(entity)
+    doc = (f"/// The shared members of {entity.label}: generated from the Python source as default methods written\n"
+           f"/// against [`{like}`], or written natively. `impl {entity.trait} for <type> {{}}` gives them to an\n"
+           "/// implementation of the interface, which may override any of them (`Model`'s is in the custom file).\n")
+    head = f"pub trait {entity.trait}: {like}"
     trait = doc + (f"{head} {{}}" if not methods else f"{head} {{\n" + "\n\n".join(methods) + "\n}")
-    if not bodies:
+    if not generated:
         return [trait, *constants], expressions
+    shared_impl = f"impl<T: {entity.trait}> {entity.trait} for Generated<'_, T>"
     return [
-        "/// The generated bodies of the shared members, which the trait's methods use by default.\n"
-        "pub struct Generated<'a>(pub &'a Model);",
-        "impl std::ops::Deref for Generated<'_> {\n    type Target = Model;\n\n"
-        "    fn deref(&self) -> &Model {\n        self.0\n    }\n}",
-        "impl Generated<'_> {\n" + "\n\n".join(bodies) + "\n}",
         trait,
+        f"/// The generated bodies of the shared members on an implementation of [`{like}`] (`Model` when\n"
+        "/// not named), whatever that implementation overrides: `Generated(self).tier()`. Native members are\n"
+        "/// passed to the wrapped value: do not call a native member from itself through `Generated`.\n"
+        "pub struct Generated<'a, T = Model>(pub &'a T);",
+        "impl<T> std::ops::Deref for Generated<'_, T> {\n    type Target = T;\n\n"
+        "    fn deref(&self) -> &T {\n        self.0\n    }\n}",
+        interface.generated_delegation(entity),
+        (f"{shared_impl} {{}}" if not natives else f"{shared_impl} {{\n" + "\n\n".join(natives) + "\n}"),
+        f"impl<T: {entity.trait}> Generated<'_, T> {{\n" + "\n\n".join(generated) + "\n}",
         *constants,
     ], expressions
 
@@ -419,15 +449,22 @@ def _shared(entity: _Entity) -> tuple[list[str], list[str]]:
 def _generated_model(entity: _Entity, relations: _Relations, pointing: list, custom: str) -> str:
     relation_enum, comments, impls = _relations(entity, relations)
     shared, expressions = _shared(entity)
+    plain = [*interface.interface(entity, relations.entities), *shared,
+             interface.bridge_model(entity, relations.entities), interface.handles(entity, relations.entities),
+             interface.manager(entity), *interface.write_structs(entity)]
+    members = interface.expression_handles(entity)
+    if members:
+        plain.append(members)
     return _render("generated_model.rs", {
         "header": HEADER_GENERATED,
         "label": entity.label,
         "table": types.rust_string(entity.desc["table"]),
         "columns": "\n".join(_column(entity, f) for f in entity.desc["fields"]),
-        "shared": shared,
+        "plain": plain,
         "comments": comments,
         "relation_enum": relation_enum,
-        "seaorm": [seaorm_only(item) for item in impls + expressions + writes.items(entity, pointing)],
+        "seaorm": [seaorm_only(item) for item in impls + expressions + writes.items(entity, pointing)
+                   + [interface.seaorm_model(entity, _pk_type(entity))]],
         "custom": custom,
         # the Rust fields keep the Django names, which the shared members' code uses; the lint
         # fires on the derive's copies of the field too, so only the module can silence it
@@ -435,12 +472,21 @@ def _generated_model(entity: _Entity, relations: _Relations, pointing: list, cus
     })
 
 
+def _pk_type(entity: _Entity) -> str:
+    pk = next(f for f in entity.desc["fields"] if f["name"] == entity.desc["pk"])
+    return types.entry({**pk, "model": entity.label}).rust
+
+
 def _mod(modules) -> str:
     return _render("app_mod.rs", {"header": HEADER_GENERATED, "modules": modules})
 
 
 def _lib(apps: dict[str, list[_Entity]]) -> str:
-    blocks = []
+    metas = [f"    <{e.path}::Model as django_orm_bridge::BridgeModel>::META,\n" for models in apps.values() for e in models]
+    registry = ("/// The metadata of every model, for code that handles them by label (a `MemoryStore`).\n"
+                "pub fn registry() -> &'static [django_orm_bridge::ModelMeta] {\n    REGISTRY\n}\n\n"
+                "static REGISTRY: &[django_orm_bridge::ModelMeta] = &[\n" + "".join(metas) + "];")
+    blocks = [registry]
     for app, models in apps.items():
         inner = "".join(f"    pub mod {e.module} {{\n        pub use {e.path}::*;\n    }}\n" for e in models)
         blocks.append(f"pub mod {app} {{\n{inner}}}")
@@ -506,7 +552,16 @@ def _bridge_crate(bridge_crate: str) -> tuple[str, list[str]]:
     return value, warnings
 
 
+def _check_format(description: dict):
+    found = description.get("format")
+    if found != FORMAT:
+        raise TargetError(f"the description has format {found}, written by another version of django_orm_bridge "
+                          f"(this one reads format {FORMAT}: many-to-many entries name their through model's "
+                          "relations since 0.3); run `manage.py orm_bridge export` again with this version")
+
+
 def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
+    _check_format(description)
     entities = _entities(description)
     relations = _Relations(entities)
     pointing = writes.referrers(entities)
@@ -525,6 +580,9 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
         "bridge_crate": bridge,
         "sea_orm_version": json.dumps(SEA_ORM_VERSION),
         "sea_orm_features": json.dumps(SEA_ORM_FEATURES, separators=(", ", ": ")),
+    })
+    rendered.once["AGENTS.md"] = _render("AGENTS.md", {
+        "header": f"<!-- {HEADER_ONCE.removeprefix('// ')} -->", "crate": json.dumps(crate_name),
     })
     rendered.always["src/lib.rs"] = _lib(apps)
     rendered.always["src/schema_version.rs"] = _schema_version(description["schema"])
@@ -555,5 +613,5 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
         "header": HEADER_GENERATED, "crate": crate, "arms": serde.arms(entities),
     })
     warnings += [f"the template {legacy} overrides the target's own; move it to orm_bridge/rust/ "
-                 "(the folder orm_bridge/seaorm/ is read until 0.3)" for legacy in dict.fromkeys(_legacy_used)]
+                 "(the folder orm_bridge/seaorm/ is read until 0.4)" for legacy in dict.fromkeys(_legacy_used)]
     return Rendered(always=dict(rendered.always), once=dict(rendered.once), warnings=warnings)

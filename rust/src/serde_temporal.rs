@@ -110,13 +110,19 @@ fn parse_datetime_any(text: &str) -> Result<DateTime, String> {
 }
 
 /// `#[serde(with = "django_orm_bridge::serde_datetime")]` for a `DateTimeField`.
+///
+/// Writes the text Django writes (`datetime.isoformat()`): a numeric offset, `+00:00` for UTC
+/// where chrono's own serde writes `Z`, and the seconds' fraction as six digits when there is
+/// one, none when there is not. Reads `Z` and any fraction too.
 pub mod serde_datetime {
     use super::*;
 
+    /// Writes the datetime as Django does.
     pub fn serialize<S: Serializer>(value: &DateTime, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&datetime_text(value))
     }
 
+    /// Reads an ISO 8601 datetime with an offset or `Z`.
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DateTime, D::Error> {
         parse_datetime(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
@@ -125,6 +131,7 @@ pub mod serde_datetime {
     pub mod option {
         use super::super::*;
 
+        /// Writes the datetime, or `null`.
         pub fn serialize<S: Serializer>(
             value: &Option<DateTime>,
             serializer: S,
@@ -135,6 +142,7 @@ pub mod serde_datetime {
             }
         }
 
+        /// Reads a datetime or `null`.
         pub fn deserialize<'de, D: Deserializer<'de>>(
             deserializer: D,
         ) -> Result<Option<DateTime>, D::Error> {
@@ -146,13 +154,18 @@ pub mod serde_datetime {
 }
 
 /// `#[serde(with = "django_orm_bridge::serde_time")]` for a `TimeField`.
+///
+/// Writes the text Django writes (`time.isoformat()`): the fraction as six digits when there is
+/// one, none when there is not. Reads any fraction.
 pub mod serde_time {
     use super::*;
 
+    /// Writes the time as Django does.
     pub fn serialize<S: Serializer>(value: &Time, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&time_text(value))
     }
 
+    /// Reads a time with any fraction.
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Time, D::Error> {
         parse_time(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
@@ -161,6 +174,7 @@ pub mod serde_time {
     pub mod option {
         use super::super::*;
 
+        /// Writes the time, or `null`.
         pub fn serialize<S: Serializer>(
             value: &Option<Time>,
             serializer: S,
@@ -171,6 +185,7 @@ pub mod serde_time {
             }
         }
 
+        /// Reads a time or `null`.
         pub fn deserialize<'de, D: Deserializer<'de>>(
             deserializer: D,
         ) -> Result<Option<Time>, D::Error> {

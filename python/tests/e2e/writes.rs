@@ -84,7 +84,7 @@ async fn defaults_and_timestamps_match_django() -> TestResult {
 #[tokio::test]
 async fn a_callable_default_fills_a_new_user() -> TestResult {
     let db = connect().await?;
-    let start = django_orm_bridge::now();
+    let start = django_orm_bridge::__private::now();
     let u = new_user(&db, "callable-default").await?;
     let stored = user::Entity::find_by_id(u.id).one(&db).await?.expect("the user is in the database");
     // Postgres rounds to microseconds; the clock read before the insert has more digits
@@ -131,7 +131,9 @@ async fn constant_defaults_are_what_django_writes() -> TestResult {
     let rust = place::ActiveModel { title: Set("rust defaults".into()), ..Default::default() }.insert(&db).await?;
     assert_eq!(rust.location, Geometry::point(0.0, 0.0, 4326)); // the real model's default
     assert_eq!(rust.location, django.location);
-    assert_eq!((rust.r#type, rust.image_file), (None, None));
+    // Django stores a FileField without a file as "", nullable or not
+    assert_eq!((&rust.r#type, rust.image_file.as_deref()), (&None, Some("")));
+    assert_eq!(rust.image_file, django.image_file);
     assert!(rust.created_date > django.created_date);
     Ok(())
 }
@@ -181,14 +183,14 @@ async fn delete_follows_on_delete() -> TestResult {
     new_category(&db, "child", Some("parent")).await?;
     link(&db, shop_id, "child").await?;
 
-    assert_eq!(shop::delete_cascade(&db, shop_id).await?, 4); // shop + 2 products + 1 link row
+    assert_eq!(shop::delete_cascade(&db, shop_id).await?.total, 4); // shop + 2 products + 1 link row
     assert!(shop::Entity::find_by_id(shop_id).one(&db).await?.is_none());
     assert_eq!(product::Entity::find().filter(product::Column::ShopId.eq(shop_id)).count(&db).await?, 0);
     assert_eq!(shop_categories::Entity::find().filter(shop_categories::Column::ShopId.eq(shop_id)).count(&db).await?, 0);
     assert!(product::Entity::find_by_id(kept.id).one(&db).await?.is_some());
     assert!(category::Entity::find_by_id("child").one(&db).await?.is_some());
 
-    assert_eq!(category::delete_cascade(&db, "parent".into()).await?, 1); // SET_NULL deletes nothing else
+    assert_eq!(category::delete_cascade(&db, "parent".into()).await?.total, 1); // SET_NULL deletes nothing else
     assert_eq!(category::Entity::find_by_id("child").one(&db).await?.unwrap().parent_id, None);
     assert!(category::Entity::find_by_id("parent").one(&db).await?.is_none());
     Ok(())
@@ -203,7 +205,7 @@ async fn deleting_a_category_removes_its_links() -> TestResult {
     link(&db, shop_id, "linked").await?;
     let kept = link(&db, shop_id, "kept-link").await?;
 
-    assert_eq!(category::delete_cascade(&db, "linked".into()).await?, 2); // the category + its link row
+    assert_eq!(category::delete_cascade(&db, "linked".into()).await?.total, 2); // the category + its link row
     let links = shop_categories::Entity::find().filter(shop_categories::Column::ShopId.eq(shop_id)).all(&db).await?;
     assert_eq!(links, vec![kept]);
     assert!(shop::Entity::find_by_id(shop_id).one(&db).await?.is_some());
@@ -226,7 +228,7 @@ async fn protect_refuses() -> TestResult {
     assert_eq!(shop_in_db(&db, s.id).await?.owner_id, Some(u));
 
     let free = new_user(&db, "no-shop").await?.id;
-    assert_eq!(user::delete_cascade(&db, free).await?, 1);
+    assert_eq!(user::delete_cascade(&db, free).await?.total, 1);
     assert!(user::Entity::find_by_id(free).one(&db).await?.is_none());
     Ok(())
 }

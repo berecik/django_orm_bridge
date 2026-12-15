@@ -12,7 +12,9 @@ pub enum BridgeError {
     /// `on_delete` is `PROTECT` or `RESTRICT`) still point to the `model` rows being deleted.
     #[error("cannot delete {model}: {by} still points to it")]
     Protected {
+        /// The label of the model whose rows the delete would remove.
         model: &'static str,
+        /// The relation that refuses it, `app.Model.field`.
         by: &'static str,
     },
     /// The applied migrations are not those the models were generated from. Entries are `app.name`.
@@ -22,7 +24,9 @@ pub enum BridgeError {
         .unexpected.join(", ")
     )]
     Schema {
+        /// Migrations the crate expects that the database has not applied, `app.name`.
         missing: Vec<String>,
+        /// Migrations the database has applied that the crate does not know, `app.name`.
         unexpected: Vec<String>,
     },
     /// The database has no `django_migrations` table: Django never migrated it.
