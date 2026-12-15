@@ -4,6 +4,7 @@ constraints the invented values may break."""
 
 import datetime
 import decimal
+import re
 import uuid
 
 import pytest
@@ -99,3 +100,20 @@ def test_a_skipped_model_is_named_and_not_inserted(settings):
     assert '    println!("smoke: skipped shop.Shop, shop.Product, shop.Shop_categories (ORM_BRIDGE[\'SMOKE_SKIP\'] and what needs them)");\n' \
         in text
     assert "    // shop.Shop\n" not in text and "models::shop::shop::delete_cascade" not in text
+
+
+def test_a_relation_has_no_sample(settings):
+    # review M9: the smoke test makes the related row; a sample would be ignored
+    settings.ORM_BRIDGE = {"SAMPLES": {"shop.Product.shop": 999999}}
+    with pytest.raises(ExportError, match=re.escape(
+            "ORM_BRIDGE['SAMPLES'] names 'shop.Product.shop', a relation: its value in the smoke test is the "
+            "row the test makes")):
+        describe()
+
+
+def test_samples_must_be_a_dict(settings):
+    # review M14
+    settings.ORM_BRIDGE = {"SAMPLES": [("shop.Product.title", "x")]}
+    with pytest.raises(ExportError, match=re.escape(
+            "ORM_BRIDGE['SAMPLES'] must be a dict of '<app>.<Model>.<field>': value, not list")):
+        describe()

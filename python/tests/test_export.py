@@ -120,7 +120,7 @@ def test_a_squashed_migration_is_reported_with_what_it_replaces(settings):
 
 def test_exclude_narrows_and_dangling_relation_stops(settings):
     settings.ORM_BRIDGE = {"EXCLUDE": ["auth", "shapes"]}   # shapes.Account points to auth too
-    with pytest.raises(ExportError, match="shop.Shop.owner points to auth.User, which is excluded"):
+    with pytest.raises(ExportError, match=r"shop\.Shop has relations to models that are not exported: owner -> auth\.User"):
         describe()
 
 
@@ -132,7 +132,7 @@ def test_exclude_a_model_nothing_points_to(settings):
 
 def test_include_limits_to_listed_apps_and_models(settings):
     settings.ORM_BRIDGE = {"INCLUDE": ["shop.Category", "shop.Shop", "shop.Product"], "EXCLUDE": ["shop.Shop"]}
-    with pytest.raises(ExportError, match="shop.Product.shop points to shop.Shop, which is excluded"):
+    with pytest.raises(ExportError, match=r"shop\.Product has relations to models that are not exported: shop -> shop\.Shop"):
         describe()
     settings.ORM_BRIDGE = {"INCLUDE": ["shop.Category"]}
     assert [f'{m["app"]}.{m["name"]}' for m in describe()["models"]] == ["shop.Category"]

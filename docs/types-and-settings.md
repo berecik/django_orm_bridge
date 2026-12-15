@@ -57,9 +57,11 @@ ORM_BRIDGE = {
 ```
 
 An entry that is no installed app or model stops (`ORM_BRIDGE['INCLUDE'] names '<entry>', which
-is not an installed app or model`), and so does a relation to an excluded model (`<app.Model>.<field>
-points to <app.Model>, which is excluded; export <app.Model>, or leave the relation out:
-ORM_BRIDGE['EXCLUDE_FIELDS'] = ['<app.Model>.<field>']`).
+is not an installed app or model`), and so do the relations of a model to models that are not
+exported, all of them in one message with the setting ready to paste (`<app.Model> has relations to
+models that are not exported: groups -> auth.Group, user_permissions -> auth.Permission; export
+them, or leave the relations out: ORM_BRIDGE['EXCLUDE_FIELDS'] = ['auth.User.groups',
+'auth.User.user_permissions']`): a relation is left out only when it is listed, never by itself.
 
 **Leaving a relation out.** `ORM_BRIDGE["EXCLUDE_FIELDS"]` names relations (`app.Model.field`: a
 foreign key or one-to-one field, a many-to-many field, or a reverse relation by its accessor
@@ -78,7 +80,9 @@ foreign key); a **many-to-many or reverse relation is left out**, on both sides 
 forward key leaves out its reverse on the other model too). The description lists them under the
 model's `"left_out"` (`{"name", "kind", "to", "column"}`); `explain` prints `(left out: ...)` on
 the relation's line, and also names reverse relations from models that are not exported, which
-are always left out. The schema the crate checks (`ensure_schema`) lists the migrations of the
+are always left out. The automatic through table of a many-to-many goes with it: when the
+many-to-many is left out or one of its two models is not exported, the table is not exported
+either (with `EXCLUDE = ["auth.Group", "auth.Permission"]` there is no `auth.Group_permissions`). The schema the crate checks (`ensure_schema`) lists the migrations of the
 exported apps only, so it does not depend on the left-out models' apps. The smoke test sets a
 left-out nullable key to NULL and does not insert a model whose left-out key is required (a
 comment says so). An entry that is not a relation stops (`ORM_BRIDGE['EXCLUDE_FIELDS'] names

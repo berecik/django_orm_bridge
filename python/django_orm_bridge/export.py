@@ -151,9 +151,20 @@ def model_entries(key: str) -> set[str]:
 
 
 def _samples() -> dict[tuple[str, str], object]:
-    """`ORM_BRIDGE['SAMPLES']` by (model label in lower case, field name)."""
+    """`ORM_BRIDGE['SAMPLES']` by (model label in lower case, field name). A relation has none:
+    its value in the smoke test is the row the test makes."""
     given = config().get("SAMPLES", {})
-    return {key: given[entry] for key, entry in field_entries("SAMPLES").items()}
+    if not isinstance(given, dict):
+        raise ExportError(f"ORM_BRIDGE['SAMPLES'] must be a dict of '<app>.<Model>.<field>': value, not "
+                          f"{type(given).__name__}")
+    found = {key: given[entry] for key, entry in field_entries("SAMPLES").items()}
+    for (label, name), _ in found.items():
+        field = apps.get_model(label)._meta.get_field(name)
+        if field.is_relation:
+            entry = next(e for (lab, n), e in field_entries("SAMPLES").items() if (lab, n) == (label, name))
+            raise ExportError(f"ORM_BRIDGE['SAMPLES'] names '{entry}', a relation: its value in the smoke test is "
+                              "the row the test makes")
+    return found
 
 
 SECRET_ATTRIBUTE = "ORM_BRIDGE_SECRET_FIELDS"
@@ -214,7 +225,23 @@ def _exported_models() -> list:
         for m in apps.get_models(include_auto_created=True)
         if not m._meta.proxy and (not include or _matches(m, include)) and not _matches(m, exclude)
     ]
-    return sorted(found, key=lambda m: (m._meta.app_label, m._meta.model_name))
+    # an automatic through table goes with its many-to-many: when that is left out
+    # (EXCLUDE_FIELDS) or one of its two models is not exported, so is the table
+    labels = {m._meta.label_lower for m in found}
+    excluded = excluded_fields() if config().get("EXCLUDE_FIELDS") else set()
+
+    def through_kept(m) -> bool:
+        owner = m._meta.auto_created
+        if not owner:
+            return True
+        field = next((f for f in owner._meta.local_many_to_many if f.remote_field.through is m), None)
+        if field is None:
+            return True
+        target = field.remote_field.model._meta.concrete_model._meta.label_lower
+        here = owner._meta.concrete_model._meta.label_lower
+        return here in labels and target in labels and (here, field.name) not in excluded
+
+    return sorted((m for m in found if through_kept(m)), key=lambda m: (m._meta.app_label, m._meta.model_name))
 
 
 def _schema(loader, app_labels) -> dict:
@@ -483,11 +510,28 @@ def excluded_fields() -> set[tuple[str, str]]:
             for label, name in field_entries("EXCLUDE_FIELDS", relations=True)}
 
 
+def _not_exported(model, own, labels, excluded):
+    """Stop when relations of the model point to models that are not exported and are not left
+    out (EXCLUDE_FIELDS): all of them in one message, the setting ready to paste."""
+    meta = model._meta
+    here = meta.concrete_model._meta.label_lower
+    found = [(f.name, f.remote_field.model._meta.concrete_model._meta.label)
+             for f in [*own, *meta.local_many_to_many]
+             if f.is_relation and f.remote_field and (here, f.name) not in excluded
+             and f.remote_field.model._meta.concrete_model._meta.label not in labels]
+    if found:
+        listed = ", ".join(f"{name} -> {target}" for name, target in found)
+        entries = ", ".join(f"'{meta.label}.{name}'" for name, _ in found)
+        raise ExportError(f"{meta.label} has relations to models that are not exported: {listed}; export them, or "
+                          f"leave the relations out: ORM_BRIDGE['EXCLUDE_FIELDS'] = [{entries}]")
+
+
 def _model(model, connection, labels, migrated, secret_columns_) -> dict:
     meta = model._meta
     excluded = excluded_fields()
     pk = _migrated_pk(model, migrated)
     own = [pk if pk is not None and f.primary_key else f for f in meta.local_fields]
+    _not_exported(model, own, labels, excluded)
     secrets = {name for owner, name in secret_columns_ if owner == meta.label_lower}
     samples = {name: value for (label, name), value in _samples().items() if label == meta.label_lower}
     return {

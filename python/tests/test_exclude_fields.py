@@ -19,9 +19,11 @@ USER_ALONE = {
 
 def test_a_relation_to_a_model_not_exported_stops_and_says_how_to_leave_it_out(settings):
     settings.ORM_BRIDGE = {"INCLUDE": ["auth.User", "shop"]}
-    with pytest.raises(ExportError, match=r"auth\.User\.groups points to auth\.Group, which is excluded; export "
-                                          r"auth\.Group, or leave the relation out: ORM_BRIDGE\['EXCLUDE_FIELDS'\] = "
-                                          r"\['auth\.User\.groups'\]"):
+    # every such relation of the model at once (review of Task 10, concern 5)
+    with pytest.raises(ExportError, match=r"auth\.User has relations to models that are not exported: groups -> "
+                                          r"auth\.Group, user_permissions -> auth\.Permission; export them, or leave the "
+                                          r"relations out: ORM_BRIDGE\['EXCLUDE_FIELDS'\] = \['auth\.User\.groups', "
+                                          r"'auth\.User\.user_permissions'\]"):
         describe()
 
 
@@ -124,3 +126,29 @@ def test_a_crate_without_the_left_out_models_builds_and_its_smoke_test_passes(se
                    env={"DATABASE_URL": migrated_database.url}, merged=True)
     assert result.returncode == 0, result.stdout
     assert "test every_model_inserts_reads_updates_and_deletes ... ok" in result.stdout, result.stdout
+
+
+def test_excluding_the_target_of_a_many_to_many_leaves_its_through_table_out(settings):
+    # review M8: Group and Permission excluded, the relations to them left out: their automatic
+    # through tables go too, the export does not stop on them
+    settings.ORM_BRIDGE = {
+        "EXCLUDE": ["contenttypes", "auth.Group", "auth.Permission", "shop.Tagged"],
+        "EXCLUDE_FIELDS": ["auth.User.groups", "auth.User.user_permissions", "shapes.Account.groups",
+                           "shapes.Account.user_permissions"],
+    }
+    labels = {f"{m['app']}.{m['name']}" for m in describe()["models"]}
+    assert "auth.User" in labels and "shapes.Account" in labels
+    assert not {"auth.User_groups", "auth.User_user_permissions", "auth.Group_permissions",
+                "shapes.Account_groups", "shapes.Account_user_permissions"} & labels
+
+
+def test_every_relation_to_a_model_not_exported_is_named_at_once(settings):
+    # the ruling on Task 10's concern 5: explicit, and the message is ready to paste
+    settings.ORM_BRIDGE = {"EXCLUDE": ["contenttypes", "auth.Group", "auth.Permission", "shop.Tagged"],
+                           "EXCLUDE_FIELDS": ["shapes.Account.groups", "shapes.Account.user_permissions"]}
+    with pytest.raises(ExportError) as e:
+        describe()
+    assert str(e.value) == (
+        "auth.User has relations to models that are not exported: groups -> auth.Group, user_permissions -> "
+        "auth.Permission; export them, or leave the relations out: "
+        "ORM_BRIDGE['EXCLUDE_FIELDS'] = ['auth.User.groups', 'auth.User.user_permissions']")
