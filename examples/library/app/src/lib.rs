@@ -3,7 +3,7 @@
 
 use django_orm_bridge::types::Decimal;
 use django_orm_bridge::{Store, StoreError};
-use library_models::library::author::{self, AuthorLike};
+use library_models::library::author::{self, AuthorLike, AuthorShared};
 use library_models::library::book::{self, BookLike, BookShared};
 use library_models::library::tag;
 
@@ -39,6 +39,11 @@ pub async fn tour<S: Store>(store: &S) -> Result<(), StoreError> {
         .values_list(book::fields::TITLE)
         .await?;
     println!("Books by {}: {}", lem.name, titles.join(", "));
+
+    // lem.latest_title: a @shared member that uses the database, translated from Python
+    // (self.books.filter(published__isnull=False).order_by("-published").first())
+    let latest = lem.latest_title(store).await?;
+    println!("Latest of {}: {}", lem.name, latest.as_deref().unwrap_or("none"));
 
     // book.author, and book.tags.order_by("name")
     let first = &cheap[0];
