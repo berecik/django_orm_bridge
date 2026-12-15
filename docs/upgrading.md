@@ -66,8 +66,10 @@ that does not use it needs steps 1, 4 and 5; the others say what changed around 
    database assigns `.generated()`, each relation `.target_relations(|| <target>::RELATIONS)`,
    `lib.rs` calls `remote_module!()`, and `src/remote.rs` is new. No created-once file is touched.
    `src/remote.rs` has two hashes: `remote::SCHEMA`, which the data API's handshake compares, is
-   a hash of the whole description (it changes with any member, setting or generator release, not
-   only with a migration); `remote::MIGRATIONS` is `SCHEMA_VERSION.hash`, the migrations' names,
+   a hash of the whole description and of the support crate's minor version (it changes with any
+   member, setting, minor version, or the Django release that wrote the `@expression` SQL, not
+   only with a migration: give the service and its fronts the same generated crate, one
+   generation, not two generations of the same models); `remote::MIGRATIONS` is `SCHEMA_VERSION.hash`, the migrations' names,
    which `ensure_schema` compares with the database, as in 0.4.
 6. **A query read from data** (`RawQuery::validate`, a `Query<M>` deserialised: a query a client
    sent) cannot order by a secret field any more (`QueryError::Secret`); and `validate` checks the

@@ -75,7 +75,8 @@ features that are off by default.
     while an answer waits); a peer that takes no answer within `Limits::send_timeout` (30 s)
     loses the connection; when a connection ends, its requests still running fail at their next
     store call and their units are rolled back. Writes in one atomic unit, checked on the stored
-    rows (locked, `FOR UPDATE` on `SeaOrmStore`; a `save` decides between update and insert on
+    rows (locked, `FOR UPDATE` on `SeaOrmStore`, always in key order whatever the client's
+    ordering, so two bulk writes never deadlock on each other; a `save` decides between update and insert on
     the locked row and inserts with an `INSERT`) and undone on refusal; a write's answer shows the
     row only when the caller may read it, checked in that unit (`{"row":null}` otherwise,
     `StoreError::NotShown` on the client), and
@@ -104,12 +105,14 @@ features that are off by default.
   never on the wire). A relation step inside a step in a store's own query (`Query::check`; a
   query read from data still crosses one relation): `RelationMeta::target_relations`, which the
   generator writes. `FieldMeta::generated`, a key the database assigns, which the generator
-  writes. `StoreError::NotShown`.
+  writes. `StoreError::NotShown`. `SeaOrmStore` reports a deadlock or a serialization failure
+  (SQLSTATE 40P01, 40001) as `StoreError::Conflict`, to retry, not `Backend`.
 - **The generated crate**: `src/remote.rs` behind its feature `remote` (`dispatch`, `Models`,
   `SCHEMA`, `MIGRATIONS`, `models()`): `SCHEMA`, which the handshake compares, is a sha256 of the
   description the crate was generated from and of the support crate's minor version, so crates
-  whose generated code means anything different refuse each other; `MIGRATIONS` is the
-  migrations' hash `ensure_schema` checks; a new `Cargo.toml` has the features `remote`, `remote-tokio` and
+  whose generated code means anything different refuse each other (a service and its fronts
+  share one generated crate: two generations by different Django releases differ in their
+  `@expression` SQL); `MIGRATIONS` is the migrations' hash `ensure_schema` checks; a new `Cargo.toml` has the features `remote`, `remote-tokio` and
   `remote-web`, an existing one is told the line to add. The generated parity test has a second
   test through a `RemoteStore` with the feature `remote`. A new crate's `AGENTS.md` describes the
   data API.

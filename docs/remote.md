@@ -45,10 +45,14 @@ The generated crate has two hashes; the handshake compares the first:
 - `<crate>::remote::SCHEMA`: a sha256 of the description the crate was generated from, in its
   canonical JSON form (the models, fields, relations, `@shared` and `@expression` members with
   their trees and SQL, secret markings, `Meta.ordering`, the migrations, the description's
-  format number) and of the support crate's minor version. It changes whenever the generated
-  code's meaning does, also without a migration: a changed member, another `ORM_BRIDGE`
-  setting, another release of the generator. A front and a service generated otherwise refuse
-  each other.
+  format number) and of the support crate's minor version (`0.5`; a patch release of the
+  generator does not change it). It changes whenever the generated code's meaning does, also
+  without a migration: a changed member, another `ORM_BRIDGE` setting, another minor version.
+  A front and a service generated otherwise refuse each other.
+- **The service and its fronts use the same generated crate**: one generation, shared, not two
+  generations of the same models. The `@expression` SQL is part of the description, and
+  Django releases write it differently (quoting, aliases), so two generations by different
+  Django versions have different hashes even from the same models and migrations.
 - `<crate>::remote::MIGRATIONS` (`SCHEMA_VERSION.hash`): the hash of the migrations' names, which
   `ensure_schema` compares with the database the service runs on.
 
@@ -172,7 +176,7 @@ The `query` kind carries a `QueryError` by its fields, a field's kind as its tex
   their text: a database driver's message may quote a statement, a row's value or a secret
   (`Key (email)=(ada@example.com) already exists`). The client reads them as
   `Backend("request 1 failed on the server")`,
-  `Conflict("request 4: a unique constraint refused the write (the server's message is left out)")`
+  `Conflict("request 4: the database refused the write as a conflict, a unique constraint or a deadlock to retry (the server's message is left out)")`
   and the same text for a foreign key. `serve` keeps no log: the text is dropped. To see it,
   log the errors of the store you give `serve` (a wrapper of your own around it).
 - **Every other text** (`refused`, `unavailable`, `not_cached`'s `what`, `stale`'s `pk`, a
@@ -344,7 +348,10 @@ as stored:
   rule is refused: a key the caller chooses can tell whether it is taken, as a unique constraint
   does. Narrowing hides rows, not which keys are used.
 - **update_where**: the rows matched within the update rule **and the read rule** (at most
-  `max_rows`, else refused, nothing changed), locked, must all meet the update rule after. A
+  `max_rows`, else refused, nothing changed), locked in key order whatever the request's
+  ordering (so two bulk writes wait for each other instead of deadlocking; the rows a delete
+  reaches are locked the same way; a deadlock or serialization failure that still happens is
+  `conflict`, to retry), must all meet the update rule after. A
   bulk write's condition selects only among the rows the caller may read, so it cannot probe the
   others; a caller with no read rule on the model may not use it.
 
