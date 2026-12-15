@@ -1460,7 +1460,12 @@ impl<'a, S: Store> ModelVisitor for Keys<'a, S> {
 
     fn visit<M: BridgeModel>(self) -> Self::Output {
         Box::pin(async move {
-            let rows = self.store.list(unordered::<M>(self.filter)?).await?;
+            // the rows a delete reaches, locked in key order as the rows it deletes
+            let filter = unordered::<M>(self.filter)?.into_raw();
+            let rows = self
+                .store
+                .list(locked_in_key_order::<M>(filter, None))
+                .await?;
             rows.iter().map(|r| key_of::<M>(&r.pk())).collect()
         })
     }
@@ -1478,6 +1483,22 @@ impl<'a, S: Store> ModelVisitor for Count<'a, S> {
     fn visit<M: BridgeModel>(self) -> Self::Output {
         Box::pin(async move { self.store.count(unordered::<M>(self.filter)?).await })
     }
+}
+
+/// The rows of `raw` (unsliced: a slice is refused before), at most `limit` (if any), locked in key order
+/// whatever the order the client asked for: two units that lock the same rows lock them in the
+/// same order, so they wait for each other instead of deadlocking.
+fn locked_in_key_order<M: BridgeModel>(raw: RawQuery, limit: Option<u64>) -> Query<M> {
+    let raw = RawQuery {
+        order: vec![crate::query::Order::Field {
+            name: M::PK.to_owned(),
+            desc: false,
+        }],
+        default_ordering: false,
+        reversed: false,
+        ..raw
+    };
+    Query::from_raw(raw.slice(0, limit)).select_for_update()
 }
 
 fn unordered<M: BridgeModel>(filter: Cond) -> Result<Query<M>, StoreError> {
@@ -1503,10 +1524,10 @@ impl<M: BridgeModel> AtomicUnit for UpdateWhereUnit<M> {
     async fn run<S: Store>(self, store: &S) -> Result<u64, StoreError> {
         let max = self.max;
         let rows: Vec<M> = store
-            .list(
-                Query::from_raw(self.query.into_raw().slice(0, Some(max.saturating_add(1))))
-                    .select_for_update(),
-            )
+            .list(locked_in_key_order(
+                self.query.into_raw(),
+                Some(max.saturating_add(1)),
+            ))
             .await?;
         if rows.len() as u64 > max {
             return Err(StoreError::Refused(format!(
@@ -1561,10 +1582,10 @@ impl<M: BridgeModel, D: Dispatch> AtomicUnit for DeleteWhereUnit<'_, M, D> {
         if !self.query.raw().is_sliced() {
             let limit = crate::query::MAX_IN as u64;
             let rows: Vec<M> = store
-                .list(
-                    Query::from_raw(self.query.clone().into_raw().slice(0, Some(limit + 1)))
-                        .select_for_update(),
-                )
+                .list(locked_in_key_order(
+                    self.query.clone().into_raw(),
+                    Some(limit + 1),
+                ))
                 .await?;
             if rows.len() as u64 > limit {
                 return Err(not_allowed(M::LABEL));

@@ -324,7 +324,24 @@ pub fn db_error(error: DbErr) -> StoreError {
     match error.sql_err() {
         Some(SqlErr::UniqueConstraintViolation(message)) => StoreError::Conflict(message),
         Some(SqlErr::ForeignKeyConstraintViolation(message)) => StoreError::ForeignKey(message),
+        // a deadlock (40P01) or a serialization failure (40001): nothing was written, and the
+        // same request may succeed again
+        _ if retryable(&error) => StoreError::Conflict(database_message(&error)),
         _ => StoreError::Backend(database_message(&error)),
+    }
+}
+
+/// Whether the database refused the transaction as one to retry: SQLSTATE 40P01 (a deadlock) or
+/// 40001 (a serialization failure).
+fn retryable(error: &DbErr) -> bool {
+    use sea_orm::{RuntimeErr, sqlx};
+    match error {
+        DbErr::Conn(RuntimeErr::SqlxError(sqlx::Error::Database(db)))
+        | DbErr::Exec(RuntimeErr::SqlxError(sqlx::Error::Database(db)))
+        | DbErr::Query(RuntimeErr::SqlxError(sqlx::Error::Database(db))) => {
+            matches!(db.code().as_deref(), Some("40P01" | "40001"))
+        }
+        _ => false,
     }
 }
 

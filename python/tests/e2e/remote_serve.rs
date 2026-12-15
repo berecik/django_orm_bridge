@@ -151,6 +151,7 @@ async fn the_policy_on_the_database() {
         println!("remote policy: skipped (BRIDGE_QUERIES_FILE is not set)");
         return;
     }
+    let _serial = WRITERS.lock().await;
     let base = SeaOrmStore::new(connect().await);
     let store = base.begin().await.unwrap();
     let (mine, theirs, other) = two_shops(&store).await;
@@ -302,6 +303,52 @@ async fn the_policy_on_the_database() {
     println!("remote policy: the via oracle, a moved row on both stores, an unnamed member, cascades");
 }
 
+/// The tests that write (each in transactions of its own) run one after the other: their row
+/// locks are each other's business only within a test.
+static WRITERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Two connections whose bulk writes ask for opposite orderings of the same rows, many rounds at
+/// once, each write committed: the rows are locked in key order whatever the client's ordering,
+/// so they wait for each other and never deadlock. (Each write sets a value the row holds: the
+/// rows Django wrote stay as they are for the proof running beside it.)
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_writes_in_opposite_orders_do_not_deadlock() {
+    if std::env::var("BRIDGE_QUERIES_FILE").is_err() {
+        println!("opposite orders: skipped (BRIDGE_QUERIES_FILE is not set)");
+        return;
+    }
+    let _serial = WRITERS.lock().await;
+    let store = SeaOrmStore::new(connect().await);
+    let (mine, _, _) = two_shops(&store).await;
+    let rows = store.count(Query::<product::Model>::all().filter(product::fields::SHOP_ID.exact(mine)).unwrap()).await.unwrap();
+    assert!(rows >= 2, "the shop has {rows} products");
+    let policy = allow_all();
+    let rounds = |desc: bool| {
+        let (store, policy) = (&store, &policy);
+        async move {
+            through(store, policy, (), async |r| {
+                let mut answers = Vec::new();
+                for _ in 0..40 {
+                    let order = if desc { product::fields::ID.desc() } else { product::fields::ID.asc() };
+                    let query = Query::<product::Model>::all()
+                        .filter(product::fields::SHOP_ID.exact(mine))
+                        .unwrap()
+                        .order_by([order])
+                        .unwrap();
+                    answers.push(r.update_where(query, serde_json::from_value(json!({"shop_id": mine})).unwrap()).await);
+                }
+                answers
+            })
+            .await
+        }
+    };
+    let (up, down) = tokio::join!(rounds(false), rounds(true));
+    let failed: Vec<_> = up.iter().chain(&down).filter(|a| a.is_err()).collect();
+    assert!(failed.is_empty(), "{} of 80 failed: {:?}", failed.len(), failed.first());
+    assert!(up.iter().chain(&down).all(|a| a == &Ok(rows)));
+    println!("opposite orders: 80 bulk writes of {rows} rows, no deadlock");
+}
+
 /// A narrowing that crosses a relation, composed into a step, is a nested `EXISTS` on the
 /// database: no cap on the rows it reaches, no row fetched to compose it. A shop with 150 000
 /// products answers as one with three.
@@ -312,6 +359,7 @@ async fn a_shop_with_150000_products() {
         println!("150 000 products: skipped (BRIDGE_QUERIES_FILE is not set)");
         return;
     }
+    let _serial = WRITERS.lock().await;
     let base = SeaOrmStore::new(connect().await);
     let store = base.begin().await.unwrap();
     let (mine, _, other) = two_shops(&store).await;

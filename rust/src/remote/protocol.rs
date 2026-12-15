@@ -465,7 +465,7 @@ pub enum WireError {
         request: u64,
     },
     /// [`StoreError::Conflict`], without its text: read as
-    /// `"request <id>: a unique constraint refused the write (the server's message is left out)"`.
+    /// `"request <id>: the database refused the write as a conflict, a unique constraint or a deadlock to retry (the server's message is left out)"`.
     Conflict {
         /// The id of the request that was refused.
         request: u64,
@@ -543,7 +543,7 @@ impl From<WireError> for StoreError {
                 StoreError::Backend(format!("request {request} failed on the server"))
             }
             WireError::Conflict { request } => StoreError::Conflict(format!(
-                "request {request}: a unique constraint refused the write (the server's message is left out)"
+                "request {request}: the database refused the write as a conflict, a unique constraint or a deadlock to retry (the server's message is left out)"
             )),
             WireError::ForeignKey { request } => StoreError::ForeignKey(format!(
                 "request {request}: a foreign key refused the write (the server's message is left out)"

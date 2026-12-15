@@ -434,7 +434,7 @@ fn a_conflict_and_a_foreign_key_cross_without_their_text() {
             )),
             r#"{"kind":"conflict","request":7}"#,
             StoreError::Conflict(
-                "request 7: a unique constraint refused the write (the server's message is left out)"
+                "request 7: the database refused the write as a conflict, a unique constraint or a deadlock to retry (the server's message is left out)"
                     .into(),
             ),
         ),

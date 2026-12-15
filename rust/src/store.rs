@@ -137,6 +137,8 @@ pub enum StoreError {
     Backend(String),
     /// A unique constraint (the primary key included) refused the write: a row with the same
     /// value is there already. A conflict, not a failure: the write may be retried as an update.
+    /// `SeaOrmStore` gives it too for a deadlock or a serialization failure (SQLSTATE 40P01,
+    /// 40001): the transaction was rolled back and the same request may succeed again.
     #[error("{0}")]
     Conflict(String),
     /// A foreign key refused the write: it points to no row (or a row still pointed to was
