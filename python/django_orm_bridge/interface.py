@@ -70,7 +70,7 @@ QUERYSET_EVALUATING = _table("evaluating", [
     ("last", "qs.last()", "QuerySet::last", ""),
     ("count", "qs.count()", "QuerySet::count", ""),
     ("exists", "qs.exists()", "QuerySet::exists", ""),
-    ("__iter__", "list(qs), for row in qs", "QuerySet::to_vec", ""),
+    ("__iter__", "list(qs)", "QuerySet::to_vec", "the rows; a for loop over a queryset is not translated"),
     ("values_list", "qs.values_list(field, flat=True)", "QuerySet::values_list", "one own field, flat=True"),
 ])
 

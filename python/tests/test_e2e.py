@@ -83,12 +83,12 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert any("." in r["opened"] for r in by_model["shop.Shop"])
     assert {r["type"] for r in by_model["shapes.Place"]} >= {"city", None}
     assert any(r["last_ip"] == "192.168.0.1" for r in by_model["shop.Shop"])
-    # shops: lon, lat, picture and 12 members that use the database; products: label, tier and 4 that
-    # use it; categories: 10 that use it; shapes: 3 Base rows (two of them under a Child) shout, 2
+    # shops: lon, lat, picture and 15 members that use the database; products: label, tier and 4 that
+    # use it; categories: 11 that use it; shapes: 3 Base rows (two of them under a Child) shout, 2
     # Child whisper, 2 Account handle, 2 Token label, 2 Place longitude and latitude (and the fix
     # round's third account and token)
     n_categories = len(by_model["shop.Category"]) // 2   # the rows are there twice (local, UTC)
-    assert len(entries) == 5 * 15 + 10 * 6 + n_categories * 10 + 3 + 2 + 3 + 3 + 5 * 2
+    assert len(entries) == 5 * 18 + 10 * 6 + n_categories * 11 + 3 + 2 + 3 + 3 + 5 * 2
     database = [e for e in entries if e["model"].startswith("shop.") and e["member"] not in PURE]
     # the querysets of tests/e2e/queries.py, run by Django on these rows, for the stores to answer
     queries = tmp_path / "queries.json"

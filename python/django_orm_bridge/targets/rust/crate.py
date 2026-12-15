@@ -431,10 +431,14 @@ class Paths:
         return interface.rel_handle(entity, self.entities, name)
 
     def relation(self, label: str, name: str):
-        """Stop when the export left the relation out."""
-        if name not in [r["name"] for r in interface.relations(self.entity(label), self.entities)]:
-            raise TargetError(f"{self.where} follows {label}.{name}, which the export leaves out "
-                              "(ORM_BRIDGE['EXCLUDE_FIELDS'])")
+        """Stop when the export left the relation out: listed in EXCLUDE_FIELDS, or leading to a
+        model that is not exported (INCLUDE, EXCLUDE)."""
+        entity = self.entity(label)
+        if name not in [r["name"] for r in interface.relations(entity, self.entities)]:
+            listed = any(r["name"] == name for r in entity.desc.get("left_out", []))
+            why = ("ORM_BRIDGE['EXCLUDE_FIELDS']" if listed
+                   else "it leads to a model that is not exported: ORM_BRIDGE['INCLUDE'] or ['EXCLUDE']")
+            raise TargetError(f"{self.where} follows {label}.{name}, which the export leaves out ({why})")
 
     def expression_handle(self, label: str, name: str) -> str:
         found = interface.expression_handle(self.entity(label), name)

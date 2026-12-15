@@ -32,12 +32,12 @@ ERROR = "django_orm_bridge::StoreError"
 _defined = itertools.count()
 
 
-def define(source, **names):
-    """The function `f` of `source`, with a source `inspect` can read (as the translator does)."""
+def define(source, name="f", **names):
+    """The function `name` of `source`, with a source `inspect` can read (as the translator does)."""
     filename = f"<test_translate_orm {next(_defined)}>"
     linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
     exec(compile(source, filename, "exec"), names)   # noqa: S102 - the test's own source
-    return names["f"]
+    return names[name]
 
 
 def refused(source, src_model=Shop, **names):
@@ -375,7 +375,7 @@ def test_locals_assigned_on_every_path_before_their_use():
     assert database(t) == "none"
     assert crate.shared_method("shop.Product", {"name": "f", "returns": "int", "tree": t}) == (
         "fn f(&self) -> i64 {\n    let n = i64::from(self.price_cents());\n"
-        "    if n > 10i64 { let m = n * 2i64; m } else { n }\n}")
+        "    if n > 10i64 { n * 2i64 } else { n }\n}")   # `m`, returned as it is read, is inlined
 
 
 @pytest.mark.parametrize("source, message", [
@@ -416,3 +416,193 @@ def test_pure_members_keep_their_signature():
     assert database(tree_of(Shop, "lon")) == "none"
     assert crate.shared_method("shop.Shop", {"name": "lon", "returns": "float", "tree": tree_of(Shop, "lon")}) == \
         'fn lon(&self) -> f64 {\n    self.location().x().expect("point")\n}'
+
+
+# --- the final review of 0.4: the fix wave -------------------------------------------------------
+
+REPEAT = ("filter(products__price_cents__gt=...) across the multi-valued relation products can repeat a row, which "
+          "the stores give once: add .distinct()")
+
+
+@pytest.mark.parametrize("source", [
+    # I1: whether a queryset can repeat rows is a property of the value, through a conditional
+    "qs = Shop.shared.filter(products__price_cents__gt=1) if self.slug else Shop.shared.all()\n    return qs.count()",
+    "return (Shop.shared.filter(products__price_cents__gt=1) if self.slug else Shop.shared.none()).count()",
+])
+def test_a_conditional_keeps_the_row_once_rule(source):
+    assert refused(f"def f(self) -> int:\n    {source}\n", Category, Shop=Shop) == REPEAT
+
+
+def test_a_conditional_returned_keeps_the_row_once_rule():
+    source = ("def f(self) -> QuerySet['Shop']:\n"
+              "    return Shop.shared.filter(products__price_cents__gt=1).order_by('id') if self.slug else "
+              "Shop.shared.none()\n")
+    assert refused(source, Category, Shop=Shop, QuerySet=QuerySet) == REPEAT
+
+
+def test_values_list_of_a_distinct_queryset_is_refused():
+    # I2: Django removes duplicate values there (SELECT DISTINCT on the column); the stores do not
+    source = "def f(self) -> list[int]:\n    return list(self.products.distinct().values_list('price_cents', flat=True))\n"
+    assert refused(source) == ("values_list('price_cents') of a distinct() queryset is not translated: Django removes "
+                               "duplicate values there, the stores give one value per row")
+
+
+@pytest.mark.parametrize("source, through", [
+    # I3: the many-to-many manager's join reaches the next filter through a member and a conditional
+    ("return self.categories_all.filter(shops__type='x').distinct().count()",
+     "self.categories_all (from self.categories)"),
+    ("qs = self.categories.all() if self.name else Category.shared.none()\n    return qs.filter(shops__type='x').distinct().count()",
+     "self.categories"),
+])
+def test_the_join_of_a_many_to_many_manager_is_carried(source, through):
+    Shop.categories_all = property(shared(define(
+        "def categories_all(self) -> QuerySet['Category']:\n    return self.categories.all()\n",
+        name="categories_all", QuerySet=QuerySet)))
+    try:
+        assert refused(f"def f(self) -> int:\n    {source}\n", Shop, Category=Category) == (
+            f"shops__type follows the relation back through {through}, whose join Django reuses: filter "
+            "Category.shared instead")
+    finally:
+        del Shop.categories_all
+
+
+def test_a_relation_to_a_model_whose_default_manager_filters_is_refused(settings):
+    # I4: Django's related manager reads the target's default manager
+    from django.apps import apps
+
+    settings.INSTALLED_APPS = [*settings.INSTALLED_APPS, "tests.example.checked"]
+    assert refused("def f(self) -> int:\n    return self.clubs.count()\n", apps.get_model("checked", "Fan")) == (
+        "self.clubs reads shapes.Club through its default manager Named, a custom manager whose rows Rust does not "
+        "know: use Club.shared.filter(...)")
+
+
+def test_list_of_a_queryset(paths):
+    # I5: list(qs) is the rows, to_vec()
+    t = tree_of(Shop, "product_list")
+    assert t["fn"] == "list" and t["type"] == {"list": {"model": "shop.Product"}}
+    assert rust(Shop, "product_list", paths).endswith(
+        f"        self.products(store).order_by([{P}::fields::ID.asc()]).to_vec().await\n    }}\n}}")
+
+
+def test_a_slice_needs_an_order(settings):
+    # I6: Django's rows without an order are the heap's, the stores' by key
+    assert refused("def f(self) -> int:\n    return self.products.all()[:2].count()\n") == \
+        "a slice of a queryset without an order: add order_by(...) before slicing"
+    # Meta.ordering is an order
+    from django.apps import apps
+
+    settings.INSTALLED_APPS = [*settings.INSTALLED_APPS, "tests.example.checked"]
+    ordered = apps.get_model("checked", "Ordered")
+    assert database(tree(define("def f(self) -> int:\n    return Ordered.shared.all()[1:3].count()\n",
+                                Ordered=ordered), ordered)) == "async"
+
+
+@pytest.mark.parametrize("call, message", [
+    # review Minor 5: what Django refuses on a slice
+    ("filter(title='x')", "Cannot filter a query once a slice has been taken."),
+    ("exclude(title='x')", "Cannot filter a query once a slice has been taken."),
+    ("order_by('id')", "Cannot reorder a query once a slice has been taken."),
+    ("reverse()", "Cannot reverse a query once a slice has been taken."),
+    ("distinct()", "Cannot create distinct fields once a slice has been taken."),
+    ("last()", "Cannot reverse a query once a slice has been taken."),
+    ("get(title='x')", "Cannot filter a query once a slice has been taken."),
+])
+def test_what_django_refuses_after_a_slice(call, message):
+    source = f"def f(self) -> int:\n    x = self.products.order_by('id')[:2].{call}\n    return 1\n"
+    assert refused(source) == message
+
+
+@pytest.mark.parametrize("source, message", [
+    # review Minor 1: writes in statement form name the entry
+    ("self.save()\n    return 1", "instance.save() is in the shared interface but not yet translated inside shared members"),
+    ("Product.shared.create(title='x')\n    return 1",
+     "Model.shared.create(**fields) is in the shared interface but not yet translated inside shared members"),
+    # review Minor 3
+    ("return self.products.first().price_cents", "self.products.first() can be None here; handle None first"),
+    ("if self.top_price is None:\n        return -1\n    return self.top_price",
+     "self.top_price is an @expression member, read again each time: assign it to a local and narrow the local"),
+])
+def test_review_minor_messages(source, message):
+    assert refused(f"def f(self) -> int:\n    {source}\n", Product=Product) == message
+
+
+def test_pk_across_a_relation_and_self_as_a_value(paths):
+    # review Minor 2 and 3: `rel__pk` and `rel=self`
+    t = tree_of(Category, "shops_by_pk")
+    assert t["qs"]["qs"]["cond"]["inner"]["field"] == "slug"
+    assert f"{P}::fields::SHOP_ID.exact(self.id())" in rust(Shop, "own_products", paths)
+
+
+@pytest.mark.parametrize("name", ["Ok", "Some", "Err", "super", "crate", "Self"])
+def test_a_local_named_as_rust_reserves_is_renamed(name):
+    # review Minor 6
+    t = translate(shared(define(f"def f(self) -> int:\n    {name} = self.price_cents\n    return {name} + 1\n")).__orm_bridge__,
+                  Product)
+    printed = crate.shared_method("shop.Product", {"name": "f", "returns": "int", "tree": t})
+    assert f"let {name}_ = " in printed and f"{name}_ + 1i64" in printed
+
+
+def test_a_returned_local_read_once_is_inlined():
+    # review Minor 7: no `let x = ...; x` (clippy's let_and_return)
+    t = translate(shared(define("def f(self) -> int:\n    x = self.price_cents\n    return x\n")).__orm_bridge__, Product)
+    assert crate.shared_method("shop.Product", {"name": "f", "returns": "int", "tree": t}) == \
+        "fn f(&self) -> i64 {\n    i64::from(self.price_cents())\n}"
+
+
+# Every entry the interface marks translated, through a real member (the final review of 0.4, I5):
+# what interface.py, docs/decorators.md and the CHANGELOG promise is accepted.
+from django_orm_bridge import interface   # noqa: E402
+from tests.example.shapes.models import Profile, Token   # noqa: E402
+
+SWEEP = {
+    "all": ("int", "return self.products.all().count()"),
+    "filter": ("int", "return self.products.filter(title='x').count()"),
+    "exclude": ("int", "return self.products.exclude(title='x').count()"),
+    "order_by": ("int", "return self.products.order_by('-id').count()"),
+    "reverse": ("int", "return self.products.order_by('id').reverse().count()"),
+    "distinct": ("int", "return self.products.distinct().count()"),
+    "__getitem__": ("int", "return self.products.order_by('id')[1:3].count()"),
+    "none": ("int", "return self.products.none().count()"),
+    "get": ("str", "return self.products.get(title='x').title"),
+    "first": ("bool", "return self.products.first() is None"),
+    "last": ("bool", "return self.products.last() is None"),
+    "count": ("int", "return self.products.count()"),
+    "exists": ("bool", "return self.products.exists()"),
+    "__iter__": ("list['Product']", "return list(self.products.order_by('id'))"),
+    "values_list": ("list[str]", "return list(self.products.values_list('title', flat=True))"),
+    "@shared": ("float", "return self.lon"),
+    "@expression": ("int", "return self.product_count"),
+    **{name: ("int", f"return self.products.filter(title__{name}='x').count()")
+       for name in ("exact", "iexact", "contains", "icontains", "startswith", "istartswith", "endswith", "iendswith")},
+    **{name: ("int", f"return self.products.filter(price_cents__{name}=1).count()") for name in ("gt", "gte", "lt", "lte")},
+    "in": ("int", "return self.products.filter(price_cents__in=[1, 2]).count()"),
+    "isnull": ("int", "return self.products.filter(note__isnull=True).count()"),
+    "range": ("int", "return self.products.filter(price_cents__range=(1, 2)).count()"),
+    "&": ("int", "return self.products.filter(Q(title='x') & Q(price_cents=1)).count()"),
+    "|": ("int", "return self.products.filter(Q(title='x') | Q(price_cents=1)).count()"),
+    "~": ("int", "return self.products.filter(~Q(title='x')).count()"),
+    "reverse_relation": ("int", "return self.products.count()"),
+    "many_to_many": ("int", "return self.categories.count()"),
+    "across": ("int", "return Shop.shared.filter(products__title='x').distinct().count()"),
+}
+# the relations that start from another model
+OTHER = {"forward": (Product, "str", "return self.shop.name"),
+         "one_to_one": (Profile, "str", "return self.token.code"),
+         "reverse_one_to_one": (Token, "str", "return self.profile.bio")}
+
+
+def test_every_translated_entry_of_the_interface_is_accepted():
+    entries = [e for e in interface.entries() if e.translated]
+    for entry in entries:
+        key = "reverse_relation" if (entry.kind, entry.name) == ("relation", "reverse") else entry.name
+        model, returns, body = OTHER[key] if key in OTHER else (Shop, *SWEEP[key])
+        source = f"def f(self) -> {returns}:\n    {body}\n"
+        tree(define(source, Q=Q, Shop=Shop, Product=Product), model)   # raises if refused
+    assert {e.name for e in entries} <= set(SWEEP) | set(OTHER) | {"reverse"}
+    # and what is not translated says so
+    assert {e.name for e in interface.entries() if not e.translated} == \
+        {"create", "update", "delete", "save", "refresh_from_db", "dwithin", "distance_lte", "Distance"}
+
+
+def test_the_iteration_entry_promises_list_only():
+    assert interface.QUERYSET_EVALUATING["__iter__"].python == "list(qs)"

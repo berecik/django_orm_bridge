@@ -7,6 +7,7 @@ from django.db.models import Count
 
 from django_orm_bridge import expression, shared
 from django_orm_bridge.models import SharedModel
+from tests.example.shapes.models import Club
 
 
 class Plain(models.Model):
@@ -76,3 +77,16 @@ class Counting(models.Model):
 class Hiding(SharedModel):
     """orm_bridge.E003: an attribute named `shared` replaces the interface."""
     shared = models.CharField(max_length=8)
+
+
+class Fan(SharedModel):
+    """A many-to-many relation to shapes.Club, whose default manager leaves rows out (review I4)."""
+    clubs = models.ManyToManyField(Club, related_name="+")
+
+
+class Ordered(SharedModel):
+    """A model with Meta.ordering: its querysets have an order, which a slice needs."""
+    n = models.IntegerField()
+
+    class Meta:
+        ordering = ["n"]

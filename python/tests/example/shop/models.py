@@ -65,6 +65,11 @@ class Category(SharedModel):
 
     @property
     @shared
+    def shops_by_pk(self) -> int:
+        return Shop.shared.filter(categories__pk=self.pk).distinct().count()
+
+    @property
+    @shared
     def untyped_shops(self) -> QuerySet["Shop"]:
         return Shop.shared.exclude(type__in=[None, "café"])
 
@@ -166,6 +171,22 @@ class Shop(SharedModel):
     @shared
     def last_product(self) -> "Product | None":
         return self.products.last()
+
+    @property
+    @shared
+    def product_list(self) -> list["Product"]:
+        return list(self.products.order_by("id"))
+
+    @property
+    @shared
+    def own_products(self) -> int:
+        return Product.shared.filter(shop=self).count()
+
+    @property
+    @shared
+    def cheap_or_none(self) -> int:
+        products = self.products.filter(price_cents__lt=300) if self.type is None else self.products.none()
+        return products.count()
 
     @property
     @shared

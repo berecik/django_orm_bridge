@@ -81,6 +81,9 @@ def print_member(tree: dict, ctx) -> Body:
     try:
         lets, narrowed = [], frozenset()
         while tree["op"] == "let":
+            if _inlined(tree):
+                tree = tree["value"]
+                break
             lets.append(f"let {_local_name(tree['name'])} = {_value(tree['value'], narrowed)[0]};")
             tree = tree["body"]
         expr, binds = _value(tree, narrowed)
@@ -127,10 +130,22 @@ def _movable(tree) -> dict[str, bool]:
     return found
 
 
+# Python names a local may have that Rust cannot bind: the method's parameters, the prelude's
+# variants (a `let` cannot shadow them) and the keywords that cannot be raw.
+_RESERVED_LOCALS = frozenset(["store", "key", "Ok", "Err", "Some", "None", "self", "Self", "super", "crate"])
+
+
 def _local_name(name: str) -> str:
-    """A local's Rust name: a keyword raw, and never one of the method's parameters."""
-    rust = types.rust_name(name)
-    return f"{rust}_" if rust in ("store", "key") else rust
+    """A local's Rust name: a keyword raw, a name Rust reserves with `_` appended."""
+    if name in _RESERVED_LOCALS:
+        return f"{name}_"
+    return types.rust_name(name)
+
+
+def _inlined(node) -> bool:
+    """A `let` whose body is just its local: the value is the result (no `let x = ...; x`)."""
+    body = node["body"]
+    return body["op"] == "local" and body["name"] == node["name"]
 
 
 def _optional(t) -> bool:
@@ -440,8 +455,13 @@ def _branch(node, narrowed, want) -> tuple[str, bool]:
     if node["op"] == "let":
         lets = []
         while node["op"] == "let":
+            if _inlined(node):
+                node = node["value"]
+                break
             lets.append(f"let {_local_name(node['name'])} = {_value(node['value'], narrowed)[0]};")
             node = node["body"]
+        if not lets:
+            return _branch(node, narrowed, want)
         text, plain = _branch(node, narrowed, want)
         return " ".join(lets) + f" {text}", False
     text = _value(node, narrowed)[0]

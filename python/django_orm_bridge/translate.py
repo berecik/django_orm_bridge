@@ -111,6 +111,19 @@ _METHODS = {"lower": ("str", 0), "upper": ("str", 0), "strip": ("str", 0),
 _ATTRS = {("point", "x"): ("point_x", "float"), ("point", "y"): ("point_y", "float"),
           ("file", "url"): ("file_url", "str")}
 _LAZY = ("all", "filter", "exclude", "order_by", "reverse", "distinct", "none")
+# What the translator knows of a queryset value, carried through chains, locals, conditionals and
+# member calls: a filter that can repeat rows (`_repeats`), `distinct()` taken (`_distinct`), the
+# many-to-many manager whose join the next filter reuses (`_back`), an order (`_ordered`), a slice
+# taken (`_sliced`).
+_CARRIED = ("_repeats", "_distinct", "_back", "_ordered", "_sliced")
+# Django's own refusals after a slice (QuerySet._not_support_combined_queries aside).
+_SLICED = {"filter": "Cannot filter a query once a slice has been taken.",
+           "exclude": "Cannot filter a query once a slice has been taken.",
+           "get": "Cannot filter a query once a slice has been taken.",
+           "order_by": "Cannot reorder a query once a slice has been taken.",
+           "reverse": "Cannot reverse a query once a slice has been taken.",
+           "last": "Cannot reverse a query once a slice has been taken.",
+           "distinct": "Cannot create distinct fields once a slice has been taken."}
 _INSTANCE_WRITES = ("save", "delete", "refresh_from_db")
 # Django drops a None from `f__in=[None, ...]` in a filter; under exclude, 6.1 keeps it as
 # `OR f IS NULL`, 5.2 and 6.0 drop it there too (the table of docs/queries.md).
@@ -272,6 +285,25 @@ def _is_relation_name(field, name: str) -> bool:
     return field.many_to_many or field.one_to_many or not field.concrete or field.attname != name
 
 
+def _unresolved(node):
+    """The repeat a queryset value still has (none once `distinct()` is taken)."""
+    return None if node.get("_distinct") else node.get("_repeats")
+
+
+def _joined(*nodes) -> dict:
+    """The facts of a value that is one of `nodes` (the branches of a conditional): it can repeat
+    rows, keeps a manager's join or holds a slice when any branch does, and is ordered only when
+    every branch is."""
+    repeats = next((r for r in map(_unresolved, nodes) if r), None)
+    back = next((n["_back"] for n in nodes if n.get("_back")), None)
+    found = {"_ordered": all(n.get("_ordered") for n in nodes), "_sliced": any(n.get("_sliced") for n in nodes)}
+    if repeats:
+        found["_repeats"] = repeats
+    if back:
+        found["_back"] = back
+    return found
+
+
 class _Atom:
     """One keyword lookup of a filter, resolved: on the model itself (`cond`), or across the
     relation `relation` (`inner` on the target, or None for a lookup on the relation itself)."""
@@ -294,6 +326,7 @@ class _Translator:
         self.returns = returns_of(member)
         self.stack = (*stack, (self.label, member.name))
         self.scope = {}   # local name -> (type, value node)
+        self.result_facts = []   # the facts of each queryset the member returns
 
     @staticmethod
     def read(func):
@@ -354,7 +387,7 @@ class _Translator:
         """Refuse a value that may be None where a plain value is needed."""
         t = node["type"]
         if t is NONE or _is_optional(t):
-            what = self.describe(node)
+            what = self.describe(node) or (ast.unparse(source) if node["op"] == "qs_eval" else None)
             if what:
                 self.fail(source, f"{what} can be None here; handle None first")
             self.unsupported(at)
@@ -374,7 +407,15 @@ class _Translator:
         if len(body) > 1 and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
                 and isinstance(body[0].value.value, str):
             body = body[1:]
-        return _strip(self.block(body, frozenset()))
+        tree = self.block(body, frozenset())
+        if _is_queryset(self.annotation) and self.result_facts:
+            self.facts_of_result = _joined(*self.result_facts)
+            # what a caller in another model needs to know of the queryset (additive key)
+            tree["queryset"] = {"ordered": self.facts_of_result["_ordered"],
+                                "sliced": self.facts_of_result["_sliced"],
+                                "sticky": self.facts_of_result["_back"][0] if self.facts_of_result.get("_back")
+                                else None}
+        return _strip(tree)
 
     def annotated(self, fn):
         return self.annotation_type(self.returns, fn.returns, fn)
@@ -457,6 +498,8 @@ class _Translator:
             return self.if_node(test, then, other, statement)
         if isinstance(statement, ast.Assign):
             return self.assign(statement, rest, narrowed)
+        if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
+            self.expr(statement.value, narrowed)   # a write names itself (not yet translated)
         self.unsupported(statement)
 
     def assign(self, statement, rest, narrowed) -> dict:
@@ -493,10 +536,14 @@ class _Translator:
         self.bare_manager(node, statement)
         if _is_queryset(node["type"]):
             self.consume(node)
+            self.result_facts.append({k: node.get(k) for k in _CARRIED})
         t, a = node["type"], self.annotation
         if t is NONE and _is_optional(a):
             _settle(node, a)
         elif not (t == a or (_is_optional(a) and t == a["optional"])):
+            if node["op"] == "member" and node["kind"] == "expression" and _is_optional(t) and t["optional"] == a:
+                self.fail(statement, f"{self.describe(node)} is an @expression member, read again each time: assign "
+                                     "it to a local and narrow the local")
             self.fail(statement, f"returns {_show(t)} on some path but is annotated {_show(a)}")
         return node
 
@@ -508,8 +555,8 @@ class _Translator:
             _settle(then, t)
             _settle(other, t)
         node = {"op": "if", "type": t, "test": test, "then": then, "else": other}
-        if _is_queryset(t):   # a queryset of either branch may repeat rows: each is checked where it ends
-            node["_distinct"] = True
+        if _is_queryset(t):
+            node.update(_joined(then, other))
         return node
 
     # --- None-safety --------------------------------------------------------------------------
@@ -596,7 +643,7 @@ class _Translator:
             if _is_optional(t) and "$" + e.id in narrowed:
                 t = t["optional"]
             node = {"op": "local", "name": e.id, "type": t}
-            node.update({k: v for k, v in value.items() if k in ("_repeats", "_distinct", "_back")})
+            node.update({k: v for k, v in value.items() if k in _CARRIED})
             return node
         if e.id == self.self_name:
             self.unsupported(e)
@@ -698,9 +745,16 @@ class _Translator:
         kind, target, obj = relation
         self.reach(e, f"self.{name}", target)
         label = target._meta.label
-        if kind in ("reverse", "many_to_many"):
+        # Django's related managers read the target's default manager, a related row its base one
+        many = kind in ("reverse", "many_to_many")
+        manager = target._default_manager if many else target._base_manager
+        if type(manager).get_queryset is not BaseManager.get_queryset:
+            which = "default" if many else "base"
+            self.fail(e, f"self.{name} reads {label} through its {which} manager {type(manager).__name__}, a custom "
+                         f"manager whose rows Rust does not know: use {target.__name__}.shared.filter(...)")
+        if many:
             node = {"op": "queryset", "source": "relation", "relation": name, "kind": kind, "model": label,
-                    "type": {"queryset": label}, "_manager": True}
+                    "type": {"queryset": label}, "_manager": True, "_ordered": bool(target._meta.ordering)}
             if kind == "many_to_many":
                 # the relation from the target back to this model, through the same table
                 back = obj.related_query_name() if not isinstance(obj, ForeignObjectRel) else obj.field.name
@@ -756,7 +810,13 @@ class _Translator:
         used = database(callee.run())
         if used != "none":
             self.reach(e, what, model)
-        return {**node, "database": used, "of": of, "type": callee.annotation}
+        found = {**node, "database": used, "of": of, "type": callee.annotation}
+        if _is_queryset(callee.annotation):   # the returned queryset's facts reach the caller
+            facts = getattr(callee, "facts_of_result", {})
+            found.update({k: v for k, v in facts.items() if v})
+            if facts.get("_back"):
+                found["_back"] = (facts["_back"][0], f"{what} (from {facts['_back'][1]})")
+        return found
 
     def manager(self, model, e):
         """`Model.shared` or `Model.objects`: every row of the model."""
@@ -765,7 +825,8 @@ class _Translator:
             self.unsupported(e)
         self.reach(e, name, model)
         label = model._meta.label
-        node = {"op": "queryset", "source": "manager", "model": label, "type": {"queryset": label}}
+        node = {"op": "queryset", "source": "manager", "model": label, "type": {"queryset": label},
+                "_ordered": bool(model._meta.ordering)}
         if e.attr == "objects":
             objects = model._meta.managers_map.get("objects")
             if objects is None or type(objects).get_queryset is not BaseManager.get_queryset:
@@ -891,7 +952,7 @@ class _Translator:
                 self.unsupported(e)
             x = self.expr(e.args[0], narrowed)
             if _is_queryset(x["type"]):
-                return self.evaluate(x, "list", e)
+                return self.evaluate(x, "list", None)
             if isinstance(x["type"], dict) and "list" in x["type"]:
                 return x
             self.unsupported(e)
@@ -948,13 +1009,21 @@ class _Translator:
 
     def chained(self, x, fn, **more) -> dict:
         node = {"op": "qs_call", "fn": fn, "qs": x, **more, "type": x["type"]}
-        for key in ("_repeats", "_back"):
+        for key in _CARRIED:
             if x.get(key):
                 node[key] = x[key]
         node["_distinct"] = bool(x.get("_distinct")) or fn == "distinct"
+        if fn == "order_by":
+            node["_ordered"] = bool(more["keys"])
+        elif fn == "none":
+            node["_ordered"] = True   # no rows: any order
+        elif fn == "slice":
+            node["_sliced"] = True
         return node
 
     def lazy(self, x, name, e, model, narrowed):
+        if x.get("_sliced") and name in _SLICED:
+            self.fail(e, _SLICED[name])
         if name in ("filter", "exclude"):
             if not e.args and not e.keywords:
                 return self.chained(x, "all")
@@ -982,6 +1051,9 @@ class _Translator:
             self.fail(e, f"QuerySet[{ast.unparse(s)}] is not in the shared interface: use [a:b] or first()")
         if s.step is not None:
             self.fail(e, "QuerySet[a:b:step] is not in the shared interface: use [a:b]")
+        if not x.get("_ordered"):
+            # Django gives the rows in the database's order, the stores by key: the result differs
+            self.fail(e, "a slice of a queryset without an order: add order_by(...) before slicing")
 
         def bound(b, default):
             if b is None:
@@ -1004,7 +1076,15 @@ class _Translator:
         model = model or apps.get_model(x["type"]["queryset"])
         label = model._meta.label
         node = {"op": "qs_eval", "fn": name, "qs": x}
-        if name == "get" and (e.args or e.keywords):
+        if x.get("_sliced") and (name == "last" or (name == "get" and (e.args or e.keywords))):
+            self.fail(e, _SLICED[name])
+        if name == "values_list" and x.get("_distinct"):
+            self.fail(e, f"values_list({e.args[0].value if e.args and isinstance(e.args[0], ast.Constant) else '...'!r}) "
+                         "of a distinct() queryset is not translated: Django removes duplicate values there, the "
+                         "stores give one value per row")
+        if e is None:
+            pass
+        elif name == "get" and (e.args or e.keywords):
             cond, repeats = self.conditions(model, e, "get", x.get("_back"), narrowed)
             node["cond"] = cond
             if repeats and not x.get("_distinct"):
@@ -1233,7 +1313,9 @@ class _Translator:
         relation = field.get_accessor_name() if isinstance(field, ForeignObjectRel) else field.name
         base = {"relation": relation, "target": target._meta.label, "model": label, "multi": multi}
         inner_field = None
-        if rest:
+        if rest and rest[0] == "pk":
+            inner_field = target._meta.pk
+        elif rest:
             try:
                 inner_field = target._meta.get_field(rest[0])
             except FieldDoesNotExist:
@@ -1344,7 +1426,10 @@ class _Translator:
         same kind (a field of `self`, a local...)."""
         if isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id in interface.REFUSED:
             self.refused(e, None, e.func.id)
-        node = self.expr(e, narrowed)
+        if self.is_self(e):   # `shop=self`: the row's key, as Django compares it
+            node = self.field(self.model._meta.pk.attname, e, narrowed)
+        else:
+            node = self.expr(e, narrowed)
         t = node["type"]
         if t is NONE or not isinstance(t, str):
             what = self.describe(node)
