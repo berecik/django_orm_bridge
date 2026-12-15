@@ -1232,8 +1232,11 @@ impl<M: BridgeModel> AtomicUnit for UpdateWhereUnit<M> {
         if kept != n {
             return Err(not_allowed(M::LABEL));
         }
-        // the answer counts the rows changed that the caller may read
-        let _ = changed;
+        // the answer counts the rows changed that the caller may read (none when the changes
+        // changed nothing, as Django's `update()` answers 0)
+        if changed == 0 {
+            return Ok(0);
+        }
         match &self.shows {
             Some(read) => store.count(within::<M>(keys_in::<M>(keys), read)?).await,
             None => Ok(0),

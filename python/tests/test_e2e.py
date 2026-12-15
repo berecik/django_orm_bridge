@@ -175,6 +175,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert "remote policy: the via oracle, a moved row on both stores, an unnamed member, cascades" in result.stdout
     assert re.search(r"deny all: \d+ operations refused on \d+ models", result.stdout), result.stdout
 
+
     # then everything, against the database (the parity file of the pure members: the others ran above)
     pure_entries = [e for e in entries if e["member"] in PURE]
     pure = tmp_path / "parity-pure.json"
@@ -293,3 +294,15 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     result = serde({})
     assert result.returncode == 0, result.stdout + result.stderr
     assert "serde: skipped (BRIDGE_ROWS_FILE is not set)" in result.stdout, result.stdout
+
+    # the review's attacks on SeaOrmStore on the connection itself (it commits and puts back): run
+    # on their own, after the proofs above read the rows Django wrote
+    shutil.copy(PYTHON / "tests/e2e/remote_attacks.rs", crate / "tests/remote_attacks.rs")
+    result = cargo(crate, "test", "--features", "seaorm,remote-tokio", "--test", "remote_attacks", "--",
+                   "--show-output", "--test-threads", "1", bridge_path=REPO / "rust", merged=True,
+                   env={"DATABASE_URL": migrated_database.url})
+    assert result.returncode == 0, result.stdout
+    assert "warning" not in result.stdout, result.stdout
+    assert ran_tests(result.stdout) == {"remote_attacks": 3}, result.stdout
+    assert "attacks: a client that stops reading holds no transaction" in result.stdout, result.stdout
+    assert "attacks: a nested unit is a savepoint" in result.stdout, result.stdout

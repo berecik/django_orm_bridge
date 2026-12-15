@@ -1134,3 +1134,16 @@ async fn the_answer_of_a_write_is_the_row_checked_in_its_unit() {
     assert!(matches!(err, StoreError::NotCached { .. }), "{err:?}");
     assert_eq!(memory.get::<Book>(3).await.unwrap().unwrap().author_id, 1);
 }
+
+/// No changes: 0, as Django's `QuerySet.update()` answers, whatever the rows.
+#[tokio::test]
+async fn an_update_where_without_changes_answers_zero() {
+    let (remote, _) = mine(allow_all(), 1).await;
+    assert_eq!(
+        remote
+            .update_where(Query::<Book>::all(), row(json!({})))
+            .await
+            .unwrap(),
+        0
+    );
+}
