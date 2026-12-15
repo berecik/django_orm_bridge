@@ -6,7 +6,9 @@
 //! application (`rustls-tls-webpki-roots`, say: Cargo unifies the features).
 //!
 //! A server on another WebSocket library adapts it in a few lines. With axum (no dependency of
-//! this crate), its `WebSocket`'s `send` and `recv` map onto [`Transport`]'s:
+//! this crate), its `WebSocket`'s `send` and `recv` map onto [`Transport`]'s (the repository's
+//! `docs/remote.md` has the recipe with the authentication of the upgrade, which its test
+//! `tests/remote_axum.rs` compiles and runs):
 //!
 //! ```ignore
 //! use axum::extract::ws::{Message, WebSocket};
