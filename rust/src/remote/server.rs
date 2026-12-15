@@ -117,7 +117,11 @@ pub enum ServeError {
 ///   narrowing is answered as a missing one (`DoesNotExist`, nothing deleted), after the same
 ///   store calls as a missing row. A `save` whose key is taken by a row outside the narrowing is
 ///   refused: a key the caller chooses can tell whether it is taken, as a unique constraint does
-///   in Django; narrowing hides rows, not which keys are used.
+///   in Django; narrowing hides rows, not which keys are used. The same holds for an `insert`
+///   with a key of the caller's (a conflict), and for a foreign key the caller sets (a missing
+///   target is a `foreign_key` error, an existing one outside the narrowing "not allowed"): a
+///   policy that must hide which keys exist makes the keys the server's (`set_on_insert`,
+///   `readonly_fields`).
 /// - A model the policy has no rule for, or the dispatcher does not know, is refused alike.
 ///
 /// The store must implement [`Store::atomic`] for writes (both stores of this crate do).

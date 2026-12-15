@@ -334,7 +334,9 @@ impl<C> Policy<C> {
     }
 
     /// Reads of `M`: `None` refuses them to this caller; `Some(q)` narrows every read by `q`
-    /// ([`Q::all`] for every row).
+    /// ([`Q::all`] for every row). A narrowing that crosses a relation (`FAMILY.via(...)`) narrows
+    /// the reads of `M` itself, but a condition of a request across a relation into `M` is then
+    /// refused: a condition crosses one relation only, so `M`'s narrowing cannot go inside it.
     pub fn read<M: BridgeModel, D>(
         mut self,
         rule: impl Fn(&C) -> Option<Q<M, D>> + MaybeSend + MaybeSync + 'static,
@@ -457,7 +459,8 @@ impl<C> Policy<C> {
     }
 
     /// The most rows a `list` answers (default [`MAX_ROWS`]): a query with more is refused,
-    /// `"more than <n> rows: slice the query"`, never cut.
+    /// `"more than <n> rows: slice the query"`, never cut. It caps one answer, not what a caller
+    /// may read: the next slices answer the next rows.
     pub fn max_rows(mut self, n: u64) -> Policy<C> {
         self.max_rows = n;
         self

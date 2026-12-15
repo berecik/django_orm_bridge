@@ -55,7 +55,8 @@ pub trait Transport: MaybeSend {
 /// Two [`Transport`]s joined in this process: what one sends the other receives, in order. For
 /// tests (a scripted peer) and for a client and a server in one process. Dropping one end closes
 /// the connection: the other receives what was already sent, then `None`, and its sends fail. The
-/// queues are unbounded.
+/// queues are unbounded: a send never waits, so the back-pressure a WebSocket gives (its buffer
+/// filling) does not exist here; `serve` still bounds what it holds (`Limits::in_flight`).
 pub fn loopback() -> (Loopback, Loopback) {
     let a = Arc::new(Mutex::new(Queue::default()));
     let b = Arc::new(Mutex::new(Queue::default()));
