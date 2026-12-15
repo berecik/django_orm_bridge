@@ -179,7 +179,7 @@ async fn create_applies_djangos_defaults() -> TestResult {
         .await?;
     assert_ne!(mine.id, django_defaults.id);
     assert_eq!(defaults::Model { id: django_defaults.id, ..mine.clone() }, django_defaults);
-    let start = django_orm_bridge::now();
+    let start = django_orm_bridge::__private::now();
     let new = place::New { id: None, title: "rust defaults".into(), location: None, r#type: None, image_file: None, created_date: None };
     let made = place::Model::objects(&store).create(new).await?;
     let django_place = place::Model::objects(&store).get(place::fields::TITLE.exact("django defaults")).await?;

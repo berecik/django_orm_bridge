@@ -81,8 +81,9 @@
 //!   in-memory store computes on the sphere for both, so on a geography column it can differ from
 //!   a SQL store by up to about 0.5 % near a threshold.
 //! - **A store that holds part of the rows** (a cache) answers [`crate::StoreError::NotCached`],
-//!   naming the model, when a relation step or a cascade needs every row of a model it does not
-//!   hold in full; never a result computed from incomplete data.
+//!   naming the model, for a query on a model it does not hold in full, for a relation step or a
+//!   cascade into one, and for `get` of a key it does not hold; never a result computed from
+//!   incomplete data. `get` of a key it holds gives the row (see [`crate::store`]).
 //! - **Writes.** See [`crate::Store`]: each write is a named Django operation.
 //! - **Checks.** A store calls [`Query::check`] before it runs a typed query (a non-finite float,
 //!   say, is refused there) and [`RawQuery::validate`] on a query read from JSON.
@@ -90,7 +91,8 @@
 //! # From Django's lookups across a relation (for the translator)
 //!
 //! Django joins a relation (a LEFT JOIN where a missing row may match) and splits negated lookups
-//! across a multi-valued relation into subqueries. As conditions:
+//! across a multi-valued relation into subqueries. As conditions (where Django versions differ,
+//! the row names the version: translate for the Django version the project runs):
 //!
 //! | Django | condition |
 //! |---|---|
@@ -103,8 +105,10 @@
 //! | `exclude(rel__f=v)` | `Not(via(rel, f = v))` |
 //! | `exclude(rel__a=x, rel__b=y)` (multi-valued `rel`) | `Not(via(rel, a = x) & via(rel, b = y))`, **not** `Not(via(rel, a = x & b = y))` |
 //! | `filter(f__in=[None, a, ...])` | `f in [a, ...]` (Django drops the None) |
-//! | `exclude(f__in=[None, a, ...])` | `Not(f in [a, ...] \| f isnull)` (Django: `NOT (f IN (...) OR f IS NULL)`) |
-//! | `exclude(f__in=[None])` | `Not(f isnull)` |
+//! | `exclude(f__in=[None, a, ...])`, Django 6.1 | `Not(f in [a, ...] \| f isnull)` (Django: `NOT (f IN (...) OR f IS NULL)`) |
+//! | `exclude(f__in=[None, a, ...])`, Django 5.2 and 6.0 | `Not(f in [a, ...])` (Django drops the None: `NOT (f IN (...) AND f IS NOT NULL)`) |
+//! | `exclude(f__in=[None])`, Django 6.1 | `Not(f isnull)` |
+//! | `exclude(f__in=[None])`, Django 5.2 and 6.0 | every row, `Not(f in [])` (Django writes no condition) |
 //!
 //! A Django queryset that filters across a multi-valued relation repeats a row per matching related
 //! row unless it is `distinct()`; the stores answer as its `distinct()` form. The translator of
@@ -152,20 +156,35 @@ pub type Value = serde_json::Value;
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Op {
+    /// `f=v`.
     Exact,
+    /// `f__iexact=v`: equal, case-insensitively.
     Iexact,
+    /// `f__contains=v`: the text contains `v`.
     Contains,
+    /// `f__icontains=v`: the same, case-insensitively.
     Icontains,
+    /// `f__startswith=v`.
     Startswith,
+    /// `f__istartswith=v`: case-insensitively.
     Istartswith,
+    /// `f__endswith=v`.
     Endswith,
+    /// `f__iendswith=v`: case-insensitively.
     Iendswith,
+    /// `f__gt=v`.
     Gt,
+    /// `f__gte=v`.
     Gte,
+    /// `f__lt=v`.
     Lt,
+    /// `f__lte=v`.
     Lte,
+    /// `f__in=[..]`: equal to one of the list.
     In,
+    /// `f__isnull=true|false`.
     Isnull,
+    /// `f__range=(a, b)`: between, both ends included.
     Range,
     /// Within a distance of a point, in metres: `{"point": <geometry>, "metres": <number>}`.
     Dwithin,
@@ -174,6 +193,7 @@ pub enum Op {
 }
 
 impl Op {
+    /// Every lookup, in the order of the enum.
     pub const ALL: [Op; 17] = [
         Op::Exact,
         Op::Iexact,
@@ -268,17 +288,24 @@ impl fmt::Display for Op {
 /// A condition on the rows of a model, as Django's `Q` objects compose them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
 pub enum Cond {
     /// `<field>__<op>=<value>` on one of the model's own fields (its `attname`).
     Lookup {
+        /// The field's `attname`.
         field: String,
+        /// The lookup.
         op: Op,
+        /// The value, in the field's JSON form.
         value: Value,
     },
     /// The same on an `@expression` member of the model.
     Member {
+        /// The member's name.
         name: String,
+        /// The lookup.
         op: Op,
+        /// The value, in the member's JSON form.
         value: Value,
     },
     /// Some row reached through the relation satisfies `cond` (a condition on the related model's
@@ -287,14 +314,19 @@ pub enum Cond {
     /// row to meet several conditions, put them in one `Via`. `Not(Via)` is "no related row",
     /// Django's `exclude` across a relation.
     Via {
+        /// The relation's name on the model.
         relation: String,
+        /// The condition on the related model's own fields.
         cond: Box<Cond>,
     },
     /// Every row: `via(rel, All)` is "has a related row", `Not(via(rel, All))` "has none"
     /// (`Rel::exists`, `Rel::is_empty`). In JSON the string `"all"`.
     All,
+    /// Every condition holds.
     And(Vec<Cond>),
+    /// At least one condition holds.
     Or(Vec<Cond>),
+    /// The condition does not hold (two-valued on fields, as Django's `exclude`).
     Not(Box<Cond>),
 }
 
@@ -337,15 +369,29 @@ impl Not for Cond {
 /// One key of an ordering.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
 pub enum Order {
     /// A field of the model (`"title"` / `"-title"` in Django).
-    Field { name: String, desc: bool },
+    Field {
+        /// The field's `attname`.
+        name: String,
+        /// Descending.
+        desc: bool,
+    },
     /// An `@expression` member of the model.
-    Member { name: String, desc: bool },
+    Member {
+        /// The member's name.
+        name: String,
+        /// Descending.
+        desc: bool,
+    },
     /// The distance of a geometry field to a point.
     Distance {
+        /// The geometry field.
         field: String,
+        /// The point the distance is measured to (SRID 4326).
         point: Geometry,
+        /// Farthest first.
         desc: bool,
     },
 }
@@ -375,66 +421,126 @@ pub enum QueryError {
     #[error("{0}")]
     Sliced(&'static str),
     #[error("{model} has no field {name}")]
-    UnknownField { model: String, name: String },
-    #[error("{model} has no relation {name}")]
-    UnknownRelation { model: String, name: String },
-    #[error("{model} has no expression member {name}")]
-    UnknownMember { model: String, name: String },
-    #[error("{model}.{name}: the lookup {op} does not apply to a {kind:?} value")]
-    OpNotForKind {
+    /// The model has no field of that name.
+    UnknownField {
+        /// The model's label.
         model: String,
+        /// The name asked for.
         name: String,
+    },
+    #[error("{model} has no relation {name}")]
+    /// The model has no relation of that name.
+    UnknownRelation {
+        /// The model's label.
+        model: String,
+        /// The name asked for.
+        name: String,
+    },
+    #[error("{model} has no expression member {name}")]
+    /// The model has no `@expression` member of that name.
+    UnknownMember {
+        /// The model's label.
+        model: String,
+        /// The name asked for.
+        name: String,
+    },
+    #[error("{model}.{name}: the lookup {op} does not apply to a field of kind {kind}")]
+    /// The lookup does not apply to the field's kind (`icontains` on an integer).
+    OpNotForKind {
+        /// The model's label.
+        model: String,
+        /// The field or member.
+        name: String,
+        /// The lookup.
         op: Op,
+        /// The field's kind.
         kind: FieldKind,
     },
     #[error("{model}.{name}__{op}: {value} is not {expected}")]
+    /// The value is not of the field's kind, or out of its range.
     BadValue {
+        /// The model's label.
         model: String,
+        /// The field or member.
         name: String,
+        /// The lookup.
         op: Op,
+        /// The value given, as text.
         value: String,
+        /// What the field takes.
         expected: String,
     },
     /// Django turns `field=None` into `field__isnull=True`; here it is written that way.
     #[error("{model}.{name}__{op}: None is not a value to compare with; use isnull")]
-    NullValue { model: String, name: String, op: Op },
+    /// A `null` where a value is needed.
+    NullValue {
+        /// The model's label.
+        model: String,
+        /// The field or member.
+        name: String,
+        /// The lookup.
+        op: Op,
+    },
     /// A distance in metres on a field whose SRID is a projection.
     #[error(
         "{model}.{name}: the field is projected (SRID {srid}); a distance in metres is defined only on a \
          geography field or a geometry field in SRID 4326"
     )]
     Projected {
+        /// The model's label.
         model: String,
+        /// The field or member.
         name: String,
+        /// The field's SRID.
         srid: i32,
     },
     #[error("{model}.{relation}: a condition across a relation cannot cross another one ({inner})")]
+    /// A condition across a relation that crosses another one.
     NestedVia {
+        /// The model's label.
         model: String,
+        /// The relation.
         relation: String,
+        /// The relation it crosses inside.
         inner: String,
     },
     #[error(
         "{model}.{relation}: the related model's expression members cannot be used across a relation"
     )]
-    MemberAcrossRelation { model: String, relation: String },
+    /// An `@expression` member of the related model in a condition across a relation.
+    MemberAcrossRelation {
+        /// The model's label.
+        model: String,
+        /// The relation crossed.
+        relation: String,
+    },
     #[error("an empty {0} condition")]
+    /// An `and` or `or` with no condition in it.
     EmptyGroup(&'static str),
     /// The query relies on `Meta.ordering`, which the generator could not carry.
     #[error(
         "{model}: the query is ordered by Meta.ordering, which is not carried to Rust ({reason}); order it explicitly"
     )]
-    OrderingNotCarried { model: String, reason: String },
+    /// `Meta.ordering` is needed but not carried.
+    OrderingNotCarried {
+        /// The model's label.
+        model: String,
+        /// Why `Meta.ordering` is not carried.
+        reason: String,
+    },
     /// Beyond a limit of the contract ([`MAX_NODES`], [`MAX_DEPTH`], [`MAX_IN`], [`MAX_ORDER`],
     /// [`MAX_SLICE`]): every store refuses the same queries.
     #[error("the query is too large: {0}")]
     TooLarge(String),
     /// Ordering by a field whose order the stores do not share (an address, JSON, a geometry,
     /// bytes, a project type).
-    #[error("{model}.{name}: a {kind:?} field cannot be an ordering key")]
+    #[error("{model}.{name}: a field of kind {kind} cannot be an ordering key")]
     NotOrderable {
+        /// The model's label.
         model: String,
+        /// The field or member.
         name: String,
+        /// The field's kind.
         kind: FieldKind,
     },
 }
@@ -526,22 +632,31 @@ fn is_yes(value: &bool) -> bool {
 /// at its default (see the module documentation).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct RawQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The condition; None is every row.
     pub filter: Option<Cond>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// The ordering keys; empty is the default ordering (or none, see `default_ordering`).
     pub order: Vec<Order>,
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    /// Whether `Meta.ordering` applies when `order` is empty (false after `order_by()`).
     pub default_ordering: bool,
     #[serde(default, skip_serializing_if = "is_default")]
+    /// Whether `reverse()` was applied an odd number of times.
     pub reversed: bool,
     #[serde(default, skip_serializing_if = "is_default")]
+    /// The slice's start.
     pub offset: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The slice's length; None is no end.
     pub limit: Option<u64>,
     #[serde(default, skip_serializing_if = "is_default")]
+    /// `distinct()`.
     pub distinct: bool,
     #[serde(default, skip_serializing_if = "is_default")]
+    /// `none()`: no row at all.
     pub empty: bool,
 }
 
@@ -953,15 +1068,16 @@ fn check_lookup(
                 op,
             });
         }
-        canonical_value(kind, v).ok_or_else(|| bad(v, &format!("a {kind:?} value")))
+        canonical_value(kind, v).ok_or_else(|| bad(v, &format!("a value of kind {kind}")))
     };
     match op {
         Op::Isnull => match value {
             Value::Bool(_) => Ok(value),
             other => Err(bad(&other, "true or false")),
         },
-        // a None in an `in` list is refused: Django drops it from a filter but not under
-        // negation (see the module documentation), so the condition says which it means
+        // a None in an `in` list is refused: Django drops it from a filter, and under negation
+        // drops it or matches NULL by its version (see the module documentation), so the
+        // condition says which it means
         Op::In => match &value {
             Value::Array(items) => items
                 .iter()
@@ -1063,6 +1179,16 @@ fn canonical_value(kind: FieldKind, value: &Value) -> Option<Value> {
     })
 }
 
+/// Whether `value` is a value of a field of `kind` in the JSON form of the models (a row's value,
+/// not a lookup's: an address may carry a prefix).
+pub(crate) fn value_fits(kind: FieldKind, value: &Value) -> bool {
+    canonical_value(kind, value).is_some()
+        || (kind == FieldKind::Ip
+            && value
+                .as_str()
+                .is_some_and(|t| t.parse::<IpNetwork>().is_ok()))
+}
+
 /// Whether a JSON value holds a NUL character in a string (or a key), which PostgreSQL refuses.
 fn has_nul(value: &Value) -> bool {
     let mut stack = vec![value];
@@ -1126,10 +1252,12 @@ impl<M> Query<M> {
         }
     }
 
+    /// The query as data, without the model type.
     pub fn raw(&self) -> &RawQuery {
         &self.raw
     }
 
+    /// The query as data, without the model type, by value.
     pub fn into_raw(self) -> RawQuery {
         self.raw
     }
@@ -1304,6 +1432,7 @@ pub struct Joined;
 
 /// How deep the `and` or `or` of two conditions reaches.
 pub trait Join<Other> {
+    /// The kind of the joined condition: `Joined` when either side crosses a relation.
     type Out;
 }
 
@@ -1328,10 +1457,12 @@ impl<M, D> Q<M, D> {
         }
     }
 
+    /// The condition.
     pub fn cond(&self) -> &Cond {
         &self.cond
     }
 
+    /// The condition, by value.
     pub fn into_cond(self) -> Cond {
         self.cond
     }
@@ -1393,6 +1524,7 @@ impl<M> OrderBy<M> {
         }
     }
 
+    /// The ordering key.
     pub fn order(&self) -> &Order {
         &self.order
     }
@@ -1418,6 +1550,7 @@ pub struct Distance<M> {
 }
 
 impl<M> Distance<M> {
+    /// Nearest first.
     pub fn asc(self) -> OrderBy<M> {
         OrderBy::new(Order::Distance {
             field: self.field.to_owned(),
@@ -1426,6 +1559,7 @@ impl<M> Distance<M> {
         })
     }
 
+    /// Farthest first.
     pub fn desc(self) -> OrderBy<M> {
         OrderBy::new(Order::Distance {
             field: self.field.to_owned(),
@@ -1441,12 +1575,14 @@ impl<M> Distance<M> {
 /// [`Self::Value`], the type itself or, for a nullable field (`Option<T>`), the `T` inside (None
 /// is asked with `isnull`).
 pub trait FieldType {
+    /// The type the lookups of the field take.
     type Value: LookupValue;
 }
 
 /// A value a lookup compares with, written in the JSON form of the field's kind, as the model's
 /// serde writes it.
 pub trait LookupValue {
+    /// The value in the JSON form of `kind`.
     fn to_value(&self, kind: FieldKind) -> Value;
 }
 
@@ -1565,6 +1701,7 @@ impl LookupValue for IpNetwork {
 /// Nothing else converts, so `STOCK.exact(true)` does not compile, and an integer literal takes the
 /// field's own width.
 pub trait IntoValue<V> {
+    /// The value the builder writes.
     fn into_value(self) -> V;
 }
 

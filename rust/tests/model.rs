@@ -165,3 +165,58 @@ fn metadata_reads_as_debug_and_compares() {
     );
     assert!(format!("{first:?}").contains("Int"));
 }
+
+#[test]
+fn kinds_have_stable_names() {
+    use django_orm_bridge::FieldKind as K;
+    let names: Vec<String> = [
+        K::Int { bits: 16 },
+        K::Int { bits: 64 },
+        K::Float,
+        K::Bool,
+        K::Text,
+        K::Decimal { scale: 2 },
+        K::DateTime,
+        K::Date,
+        K::Time,
+        K::Uuid,
+        K::Json,
+        K::Bytes,
+        K::Geometry {
+            geography: false,
+            srid: 4326,
+        },
+        K::Geometry {
+            geography: true,
+            srid: 4326,
+        },
+        K::Ip,
+        K::File,
+        K::Other,
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
+    assert_eq!(
+        names,
+        [
+            "int16",
+            "int64",
+            "float",
+            "bool",
+            "text",
+            "decimal(2)",
+            "datetime",
+            "date",
+            "time",
+            "uuid",
+            "json",
+            "bytes",
+            "geometry(4326)",
+            "geography(4326)",
+            "ip",
+            "file",
+            "other"
+        ]
+    );
+}

@@ -143,7 +143,7 @@ def _display(node, narrowed) -> str:
     if t == "int":
         return _value(node, narrowed)[0]
     if t == "float":
-        return f"{SUPPORT}::py_float({_value(node, narrowed)[0]})"
+        return f"{SUPPORT}::__private::py_float({_value(node, narrowed)[0]})"
     if t == "bool":
         return f'if {_wrap(_value(node, narrowed), OR)} {{ "True" }} else {{ "False" }}'
     raise TargetError(f"cannot format a value of type {t}")
@@ -237,7 +237,7 @@ def _bin(node, narrowed):
             method = "div_euclid" if fn == "//" else "rem_euclid"
             return f"{_wrap(lp, ATOM)}.{method}({rp[0]})", ATOM
         helper = "py_floordiv" if fn == "//" else "py_mod"
-        return f"{SUPPORT}::{helper}({lp[0]}, {rp[0]})", ATOM
+        return f"{SUPPORT}::__private::{helper}({lp[0]}, {rp[0]})", ATOM
     return f"{_wrap(lp, UNARY)} {fn} {_wrap(rp, UNARY)}", _ARITH[fn]
 
 
@@ -325,7 +325,7 @@ def _call(node, narrowed):
     if fn in ("lower", "upper"):
         return f"{_receiver(x, narrowed)}.to_{fn}case()", ATOM
     if fn == "strip":
-        return f"{SUPPORT}::py_strip({_as_str(x, narrowed)}).to_string()", ATOM
+        return f"{SUPPORT}::__private::py_strip({_as_str(x, narrowed)}).to_string()", ATOM
     if fn in ("startswith", "endswith"):
         method = "starts_with" if fn == "startswith" else "ends_with"
         return f"{_receiver(x, narrowed)}.{method}({_as_str(args[0], narrowed)})", ATOM

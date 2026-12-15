@@ -43,7 +43,7 @@ async fn a_cascade_cycle_deletes_each_row_once() -> TestResult {
     let c = new_node(&db, "c", Some(a.id)).await?;
     let d = new_node(&db, "d", None).await?;
 
-    assert_eq!(node::delete_cascade(&db, a.id).await?, 3);
+    assert_eq!(node::delete_cascade(&db, a.id).await?.total, 3);
     let left: Vec<i64> = node::Entity::find()
         .filter(node::Column::Id.is_in([a.id, b.id, c.id, d.id]))
         .all(&db)
@@ -67,7 +67,7 @@ async fn artist_album_song(db: &DatabaseConnection) -> Result<(i64, i64, i64), D
 async fn restrict_allows_rows_the_same_delete_removes() -> TestResult {
     let db = connect().await?;
     let (artist, album, song) = artist_album_song(&db).await?;
-    assert_eq!(artist::delete_cascade(&db, artist).await?, 3);
+    assert_eq!(artist::delete_cascade(&db, artist).await?.total, 3);
     assert!(album::Entity::find_by_id(album).one(&db).await?.is_none());
     assert!(song::Entity::find_by_id(song).one(&db).await?.is_none());
     Ok(())
@@ -93,7 +93,7 @@ async fn set_default() -> TestResult {
     keeper::ActiveModel { slug: Set("nobody".into()) }.insert(&db).await?;
     keeper::ActiveModel { slug: Set("kim".into()) }.insert(&db).await?;
     let pet = pet::ActiveModel { keeper_id: Set("kim".into()), ..Default::default() }.insert(&db).await?;
-    assert_eq!(keeper::delete_cascade(&db, "kim".into()).await?, 1);
+    assert_eq!(keeper::delete_cascade(&db, "kim".into()).await?.total, 1);
     assert_eq!(pet::Entity::find_by_id(pet.id).one(&db).await?.unwrap().keeper_id, "nobody");
     assert!(keeper::Entity::find_by_id("kim").one(&db).await?.is_none());
     Ok(())
@@ -104,7 +104,7 @@ async fn one_to_one_cascade() -> TestResult {
     let db = connect().await?;
     let person = person::ActiveModel { name: Set("p".into()), ..Default::default() }.insert(&db).await?.id;
     let passport = passport::ActiveModel { person_id: Set(person), ..Default::default() }.insert(&db).await?.id;
-    assert_eq!(person::delete_cascade(&db, person).await?, 2);
+    assert_eq!(person::delete_cascade(&db, person).await?.total, 2);
     assert!(passport::Entity::find_by_id(passport).one(&db).await?.is_none());
     Ok(())
 }
@@ -125,7 +125,7 @@ async fn three_levels() -> TestResult {
         cities.push(city::ActiveModel { region_id: Set(parent), ..Default::default() }.insert(&db).await?.id);
     }
 
-    assert_eq!(country::delete_cascade(&db, country).await?, 6); // country + 2 regions + 3 cities
+    assert_eq!(country::delete_cascade(&db, country).await?.total, 6); // country + 2 regions + 3 cities
     let left_regions = region::Entity::find().filter(region::Column::Id.is_in(regions.clone())).all(&db).await?;
     assert_eq!(left_regions.into_iter().map(|r| r.id).collect::<Vec<_>>(), vec![kept]);
     let left_cities = city::Entity::find().filter(city::Column::Id.is_in(cities.clone())).all(&db).await?;
@@ -154,7 +154,7 @@ async fn cascade_through_a_while_b_points_elsewhere() -> TestResult {
     let holder = new_holder(&db, "h").await?;
     let other = new_holder(&db, "o").await?;
     let x = new_x(&db, holder, other).await?;
-    assert_eq!(holder::delete_cascade(&db, holder).await?, 2);
+    assert_eq!(holder::delete_cascade(&db, holder).await?.total, 2);
     assert!(x::Entity::find_by_id(x).one(&db).await?.is_none());
     assert!(holder::Entity::find_by_id(other).one(&db).await?.is_some());
     Ok(())
@@ -163,6 +163,6 @@ async fn cascade_through_a_while_b_points_elsewhere() -> TestResult {
 #[tokio::test]
 async fn a_missing_row_deletes_nothing() -> TestResult {
     let db = connect().await?;
-    assert_eq!(holder::delete_cascade(&db, 999_999_999).await?, 0);
+    assert_eq!(holder::delete_cascade(&db, 999_999_999).await?.total, 0);
     Ok(())
 }

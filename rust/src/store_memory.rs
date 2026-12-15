@@ -16,7 +16,7 @@ use crate::store::{
 use crate::types::Decimal;
 
 /// The mean radius of the earth (IUGG), for great-circle distances.
-pub const EARTH_RADIUS_M: f64 = 6_371_008.8;
+pub(crate) const EARTH_RADIUS_M: f64 = 6_371_008.8;
 
 type Row = Map<String, Value>;
 
@@ -113,8 +113,8 @@ struct State {
     tables: HashMap<String, Table>,
     /// By (model label, member): the member's value by row key.
     members: HashMap<(String, String), HashMap<String, Value>>,
-    /// The models whose every row the store holds (`mark_complete`): a relation step or a cascade
-    /// reads only those.
+    /// The models whose every row the store holds (`mark_complete`): queries, relation steps and
+    /// cascades read only those.
     complete: HashSet<String>,
 }
 
@@ -199,7 +199,51 @@ fn key_of(kind: FieldKind, value: &Value) -> String {
     found.unwrap_or_else(|| value.to_string())
 }
 
+/// A row of `meta` to load, checked against its metadata: a JSON object with every field, each
+/// value of the field's kind (or null where the field may be), and nothing else.
+fn check_row(meta: &ModelMeta, index: usize, row: Value) -> Result<Row, StoreError> {
+    let label = meta.label;
+    let Value::Object(row) = row else {
+        return Err(refused(format!(
+            "{label}: row {index} is not a JSON object"
+        )));
+    };
+    for field in meta.fields {
+        let Some(value) = row.get(field.name) else {
+            return Err(refused(format!(
+                "{label}: row {index} has no field {}",
+                field.name
+            )));
+        };
+        let null_allowed = field.nullable
+            || matches!(field.kind, FieldKind::Json | FieldKind::Other) && field.name != meta.pk;
+        let fits = if value.is_null() {
+            null_allowed
+        } else {
+            crate::query::value_fits(field.kind, value)
+        };
+        if !fits {
+            return Err(refused(format!(
+                "{label}: row {index}, field {}: {value} is not a value of kind {}{}",
+                field.name,
+                field.kind,
+                if field.nullable { " or null" } else { "" }
+            )));
+        }
+    }
+    if let Some(extra) = row
+        .keys()
+        .find(|k| meta.fields.iter().all(|f| f.name != k.as_str()))
+    {
+        return Err(refused(format!(
+            "{label}: row {index}: {extra} is not a field of the model"
+        )));
+    }
+    Ok(row)
+}
+
 impl MemoryStore {
+    /// An empty store whose models are those of `registry` (a generated crate's `registry()`).
     pub fn new(registry: &'static [ModelMeta]) -> MemoryStore {
         MemoryStore {
             registry,
@@ -235,13 +279,15 @@ impl MemoryStore {
     ) -> Result<(), StoreError> {
         let meta = self.meta(label)?;
         let pk_kind = kind_of(meta.fields, meta.pk);
+        // every row checked before any is put: a refused load changes nothing
+        let mut checked = Vec::new();
+        for (i, row) in rows.into_iter().enumerate() {
+            checked.push(check_row(meta, i, row)?);
+        }
         let mut state = self.write()?;
         let table = state.tables.entry(meta.label.to_owned()).or_default();
-        for row in rows {
-            let Value::Object(row) = row else {
-                return Err(refused(format!("{label}: a row is not a JSON object")));
-            };
-            let key = key_of(pk_kind, row.get(meta.pk).unwrap_or(&Value::Null));
+        for row in checked {
+            let key = key_of(pk_kind, &row[meta.pk]);
             table.put(key, row);
         }
         Ok(())
@@ -302,8 +348,9 @@ impl MemoryStore {
         Ok(())
     }
 
-    /// Tells the store it holds every row of `M` (after loading them): a relation step or a
-    /// cascade reads the rows only of such models, and answers `NotCached` for the others.
+    /// Tells the store it holds every row of `M` (after loading them). Queries on a model, relation
+    /// steps and cascades into it, and `get` of a key not held, are answered only for such models;
+    /// for the others they answer `NotCached` (see [`crate::store`]).
     pub fn mark_complete<M: BridgeModel>(&self) -> Result<(), StoreError> {
         self.mark_complete_label(M::LABEL)
     }
@@ -361,6 +408,8 @@ impl MemoryStore {
             });
         }
         let state = self.read()?;
+        // a query answers from every row of the model: never from part of them
+        state.full(M::LABEL, &format!("a query on {}", M::LABEL))?;
         let model = Ctx {
             label: M::LABEL,
             pk: M::PK,
@@ -704,7 +753,7 @@ impl Ctx<'_> {
         };
         let found = sortable(kind, &value).ok_or_else(|| {
             backend(format!(
-                "{}: {value} is not a {kind:?} value to order by",
+                "{}: {value} is not a value of kind {kind} to order by",
                 self.label
             ))
         })?;
@@ -1069,12 +1118,21 @@ impl MemoryStore {
 impl Store for MemoryStore {
     async fn get<M: BridgeModel>(&self, pk: M::Pk) -> Result<Option<M>, StoreError> {
         let key = Self::pk_key::<M>(&pk)?;
-        let found = self
-            .read()?
+        let state = self.read()?;
+        let found = state
             .tables
             .get(M::LABEL)
             .and_then(|t| t.find(&key))
             .cloned();
+        if found.is_none() && !state.complete.contains(M::LABEL) {
+            // absent here is not absent on the server: only a complete model says "no such row"
+            return Err(StoreError::NotCached {
+                model: M::LABEL.to_owned(),
+                what: format!(
+                    "the row {key} (the store does not hold every row; mark the model complete once it is loaded)"
+                ),
+            });
+        }
         found.map(typed).transpose()
     }
 

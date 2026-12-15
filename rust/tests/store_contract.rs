@@ -287,6 +287,7 @@ async fn an_ordering_not_carried_stops_only_what_depends_on_order() {
         ],
     )
     .unwrap();
+    s.mark_all_complete().unwrap();
     let objects = || QuerySet::<Link, _>::new(&s);
     assert_eq!(objects().get(LINK_ID.exact(2)).await.unwrap().id, 2);
     assert_eq!(objects().count().await.unwrap(), 2);
@@ -406,7 +407,7 @@ fn limits_of_a_query() {
         json!({"filter": {"lookup": {"field": "name", "op": "exact", "value": "a\0b"}}}),
     )
     .unwrap();
-    assert!(err(raw).contains("is not a Text value"));
+    assert!(err(raw).contains("is not a value of kind text"));
 }
 
 /// At the limits, on the default 2 MiB stack of a test thread in a debug build: `canonical`,
@@ -481,7 +482,42 @@ async fn a_partial_store_does_not_guess() {
         [json!({"id": 1, "author_id": 1, "title": "t", "pages": null, "price": null})],
     )
     .unwrap();
+    let not_cached = |r: Result<_, StoreError>, label: &str| matches!(r, Err(StoreError::NotCached { model, .. }) if model == label);
+    // nothing marked complete: a held row is answered by key, anything else is not guessed
+    assert_eq!(s.get::<Author>(1).await.unwrap().unwrap().name, "a");
+    assert!(not_cached(
+        s.get::<Author>(2).await.map(|_| ()),
+        "library.Author"
+    ));
+    assert!(not_cached(
+        s.list(Query::<Author>::all()).await.map(|_| ()),
+        "library.Author"
+    ));
+    assert!(not_cached(
+        s.count(Query::<Author>::all()).await.map(|_| ()),
+        "library.Author"
+    ));
+    let authors = || QuerySet::<Author, _>::new(&s);
+    assert!(not_cached(
+        authors().first().await.map(|_| ()),
+        "library.Author"
+    ));
+    assert!(not_cached(
+        authors().exists().await.map(|_| ()),
+        "library.Author"
+    ));
+    assert!(not_cached(
+        authors().count().await.map(|_| ()),
+        "library.Author"
+    ));
+    assert!(not_cached(
+        authors().get(author::ID.exact(1)).await.map(|_| ()),
+        "library.Author"
+    ));
     s.mark_complete::<Author>().unwrap();
+    // complete: an absent key is no row
+    assert_eq!(s.get::<Author>(2).await.unwrap(), None);
+    assert_eq!(authors().count().await.unwrap(), 1);
     // books are not all held: a relation step into them is not answered from what is there
     let q = Query::<Author>::all()
         .filter(author::BOOKS.exists())
@@ -547,4 +583,41 @@ async fn two_thousand_deletes() {
     assert_eq!(total, 22_000);
     println!("2 000 deletes of 22 000 rows in {took:?}");
     assert!(took.as_secs_f64() < 1.0);
+}
+
+#[tokio::test]
+async fn a_load_is_checked_against_the_model_and_a_refused_load_changes_nothing() {
+    let s = MemoryStore::new(library::REGISTRY);
+    let author = |id: i64, name: Value| json!({"id": id, "name": name, "born": null, "home": null});
+    let refused = |rows: Vec<Value>| match s.load_json("library.Author", rows) {
+        Err(StoreError::Refused(text)) => text,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        refused(vec![author(1, json!("a")), author(2, json!(5))]),
+        "library.Author: row 1, field name: 5 is not a value of kind text"
+    );
+    assert_eq!(
+        refused(vec![json!({"id": 3, "born": null, "home": null})]),
+        "library.Author: row 0 has no field name"
+    );
+    assert_eq!(
+        refused(vec![author(4, Value::Null)]),
+        "library.Author: row 0, field name: null is not a value of kind text"
+    );
+    let mut extra = author(5, json!("e"));
+    extra["isbn"] = json!("x");
+    assert_eq!(
+        refused(vec![extra]),
+        "library.Author: row 0: isbn is not a field of the model"
+    );
+    assert_eq!(
+        refused(vec![json!([1])]),
+        "library.Author: row 0 is not a JSON object"
+    );
+    // nothing of the refused loads is held
+    assert!(s.rows_json("library.Author").unwrap().is_empty());
+    s.load_json("library.Author", [author(1, json!("a"))])
+        .unwrap();
+    assert_eq!(s.rows_json("library.Author").unwrap().len(), 1);
 }

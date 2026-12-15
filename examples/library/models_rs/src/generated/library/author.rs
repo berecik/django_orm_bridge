@@ -240,10 +240,11 @@ pub fn update_many() -> sea_orm::UpdateMany<Entity> {
 /// it follow their `on_delete` (`CASCADE` deletes them in turn, `SET_NULL` and `SET_DEFAULT` set
 /// them, `PROTECT` and `RESTRICT` refuse with `BridgeError::Protected`; `DO_NOTHING` and the
 /// database-level forms are left to the database). All rows are found before any is written.
-/// The number of rows deleted in total; 0 when there is no row `pk`.
+/// The rows deleted, in all and per model, as Django's `(total, {label: n})`; nothing when there
+/// is no row `pk`.
 #[cfg(feature = "seaorm")]
-pub async fn delete_cascade<C: sea_orm::TransactionTrait>(db: &C, pk: i64) -> Result<u64, django_orm_bridge::BridgeError> {
-    Ok(delete_cascade_many(db, vec![pk]).await?.total)
+pub async fn delete_cascade<C: sea_orm::TransactionTrait>(db: &C, pk: i64) -> Result<django_orm_bridge::Deleted, django_orm_bridge::BridgeError> {
+    delete_cascade_many(db, vec![pk]).await
 }
 
 /// Deletes the rows `pks` as Django's `QuerySet.delete()` does: one collector over all of them
@@ -252,7 +253,7 @@ pub async fn delete_cascade<C: sea_orm::TransactionTrait>(db: &C, pk: i64) -> Re
 #[cfg(feature = "seaorm")]
 pub async fn delete_cascade_many<C: sea_orm::TransactionTrait>(db: &C, pks: Vec<i64>) -> Result<django_orm_bridge::Deleted, django_orm_bridge::BridgeError> {
     let txn = db.begin().await?;
-    let mut state = django_orm_bridge::Deletion::default();
+    let mut state = django_orm_bridge::__private::Deletion::default();
     collect(&txn, pks, &mut state).await?;
     let deleted = state.finish_counted(&txn).await?;
     txn.commit().await?;
@@ -265,8 +266,8 @@ pub async fn delete_cascade_many<C: sea_orm::TransactionTrait>(db: &C, pks: Vec<
 pub(crate) fn collect<'a>(
     db: &'a sea_orm::DatabaseTransaction,
     pks: Vec<i64>,
-    state: &'a mut django_orm_bridge::Deletion,
-) -> django_orm_bridge::CollectFuture<'a> {
+    state: &'a mut django_orm_bridge::__private::Deletion,
+) -> django_orm_bridge::__private::CollectFuture<'a> {
     Box::pin(collect_unvisited(db, pks, state))
 }
 
@@ -274,7 +275,7 @@ pub(crate) fn collect<'a>(
 async fn collect_unvisited(
     db: &sea_orm::DatabaseTransaction,
     pks: Vec<i64>,
-    state: &mut django_orm_bridge::Deletion,
+    state: &mut django_orm_bridge::__private::Deletion,
 ) -> Result<(), django_orm_bridge::BridgeError> {
     use sea_orm::QuerySelect;
     let pks: Vec<i64> = pks.into_iter().filter(|pk| state.visit("library.Author", pk.to_string())).collect();
@@ -285,7 +286,7 @@ async fn collect_unvisited(
     let rows: Vec<i64> = crate::generated::library::book::Entity::find()
         .select_only()
         .column(crate::generated::library::book::Column::Id)
-        .filter(django_orm_bridge::any_of(crate::generated::library::book::Column::AuthorId, pks.iter(), "bigint"))
+        .filter(django_orm_bridge::__private::any_of(crate::generated::library::book::Column::AuthorId, pks.iter(), "bigint"))
         .into_tuple()
         .all(db)
         .await?;
@@ -293,7 +294,7 @@ async fn collect_unvisited(
     state.delete_of("library.Author", move |db| {
         Box::pin(async move {
             Entity::delete_many()
-                .filter(django_orm_bridge::any_of(Column::Id, pks.iter(), "bigint"))
+                .filter(django_orm_bridge::__private::any_of(Column::Id, pks.iter(), "bigint"))
                 .exec(db)
                 .await
                 .map(|done| done.rows_affected)

@@ -21,7 +21,9 @@ const EWKB_SRID_FLAG: u32 = 0x2000_0000;
 /// Geometries are 2D: generated code refuses columns with a Z or M coordinate.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Geometry {
+    /// The spatial reference system id; None when the value carries none.
     pub srid: Option<i32>,
+    /// The 2D geometry itself.
     pub geom: geo_types::Geometry<f64>,
 }
 

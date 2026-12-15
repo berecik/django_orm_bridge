@@ -4,7 +4,7 @@ from django_orm_bridge.targets import TargetError, get_target
 from tests.example.shop.models import Product, Shop
 from tests.helpers import tree, tree_of
 
-PY_FLOAT = "django_orm_bridge::py_float"
+PY_FLOAT = "django_orm_bridge::__private::py_float"
 PRICE = "i64::from(self.price_cents())"   # an IntegerField (i32) widened: integers are i64
 M = "django.db.models."
 
@@ -184,11 +184,11 @@ def test_floor_division_and_modulo_follow_python(p):
 
     assert p(tree(floordiv_pos)) == f"{PRICE}.div_euclid(100i64)"
     assert p(tree(mod_pos)) == f"{PRICE}.rem_euclid(7i64)"
-    assert p(tree(floordiv_neg)) == f"django_orm_bridge::py_floordiv({PRICE}, -100i64)"
-    assert p(tree(mod_field)) == f"django_orm_bridge::py_mod(7i64, {PRICE})"
+    assert p(tree(floordiv_neg)) == f"django_orm_bridge::__private::py_floordiv({PRICE}, -100i64)"
+    assert p(tree(mod_field)) == f"django_orm_bridge::__private::py_mod(7i64, {PRICE})"
     # no parentheses around a cast that is a whole argument: rustc warns about them
-    assert p(tree(float_floordiv)) == "django_orm_bridge::py_floordiv(self.price_cents() as f64, 2.0)"
-    assert p(tree(float_mod)) == "django_orm_bridge::py_mod(1.5, 2i64 as f64)"
+    assert p(tree(float_floordiv)) == "django_orm_bridge::__private::py_floordiv(self.price_cents() as f64, 2.0)"
+    assert p(tree(float_mod)) == "django_orm_bridge::__private::py_mod(1.5, 2i64 as f64)"
 
 
 def test_literal_only_floor_division_has_a_typed_receiver(p):
@@ -274,7 +274,7 @@ def test_truthiness(p):
     assert p(tree(str_field)) == 'if !self.title().is_empty() { "a".to_string() } else { "b".to_string() }'
     assert p(tree(not_optional_str)) == (
         'if !self.note().is_some_and(|v| !v.is_empty()) { "-".to_string() } '
-        "else { django_orm_bridge::py_strip(self.note().unwrap()).to_string() }")
+        "else { django_orm_bridge::__private::py_strip(self.note().unwrap()).to_string() }")
 
 
 _CLASSES = {"str": "CharField", "file": "FileField", "int": "IntegerField", "float": "FloatField",
@@ -381,7 +381,7 @@ def test_string_methods(p):
         return self.title.lower().endswith(self.title.upper()) or self.title.strip().startswith("x")
 
     assert p(tree(f)) == ("self.title().to_lowercase().ends_with(self.title().to_uppercase().as_str()) || "
-                          'django_orm_bridge::py_strip(self.title()).to_string().starts_with("x")')
+                          'django_orm_bridge::__private::py_strip(self.title()).to_string().starts_with("x")')
 
 
 # --- unknown nodes stop -------------------------------------------------------------------------

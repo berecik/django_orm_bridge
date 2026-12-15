@@ -81,13 +81,13 @@ async fn every_model_inserts_reads_updates_and_deletes() -> Result<(), Box<dyn s
     // no column but keys to update
 
     // Delete in reverse order: each row's children are gone by then, so each delete removes one row.
-    assert_eq!(models::library::book_tags::delete_cascade(&db, library_book_tags.id).await?, 1, "library.Book_tags: only its own row");
+    assert_eq!(models::library::book_tags::delete_cascade(&db, library_book_tags.id).await?.total, 1, "library.Book_tags: only its own row");
     assert!(models::library::book_tags::Entity::find_by_id(library_book_tags.id).one(&db).await?.is_none(), "library.Book_tags: the row is gone");
-    assert_eq!(models::library::tag::delete_cascade(&db, library_tag.id).await?, 1, "library.Tag: only its own row");
+    assert_eq!(models::library::tag::delete_cascade(&db, library_tag.id).await?.total, 1, "library.Tag: only its own row");
     assert!(models::library::tag::Entity::find_by_id(library_tag.id).one(&db).await?.is_none(), "library.Tag: the row is gone");
-    assert_eq!(models::library::book::delete_cascade(&db, library_book.id).await?, 1, "library.Book: only its own row");
+    assert_eq!(models::library::book::delete_cascade(&db, library_book.id).await?.total, 1, "library.Book: only its own row");
     assert!(models::library::book::Entity::find_by_id(library_book.id).one(&db).await?.is_none(), "library.Book: the row is gone");
-    assert_eq!(models::library::author::delete_cascade(&db, library_author.id).await?, 1, "library.Author: only its own row");
+    assert_eq!(models::library::author::delete_cascade(&db, library_author.id).await?.total, 1, "library.Author: only its own row");
     assert!(models::library::author::Entity::find_by_id(library_author.id).one(&db).await?.is_none(), "library.Author: the row is gone");
     db.rollback().await?;
     Ok(())

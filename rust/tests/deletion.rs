@@ -7,7 +7,7 @@
 
 #![cfg(feature = "seaorm")]
 
-use django_orm_bridge::Deletion;
+use django_orm_bridge::__private::Deletion;
 use sea_orm::{ConnectionTrait, Database, DbErr, TransactionTrait};
 
 fn database_url() -> String {

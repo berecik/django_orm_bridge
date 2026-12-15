@@ -35,7 +35,7 @@ impl Py for f64 {
         if self.is_finite() {
             Value::from(*self)
         } else {
-            serde_json::json!({ "float": django_orm_bridge::py_float(*self) })
+            serde_json::json!({ "float": django_orm_bridge::__private::py_float(*self) })
         }
     }
 }
@@ -99,7 +99,8 @@ async fn shared_members_compute_what_python_computes() -> Result<(), Box<dyn std
     if let Ok(base) = std::env::var("BRIDGE_MEDIA_URL") {
         django_orm_bridge::settings::set_media_url(&base);
     }
-    let entries: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+    let entries: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&path).map_err(|e| format!("BRIDGE_PARITY_FILE={path}: {e}"))?)
+        .map_err(|e| format!("BRIDGE_PARITY_FILE={path}: {e}"))?;
     let db = Database::connect(std::env::var("DATABASE_URL")?).await?;
     let (mut compared, mut raised, mut differ) = (0, 0, Vec::new());
     for entry in &entries {

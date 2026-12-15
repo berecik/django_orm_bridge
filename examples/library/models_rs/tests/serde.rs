@@ -61,7 +61,8 @@ fn every_row_reads_and_writes_the_same_json() -> Result<(), Box<dyn std::error::
         println!("serde: skipped (BRIDGE_ROWS_FILE is not set)");
         return Ok(());
     };
-    let entries: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+    let entries: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&path).map_err(|e| format!("BRIDGE_ROWS_FILE={path}: {e}"))?)
+        .map_err(|e| format!("BRIDGE_ROWS_FILE={path}: {e}"))?;
     let (mut compared, mut differ) = (0, Vec::new());
     for entry in &entries {
         let (Some(label), Some(row)) = (entry["model"].as_str(), entry.get("row")) else {

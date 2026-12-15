@@ -21,6 +21,7 @@ pub fn decimal_text(value: &Decimal, places: u32) -> String {
     value.to_string()
 }
 
+/// Writes the decimal as a string at `PLACES` digits after the point.
 pub fn serialize<const PLACES: u32, S: Serializer>(
     value: &Decimal,
     serializer: S,
@@ -54,6 +55,7 @@ impl Visitor<'_> for DecimalVisitor {
     }
 }
 
+/// Reads a decimal from a string or a number.
 pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal, D::Error> {
     deserializer.deserialize_any(DecimalVisitor)
 }
@@ -62,6 +64,7 @@ pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal
 pub mod option {
     use super::*;
 
+    /// Writes the decimal, or `null`, as `super::serialize` does.
     pub fn serialize<const PLACES: u32, S: Serializer>(
         value: &Option<Decimal>,
         serializer: S,
@@ -97,6 +100,7 @@ pub mod option {
         }
     }
 
+    /// Reads a decimal or `null`.
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<Decimal>, D::Error> {

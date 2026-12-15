@@ -684,7 +684,7 @@ def test_shared_members_are_default_methods_on_the_interface(rendered):
     text = rendered["src/generated/shop/product.rs"]
     assert ("pub trait ProductShared: ProductLike {\n"
             "    fn label(&self) -> String {\n"
-            '        format!("{} ({})", self.title(), django_orm_bridge::py_float((self.price_cents() as f64) / '
+            '        format!("{} ({})", self.title(), django_orm_bridge::__private::py_float((self.price_cents() as f64) / '
             "(100i64 as f64)))\n    }\n") in text
     assert "Borrow" not in text and "self.title," not in text
     # no blanket implementation: each implementing type has its own impl

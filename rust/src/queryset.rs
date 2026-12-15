@@ -67,27 +67,33 @@ impl<'s, M: BridgeModel, S: Store> QuerySet<'s, M, S> {
         }
     }
 
+    /// `all()`: the same queryset.
     pub fn all(self) -> Self {
         self
     }
 
+    /// `filter(q)`: also meeting `q`.
     pub fn filter<D>(self, q: Q<M, D>) -> Self {
         self.then(|query| query.filter(q))
     }
 
+    /// `exclude(q)`: also not meeting `q`.
     pub fn exclude<D>(self, q: Q<M, D>) -> Self {
         self.then(|query| query.exclude(q))
     }
 
+    /// `order_by(keys)`: replaces the ordering.
     pub fn order_by(self, keys: impl IntoIterator<Item = OrderBy<M>>) -> Self {
         let keys: Vec<OrderBy<M>> = keys.into_iter().collect();
         self.then(|query| query.order_by(keys))
     }
 
+    /// `reverse()`: flips whatever ordering applies.
     pub fn reverse(self) -> Self {
         self.then(Query::reverse)
     }
 
+    /// `distinct()`.
     pub fn distinct(self) -> Self {
         self.then(Query::distinct)
     }
@@ -97,6 +103,7 @@ impl<'s, M: BridgeModel, S: Store> QuerySet<'s, M, S> {
         self.then(|query| Ok(query.slice(start, stop)))
     }
 
+    /// `none()`: an empty queryset.
     pub fn none(self) -> Self {
         self.then(|query| Ok(query.none()))
     }

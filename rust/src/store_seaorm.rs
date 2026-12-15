@@ -24,7 +24,9 @@ use crate::store::{
 /// every model's file; [`BridgeModel::SEA_ORM`] makes it reachable from code that knows only
 /// `M: BridgeModel`.
 pub trait SeaOrmModel: BridgeModel + FromQueryResult + IntoActiveModel<Self::ActiveModel> {
+    /// The SeaORM entity of the model.
     type Entity: EntityTrait<Model = Self>;
+    /// The SeaORM active model of the model.
     type ActiveModel: ActiveModelTrait<Entity = Self::Entity> + ActiveModelBehavior + Send + Sync;
 
     /// The row to insert: the fields `New` gives `Set`, the others `NotSet`.
@@ -41,7 +43,7 @@ pub trait SeaOrmModel: BridgeModel + FromQueryResult + IntoActiveModel<Self::Act
     fn expression(name: &str) -> Option<SimpleExpr>;
 
     /// Deletes the rows `pks` as Django's `Model.delete()` does, following `on_delete` (the
-    /// generated `delete_cascade_many`); the number of rows deleted in all.
+    /// generated `delete_cascade_many`); what was deleted, in all and per model.
     fn delete_cascade(
         db: &DatabaseTransaction,
         pks: Vec<Self::Pk>,
@@ -263,6 +265,7 @@ pub struct SeaOrmStore<C = DatabaseConnection> {
 }
 
 impl<C> SeaOrmStore<C> {
+    /// The store of the connection or transaction `db`.
     pub fn new(db: C) -> SeaOrmStore<C> {
         SeaOrmStore { db }
     }
@@ -288,10 +291,12 @@ impl<C: TransactionTrait> SeaOrmStore<C> {
 }
 
 impl SeaOrmStore<DatabaseTransaction> {
+    /// Commits the transaction: its writes become visible.
     pub async fn commit(self) -> Result<(), StoreError> {
         self.db.commit().await.map_err(db_error)
     }
 
+    /// Rolls the transaction back: none of its writes stay.
     pub async fn rollback(self) -> Result<(), StoreError> {
         self.db.rollback().await.map_err(db_error)
     }
@@ -351,7 +356,7 @@ fn column(table: &str, column: &str) -> SimpleExpr {
 /// parameter carries.
 fn bind(kind: FieldKind, value: &Value) -> Result<SimpleExpr, StoreError> {
     use FieldKind as K;
-    let unreadable = || bad(format!("{value} is not a {kind:?} value"));
+    let unreadable = || bad(format!("{value} is not a value of kind {kind}"));
     let text = || value.as_str().map(str::to_owned).ok_or_else(unreadable);
     Ok(match kind {
         K::Int { .. } => Expr::val(value.as_i64().ok_or_else(unreadable)?).into(),
@@ -424,7 +429,7 @@ fn any_array(kind: FieldKind, items: &[Value]) -> Result<Option<SimpleExpr>, Sto
                 (_, Value::String(t)) => t.clone(),
                 (_, Value::Number(n)) => n.to_string(),
                 (_, Value::Bool(b)) => b.to_string(),
-                (_, other) => return Err(bad(format!("{other} is not a {kind:?} value"))),
+                (_, other) => return Err(bad(format!("{other} is not a value of kind {kind}"))),
             };
             Ok(SeaValue::from(text))
         })

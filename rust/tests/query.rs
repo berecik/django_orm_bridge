@@ -7,6 +7,15 @@ use django_orm_bridge::types::{Date, DateTime, Decimal, Time, Uuid};
 use django_orm_bridge::{Cond, Geometry, Op, Order, Query, QueryError, RawQuery};
 use serde_json::{Value, json};
 
+/// A `RawQuery` with some parts set (it is `#[non_exhaustive]`: no struct literal outside the crate).
+macro_rules! raw {
+    ($($part:ident: $value:expr),* $(,)?) => {{
+        let mut raw = RawQuery::default();
+        $(raw.$part = $value;)*
+        raw
+    }};
+}
+
 fn title_is_x() -> django_orm_bridge::Q<Product> {
     product::TITLE.exact("x")
 }
@@ -427,10 +436,8 @@ fn unknown_keys_and_ops_are_refused() {
 // --- validate ------------------------------------------------------------------------------------
 
 fn validate<M: django_orm_bridge::BridgeModel>(filter: Value) -> Result<Query<M>, String> {
-    let raw = RawQuery {
-        filter: Some(cond(filter)),
-        ..RawQuery::default()
-    };
+    let raw = raw! {
+    filter: Some(cond(filter)),};
     raw.validate::<M>().map_err(|e| e.to_string())
 }
 
@@ -443,23 +450,23 @@ fn validate_names_what_does_not_fit() {
     );
     assert_eq!(
         validate::<Product>(lookup("stock", "icontains", json!("a"))).unwrap_err(),
-        "shop.Product.stock: the lookup icontains does not apply to a Int { bits: 32 } value"
+        "shop.Product.stock: the lookup icontains does not apply to a field of kind int32"
     );
     assert_eq!(
         validate::<Product>(lookup("title", "dwithin", json!({}))).unwrap_err(),
-        "shop.Product.title: the lookup dwithin does not apply to a Text value"
+        "shop.Product.title: the lookup dwithin does not apply to a field of kind text"
     );
     assert_eq!(
         validate::<Product>(lookup("stock", "exact", json!("3"))).unwrap_err(),
-        "shop.Product.stock__exact: \"3\" is not a Int { bits: 32 } value"
+        "shop.Product.stock__exact: \"3\" is not a value of kind int32"
     );
     assert_eq!(
         validate::<Product>(lookup("price", "gt", json!("x"))).unwrap_err(),
-        "shop.Product.price__gt: \"x\" is not a Decimal { scale: 2 } value"
+        "shop.Product.price__gt: \"x\" is not a value of kind decimal(2)"
     );
     assert_eq!(
         validate::<Product>(lookup("added", "lt", json!("2026-12-14"))).unwrap_err(),
-        "shop.Product.added__lt: \"2026-12-14\" is not a DateTime value"
+        "shop.Product.added__lt: \"2026-12-14\" is not a value of kind datetime"
     );
     assert_eq!(
         validate::<Product>(lookup("price", "exact", json!(null))).unwrap_err(),
@@ -533,25 +540,21 @@ fn validate_names_what_does_not_fit() {
         "an empty and condition"
     );
     // the order too
-    let raw = RawQuery {
-        order: vec![Order::Field {
-            name: "gone".into(),
-            desc: false,
-        }],
-        ..RawQuery::default()
-    };
+    let raw = raw! {
+    order: vec![Order::Field {
+        name: "gone".into(),
+        desc: false,
+    }],};
     assert_eq!(
         raw.validate::<Shop>().unwrap_err().to_string(),
         "shop.Shop has no field gone"
     );
-    let raw = RawQuery {
-        order: vec![Order::Distance {
-            field: "name".into(),
-            point: Geometry::point(0.0, 0.0, 4326),
-            desc: false,
-        }],
-        ..RawQuery::default()
-    };
+    let raw = raw! {
+    order: vec![Order::Distance {
+        field: "name".into(),
+        point: Geometry::point(0.0, 0.0, 4326),
+        desc: false,
+    }],};
     assert!(raw.validate::<Shop>().is_err());
     // deserialising a typed query validates it
     let text = r#"{"filter":{"lookup":{"field":"gone","op":"gt","value":1}},"order":[],"default_ordering":true,"reversed":false,"offset":0,"limit":null,"distinct":false,"empty":false}"#;
@@ -605,13 +608,11 @@ fn the_canonical_form() {
     let a = product::TITLE.exact("a").into_cond();
     let b = product::STOCK.gt(1).into_cond();
     // a group of one, nested groups, a double negation
-    let raw = RawQuery {
-        filter: Some(Cond::And(vec![
-            Cond::And(vec![a.clone()]),
-            Cond::Not(Box::new(Cond::Not(Box::new(Cond::Or(vec![b.clone()]))))),
-        ])),
-        ..RawQuery::default()
-    };
+    let raw = raw! {
+    filter: Some(Cond::And(vec![
+        Cond::And(vec![a.clone()]),
+        Cond::Not(Box::new(Cond::Not(Box::new(Cond::Or(vec![b.clone()]))))),
+    ])),};
     assert_eq!(
         raw.clone().canonical().filter,
         Some(Cond::And(vec![a.clone(), b.clone()]))
@@ -625,17 +626,13 @@ fn the_canonical_form() {
         serde_json::to_string(&empty.canonical().unwrap()).unwrap(),
         r#"{"empty":true}"#
     );
-    let sliced = RawQuery {
-        limit: Some(0),
-        offset: 3,
-        ..RawQuery::default()
-    };
+    let sliced = raw! {
+    limit: Some(0),
+    offset: 3,};
     assert_eq!(
         sliced.canonical(),
-        RawQuery {
-            empty: true,
-            ..RawQuery::default()
-        }
+        raw! {
+        empty: true,}
     );
     // values: a datetime at UTC, a decimal at the scale, a float as a float, a UUID in lower case
     let added = DateTime::parse_from_rfc3339("2026-12-14T11:00:00+01:00").unwrap();
@@ -688,7 +685,7 @@ fn integers_fit_their_width_and_literals_take_it() {
     assert!(
         validate::<Product>(lookup(json!(32768)))
             .unwrap_err()
-            .contains("is not a Int { bits: 16 } value")
+            .contains("is not a value of kind int16")
     );
     let stock = json!({"lookup": {"field": "stock", "op": "gt", "value": 2147483648_i64}});
     assert!(validate::<Product>(stock).is_err());

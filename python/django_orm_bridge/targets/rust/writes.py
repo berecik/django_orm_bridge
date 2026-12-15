@@ -21,10 +21,10 @@ _CALLABLES = {
     "builtins.dict": (types.JSON, "serde_json::json!({})"),
     "builtins.list": (types.JSON, "serde_json::json!([])"),
     "django.utils.timezone.now": (types.DATETIME, "now"),
-    "uuid.uuid4": (types.UUID, "django_orm_bridge::uuid4()"),
+    "uuid.uuid4": (types.UUID, "django_orm_bridge::__private::uuid4()"),
 }
 # What `auto_now` and `auto_now_add` store, by the Rust type of the column; `now` is a local.
-_NOW = {types.DATETIME: "now", types.DATE: "django_orm_bridge::today()", types.TIME: "django_orm_bridge::time_now()"}
+_NOW = {types.DATETIME: "now", types.DATE: "django_orm_bridge::__private::today()", types.TIME: "django_orm_bridge::__private::time_now()"}
 _INTEGERS = ("i16", "i32", "i64")
 
 
@@ -197,7 +197,7 @@ def apply_write_defaults(entity) -> str:
             unset.append((name, _optional(f, value)))
     statements = [f"    {c}" for c in comments]
     if any(value in ("now", "Some(now)") for _, value in unset + on_insert + always):
-        statements.append("    let now = django_orm_bridge::now();")
+        statements.append("    let now = django_orm_bridge::__private::now();")
     for name, value in unset:
         statements.append(f"    if insert && model.{name}.is_not_set() {{\n"
                           f"        model.{name} = {SET}({value});\n    }}")
@@ -234,7 +234,7 @@ def update_many(entity) -> str:
     for f in entity.desc["fields"]:
         value = _NOW.get(_rust(entity, f))
         if f["auto_now"] and value is not None:
-            value = "django_orm_bridge::now()" if value == "now" else value
+            value = "django_orm_bridge::__private::now()" if value == "now" else value
             sets.append(f"\n        .col_expr(Column::{entity.columns[f['name']]}, Expr::value({value}))")
     return ("/// `Entity::update_many` with the `auto_now` columns already set to now, as saving each row\n"
             "/// would set them (Django's own `QuerySet.update` leaves them alone).\n"
@@ -282,7 +282,7 @@ def _indent(text: str, by: str = "    ") -> str:
 def _any(column: str, values: str, f: dict) -> str:
     """`column = ANY($1)` with the values bound as one array of the column's type (PostgreSQL takes
     at most 65 535 parameters in a statement)."""
-    return f"django_orm_bridge::any_of({column}, {values}.iter(), {types.rust_string(f['db_type'])})"
+    return f"django_orm_bridge::__private::any_of({column}, {values}.iter(), {types.rust_string(f['db_type'])})"
 
 
 def _later(kind: str, write: str) -> str:
@@ -376,10 +376,11 @@ def delete(entity, pointing: list) -> list[str]:
         "/// it follow their `on_delete` (`CASCADE` deletes them in turn, `SET_NULL` and `SET_DEFAULT` set\n"
         "/// them, `PROTECT` and `RESTRICT` refuse with `BridgeError::Protected`; `DO_NOTHING` and the\n"
         "/// database-level forms are left to the database). All rows are found before any is written.\n"
-        "/// The number of rows deleted in total; 0 when there is no row `pk`.\n"
+        "/// The rows deleted, in all and per model, as Django's `(total, {label: n})`; nothing when there\n"
+        "/// is no row `pk`.\n"
         f"pub async fn delete_cascade<C: sea_orm::TransactionTrait>(db: &C, pk: {pk_type}) -> "
-        f"Result<u64, {bridge}::BridgeError> {{\n"
-        "    Ok(delete_cascade_many(db, vec![pk]).await?.total)\n}"
+        f"Result<{bridge}::Deleted, {bridge}::BridgeError> {{\n"
+        "    delete_cascade_many(db, vec![pk]).await\n}"
     )
     cascade_many = (
         "/// Deletes the rows `pks` as Django's `QuerySet.delete()` does: one collector over all of them\n"
@@ -388,7 +389,7 @@ def delete(entity, pointing: list) -> list[str]:
         f"pub async fn delete_cascade_many<C: sea_orm::TransactionTrait>(db: &C, pks: Vec<{pk_type}>) -> "
         f"Result<{bridge}::Deleted, {bridge}::BridgeError> {{\n"
         "    let txn = db.begin().await?;\n"
-        f"    let mut state = {bridge}::Deletion::default();\n"
+        f"    let mut state = {bridge}::__private::Deletion::default();\n"
         "    collect(&txn, pks, &mut state).await?;\n"
         "    let deleted = state.finish_counted(&txn).await?;\n    txn.commit().await?;\n    Ok(deleted)\n}"
     )
@@ -396,14 +397,14 @@ def delete(entity, pointing: list) -> list[str]:
         "/// Collects the rows of `pks` that `state` has not visited yet into the delete, and what\n"
         "/// `on_delete` says about the rows that point to them; refuses on `PROTECT`. Writes nothing.\n"
         f"pub(crate) fn collect<'a>(\n    db: &'a sea_orm::DatabaseTransaction,\n    pks: Vec<{pk_type}>,\n"
-        f"    state: &'a mut {bridge}::Deletion,\n) -> {bridge}::CollectFuture<'a> {{\n"
+        f"    state: &'a mut {bridge}::__private::Deletion,\n) -> {bridge}::__private::CollectFuture<'a> {{\n"
         "    Box::pin(collect_unvisited(db, pks, state))\n}"
     )
     protects = any(r["on_delete"] == "PROTECT" and not r["db_on_delete"] for _, r in pointing)
     reads = "db" if select or protects else "_db"   # the updates and deletes get their own `db`
     unvisited = (
         f"async fn collect_unvisited(\n    {reads}: &sea_orm::DatabaseTransaction,\n    pks: Vec<{pk_type}>,\n"
-        f"    state: &mut {bridge}::Deletion,\n) -> Result<(), {bridge}::BridgeError> {{\n{inner}\n}}"
+        f"    state: &mut {bridge}::__private::Deletion,\n) -> Result<(), {bridge}::BridgeError> {{\n{inner}\n}}"
     )
     return [cascade, cascade_many, collect, unvisited]
 

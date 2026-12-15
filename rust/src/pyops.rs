@@ -2,7 +2,9 @@
 
 /// Python's `//` and `%`: the quotient is floored and the remainder takes the divisor's sign.
 pub trait PyDivMod: Copy {
+    /// Python's `a // b`: the quotient rounded towards negative infinity.
     fn py_floordiv(self, rhs: Self) -> Self;
+    /// Python's `a % b`: the remainder with the divisor's sign.
     fn py_mod(self, rhs: Self) -> Self;
 }
 

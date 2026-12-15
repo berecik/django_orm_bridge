@@ -77,6 +77,7 @@ pub trait BridgeModel:
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct ExpressionMeta {
+    /// The member's name, as on the Django model.
     pub name: &'static str,
     /// `Int`, `Float`, `Bool` or `Text`, from the annotation (`int`, `float`, `bool`, `str`).
     pub kind: FieldKind,
@@ -89,20 +90,29 @@ pub struct ExpressionMeta {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct ModelMeta {
+    /// The Django label, `"library.Book"`.
     pub label: &'static str,
+    /// The database table.
     pub table: &'static str,
+    /// The primary key's field name.
     pub pk: &'static str,
+    /// The model's own columns, in the struct's order.
     pub fields: &'static [FieldMeta],
+    /// Every forward, reverse and many-to-many relation.
     pub relations: &'static [RelationMeta],
+    /// The `@expression` members.
     pub expressions: &'static [ExpressionMeta],
+    /// `Meta.ordering`, as far as it is carried.
     pub ordering: DefaultOrdering,
 }
 
 impl ModelMeta {
+    /// The field named `name` (its `attname`).
     pub fn field(&self, name: &str) -> Option<&'static FieldMeta> {
         self.fields.iter().find(|f| f.name == name)
     }
 
+    /// The relation named `name`.
     pub fn relation(&self, name: &str) -> Option<&'static RelationMeta> {
         self.relations.iter().find(|r| r.name == name)
     }
@@ -113,14 +123,17 @@ impl ModelMeta {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum OnDelete {
+    /// Delete the rows that point to it too.
     Cascade,
     /// Refuse while such a row exists, even one the same delete would remove.
     Protect,
     /// Refuse unless the row is removed by the same delete through another relation.
     Restrict,
+    /// Set the pointing field to NULL.
     SetNull,
     /// Set the field's default, given as JSON text; None when the default is not a constant.
     SetDefault(Option<&'static str>),
+    /// Leave the pointing rows alone (the database decides).
     DoNothing,
 }
 
@@ -141,10 +154,12 @@ pub enum DefaultOrdering {
 pub struct OrderMeta {
     /// The field's `attname`.
     pub field: &'static str,
+    /// Descending (`"-field"` in Django).
     pub desc: bool,
 }
 
 impl OrderMeta {
+    /// A key of `Meta.ordering`.
     pub const fn new(field: &'static str, desc: bool) -> OrderMeta {
         OrderMeta { field, desc }
     }
@@ -156,7 +171,11 @@ impl OrderMeta {
 pub enum FieldKind {
     /// Every integer field and an automatic key: a JSON number, held in `bits` bits (16, 32 or
     /// 64, as the Rust type of the field).
-    Int { bits: u8 },
+    /// Every integer field and an automatic key, a JSON number held in `bits` bits.
+    Int {
+        /// 16, 32 or 64, as the Rust type of the field.
+        bits: u8,
+    },
     /// `FloatField`: a JSON number.
     Float,
     /// `BooleanField`.
@@ -164,7 +183,11 @@ pub enum FieldKind {
     /// `CharField`, `TextField` and their subclasses (`SlugField`, `EmailField`, `URLField`...).
     Text,
     /// `DecimalField`: a string with `scale` digits after the point.
-    Decimal { scale: u32 },
+    /// `DecimalField`, a string with `scale` digits after the point.
+    Decimal {
+        /// The column's `decimal_places`.
+        scale: u32,
+    },
     /// `DateTimeField`: ISO 8601 with an offset.
     DateTime,
     /// `DateField`.
@@ -179,13 +202,48 @@ pub enum FieldKind {
     Bytes,
     /// A geometry, `{"srid", "wkt"}`: on a `geography` column (distances on the earth) or a
     /// `geometry` one (distances in the SRID's units).
-    Geometry { geography: bool, srid: i32 },
+    /// A geometry, `{"srid", "wkt"}`, on a `geography` or a `geometry` column in the SRID `srid`.
+    Geometry {
+        /// A `geography` column (distances on the earth) rather than a `geometry` one.
+        geography: bool,
+        /// The column's SRID.
+        srid: i32,
+    },
     /// `GenericIPAddressField`: the address as text.
     Ip,
     /// `FileField`, `ImageField`: the stored name.
     File,
     /// A field class mapped by the project (`ORM_BRIDGE['TYPES']`) that is none of the above.
     Other,
+}
+
+/// The stable name of a kind, as messages and `orm_bridge explain` write it: `int16`, `int32`,
+/// `int64`, `float`, `bool`, `text`, `decimal(<scale>)`, `datetime`, `date`, `time`, `uuid`,
+/// `json`, `bytes`, `geometry(<srid>)`, `geography(<srid>)`, `ip`, `file`, `other`.
+impl fmt::Display for FieldKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FieldKind::Int { bits } => write!(f, "int{bits}"),
+            FieldKind::Float => f.write_str("float"),
+            FieldKind::Bool => f.write_str("bool"),
+            FieldKind::Text => f.write_str("text"),
+            FieldKind::Decimal { scale } => write!(f, "decimal({scale})"),
+            FieldKind::DateTime => f.write_str("datetime"),
+            FieldKind::Date => f.write_str("date"),
+            FieldKind::Time => f.write_str("time"),
+            FieldKind::Uuid => f.write_str("uuid"),
+            FieldKind::Json => f.write_str("json"),
+            FieldKind::Bytes => f.write_str("bytes"),
+            FieldKind::Geometry {
+                geography: true,
+                srid,
+            } => write!(f, "geography({srid})"),
+            FieldKind::Geometry { srid, .. } => write!(f, "geometry({srid})"),
+            FieldKind::Ip => f.write_str("ip"),
+            FieldKind::File => f.write_str("file"),
+            FieldKind::Other => f.write_str("other"),
+        }
+    }
 }
 
 /// One column of a model.
@@ -225,15 +283,18 @@ pub enum RelationKind {
 pub struct RelationMeta {
     /// The name Django gives it on this model: `shop`, `products`, `categories`.
     pub name: &'static str,
+    /// How the relation reaches the other model.
     pub kind: RelationKind,
     /// The label of the model it reaches.
     pub target: &'static str,
     /// This model's field (and its column) that the relation matches: the foreign key's own
     /// column for a forward relation, the field pointed to for a reverse or many-to-many one.
     pub field: &'static str,
+    /// The column of `field`.
     pub column: &'static str,
     /// The target's field (and its column) matched against `field`.
     pub target_field: &'static str,
+    /// The column of `target_field`.
     pub target_column: &'static str,
     /// The fields of the target model (its `BridgeModel::FIELDS`), so a condition across the
     /// relation can be checked without the target's type.
@@ -255,12 +316,15 @@ pub struct RelationMeta {
 pub struct Through {
     /// The label of the through model (`shop.Shop_categories`, or an explicit `through=` model).
     pub label: &'static str,
+    /// The through model's table.
     pub table: &'static str,
     /// The through model's column pointing to this side.
     pub source_field: &'static str,
+    /// The through table's column pointing to this side.
     pub source_column: &'static str,
     /// The through model's column pointing to the target.
     pub target_field: &'static str,
+    /// The through table's column pointing to the target.
     pub target_column: &'static str,
 }
 
@@ -268,6 +332,7 @@ pub struct Through {
 // code and hand-written models build them with these constructors.
 
 impl FieldMeta {
+    /// A many-to-many through table: its label, table and the field and column of each side.
     pub const fn new(
         name: &'static str,
         column: &'static str,
@@ -284,6 +349,7 @@ impl FieldMeta {
 }
 
 impl ExpressionMeta {
+    /// An `@expression` member: its name, the kind of its value and whether it can be NULL.
     pub const fn new(name: &'static str, kind: FieldKind, nullable: bool) -> ExpressionMeta {
         ExpressionMeta {
             name,
@@ -339,11 +405,13 @@ impl RelationMeta {
         self
     }
 
+    /// The same relation through a many-to-many table.
     pub const fn through(mut self, through: Through) -> RelationMeta {
         self.through = Some(through);
         self
     }
 
+    /// The same relation with its `on_delete` rule.
     pub const fn on_delete(mut self, on_delete: OnDelete) -> RelationMeta {
         self.on_delete = on_delete;
         self
@@ -373,11 +441,13 @@ impl Through {
 /// type, `Option<_>` for a nullable one): `place::fields::TITLE`. Free to copy; it holds the
 /// field's name only.
 pub struct Field<M, T> {
+    /// The field's `attname`.
     pub name: &'static str,
     marker: PhantomData<fn() -> (M, T)>,
 }
 
 impl<M, T> Field<M, T> {
+    /// The handle of the field `name`.
     pub const fn new(name: &'static str) -> Self {
         Field {
             name,
@@ -398,11 +468,13 @@ impl<M: BridgeModel, T> Field<M, T> {
 /// A typed handle on a relation of the model `M` reaching the model `Target`:
 /// `place::fields::DESCRIPTIONS`.
 pub struct Rel<M, Target> {
+    /// The relation's name on the model.
     pub name: &'static str,
     marker: PhantomData<fn() -> (M, Target)>,
 }
 
 impl<M, Target> Rel<M, Target> {
+    /// The handle of the relation `name`.
     pub const fn new(name: &'static str) -> Self {
         Rel {
             name,
@@ -424,11 +496,13 @@ impl<M: BridgeModel, Target> Rel<M, Target> {
 /// `f64`, `bool`, `String`, `Option` of one when the annotation allows None):
 /// `shop::expressions::PRODUCT_COUNT`. The database computes it; a query filters and orders by it.
 pub struct Expression<M, T> {
+    /// The member's name.
     pub name: &'static str,
     marker: PhantomData<fn() -> (M, T)>,
 }
 
 impl<M, T> Expression<M, T> {
+    /// The handle of the member `name`.
     pub const fn new(name: &'static str) -> Self {
         Expression {
             name,

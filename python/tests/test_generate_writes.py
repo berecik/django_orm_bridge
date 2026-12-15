@@ -83,7 +83,7 @@ def with_more_defaults():
 
 def test_supported_and_python_only_defaults():
     src = render(with_more_defaults()).always["src/generated/shop/product.rs"]
-    assert "        model.code = sea_orm::ActiveValue::Set(django_orm_bridge::uuid4());\n" in src
+    assert "        model.code = sea_orm::ActiveValue::Set(django_orm_bridge::__private::uuid4());\n" in src
     assert "    // default tests.example.make_slug is Python-only: set this column yourself (slug)\n" in src
     assert "model.slug =" not in src
     assert "    // default 1099511627776 has no Rust value of i32: set this column yourself (big)\n" in src
@@ -92,7 +92,7 @@ def test_supported_and_python_only_defaults():
     assert ('        model.tags = sea_orm::ActiveValue::Set(serde_json::json!({"a\\"b": ["\\\\", null, true, 1.5]}));\n'
             ) in src
     assert "        model.items = sea_orm::ActiveValue::Set(serde_json::json!([]));\n" in src
-    assert "    if insert {\n        model.since = sea_orm::ActiveValue::Set(django_orm_bridge::today());\n" in src
+    assert "    if insert {\n        model.since = sea_orm::ActiveValue::Set(django_orm_bridge::__private::today());\n" in src
     assert "        model.at = sea_orm::ActiveValue::Set(Time::from_hms_micro_opt(12, 30, 0, 5).unwrap());\n" in src
 
 

@@ -25,9 +25,15 @@
 //!
 //! # A store that holds part of the rows
 //!
-//! A cache may hold only some rows of a model. When a relation step or a cascade needs the rows of
-//! a model the store does not hold in full, it answers [`StoreError::NotCached`] naming that model
-//! (never a result computed from incomplete data); a member value it does not hold likewise.
+//! A cache may hold only some rows of a model. It answers only what those rows decide, and
+//! [`StoreError::NotCached`] naming the model for everything else, never a result computed from
+//! incomplete data: [`Store::get`] of a key it holds gives the row; `get` of a key it does not
+//! hold, and every query on the model ([`Store::list`], [`Store::count`], so `get(q)`, `first`,
+//! `exists`), answer `NotCached` until the store holds every row of the model; a relation step or
+//! a cascade likewise for the models it reaches; a member value it does not hold likewise. Only a
+//! store that holds every row answers `get` with `None` (and a forward relation with
+//! `DoesNotExist`). [`crate::MemoryStore`] holds every row of a model once told so
+//! (`mark_complete`, `mark_all_complete`).
 //!
 //! The methods return futures that are `Send` (except on `wasm32`, which has no threads), so code
 //! generic over `S: Store` can be spawned on a multi-threaded runtime: they are written
@@ -64,8 +70,11 @@ impl<T: ?Sized> MaybeSync for T {}
 /// What a delete removed, as Django's `delete()` returns it: the total and the count per model
 /// label (labels in order, models with no row deleted left out).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub struct Deleted {
+    /// How many rows were deleted, cascades included.
     pub total: u64,
+    /// The count per model label, sorted by label; models with none left out.
     pub by_model: Vec<(String, u64)>,
 }
 
@@ -109,10 +118,20 @@ pub(crate) fn key_change(model: &str) -> StoreError {
 pub enum StoreError {
     /// Django's `Model.DoesNotExist`.
     #[error("{model} matching query does not exist.")]
-    DoesNotExist { model: String },
+    /// The model's label.
+    DoesNotExist {
+        /// The model's label.
+        model: String,
+    },
     /// Django's `MultipleObjectsReturned`; `get` asks for two rows, so it knows "two or more".
     #[error("get() returned more than one {model} -- it returned at least {at_least}!")]
-    MultipleObjectsReturned { model: String, at_least: u64 },
+    /// The model's label.
+    MultipleObjectsReturned {
+        /// The model's label.
+        model: String,
+        /// How many rows were found, at least (the store asks for two).
+        at_least: u64,
+    },
     /// The store's own failure (the database, the network).
     #[error("{0}")]
     Backend(String),
@@ -132,7 +151,13 @@ pub enum StoreError {
     /// store has only the values loaded into it), or every row of a model that a relation step or
     /// a cascade needs (a store holding part of the rows).
     #[error("{model}: {what} is not cached")]
-    NotCached { model: String, what: String },
+    /// The model's label.
+    NotCached {
+        /// The model's label.
+        model: String,
+        /// What is missing: a member's value, every row, a row.
+        what: String,
+    },
     /// The store cannot be reached (a remote store offline). Reserved for the remote and offline
     /// stores; retry later.
     #[error("unavailable: {0}")]
@@ -140,7 +165,13 @@ pub enum StoreError {
     /// A write based on an outdated row: the row changed since it was read. Reserved for the
     /// remote and offline stores.
     #[error("{model} {pk}: the row changed since it was read")]
-    Stale { model: String, pk: String },
+    /// The model's label.
+    Stale {
+        /// The model's label.
+        model: String,
+        /// The row's key, as text.
+        pk: String,
+    },
     /// The query does not fit the model.
     #[error(transparent)]
     Query(#[from] QueryError),
@@ -200,31 +231,23 @@ pub trait Store: MaybeSend + MaybeSync {
         pks: Vec<M::Pk>,
     ) -> impl Future<Output = Result<Vec<(M::Pk, Value)>, StoreError>> + MaybeSend;
 
-    /// `queryset.update(changes)`: changes every row of the query (a sliced one refused); how many
-    /// rows matched, 0 when `changes` changes nothing; no `auto_now`. The default goes row by row through [`Store::list`] and [`Store::update`] (not
-    /// one statement, nor one transaction); a SQL store writes one `UPDATE`.
+    /// `queryset.update(changes)`: changes every row of the query; how many rows matched, 0 when
+    /// `changes` changes nothing (nothing touched). As Django's `QuerySet.update()`: no
+    /// `auto_now`, no defaults, and a sliced query refused with Django's message. Required: there
+    /// is no default, because [`Store::update`] (Django's `save(update_fields=...)`) sets
+    /// `auto_now` and so cannot stand in for it. A SQL store writes one `UPDATE`.
     fn update_where<M: BridgeModel>(
         &self,
         query: Query<M>,
         changes: M::Changes,
-    ) -> impl Future<Output = Result<u64, StoreError>> + MaybeSend {
-        async move {
-            unsliced(&query, UPDATE_SLICED)?;
-            if no_changes(&changes)? {
-                return Ok(0);
-            }
-            let rows = self.list(query).await?;
-            for row in &rows {
-                self.update::<M>(row.pk(), changes.clone()).await?;
-            }
-            Ok(rows.len() as u64)
-        }
-    }
+    ) -> impl Future<Output = Result<u64, StoreError>> + MaybeSend;
 
-    /// `queryset.delete()`: deletes every row of the query (not sliced) as `Model.delete()` does
-    /// each, following `on_delete`; how many rows were deleted in all. The default goes row by row
-    /// through [`Store::list`] and [`Store::delete`]; a SQL store collects the rows and deletes
-    /// them in one transaction.
+    /// `queryset.delete()`: deletes every row of the query (a sliced one refused) as
+    /// `Model.delete()` does each, following `on_delete`; what was deleted, in all and per model
+    /// ([`Deleted`]). The default goes row by row through [`Store::list`] and [`Store::delete`],
+    /// so a `RESTRICT` between two rows of the query is not lifted as in Django's one collector;
+    /// both stores of this crate override it with one collector (the SQL store in one
+    /// transaction).
     fn delete_where<M: BridgeModel>(
         &self,
         query: Query<M>,

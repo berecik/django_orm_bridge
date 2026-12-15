@@ -223,6 +223,10 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     result = serde({"BRIDGE_ROWS_FILE": str(changed)})
     assert result.returncode != 0 and "shapes.Gone: the crate has no model of that label" in result.stdout
 
+    # a rows file that cannot be read fails, naming the path it tried
+    result = serde({"BRIDGE_ROWS_FILE": str(tmp_path / "no-such.json")})
+    assert result.returncode != 0 and f"BRIDGE_ROWS_FILE={tmp_path / 'no-such.json'}: " in result.stdout + result.stderr
+
     # without a rows file it is skipped
     result = serde({})
     assert result.returncode == 0, result.stdout + result.stderr
