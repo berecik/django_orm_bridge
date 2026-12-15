@@ -19,7 +19,10 @@ The list of changes of each release is in [CHANGELOG.md](../CHANGELOG.md).
    - To keep 0.3's behaviour for a field: `ORM_BRIDGE["NOT_SECRET_FIELDS"] = ["auth.User.password"]`.
 3. **The `ORM_BRIDGE` setting**: an unknown key now stops `export` and `generate` (0.3 ignored it).
    Fix the key the message names.
-4. **Verify**: `generate --check`, then in the crate `cargo test`, `cargo test --features seaorm`,
+4. **Models dragged in by a relation** (`auth.User` and `Group`, `Permission`, `ContentType`) can
+   now be left out: `ORM_BRIDGE["EXCLUDE_FIELDS"] = ["auth.User.groups", "auth.User.user_permissions"]`
+   ([types-and-settings.md](types-and-settings.md)); the refusal names it.
+5. **Verify**: `generate --check`, then in the crate `cargo test`, `cargo test --features seaorm`,
    `cargo check --target wasm32-unknown-unknown`.
 
 ## Upgrading from 0.2

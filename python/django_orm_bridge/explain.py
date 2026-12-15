@@ -9,7 +9,7 @@ from django.db import connections
 
 from django_orm_bridge import members_of
 from django_orm_bridge.models import is_shared_model
-from django_orm_bridge.export import (ExportError, require_postgresql, secret_fields, _exported_models, _field,
+from django_orm_bridge.export import (ExportError, excluded_fields, require_postgresql, secret_fields, _exported_models, _field,
                                      _many_to_many, _member, _relation, _reverse)
 from django_orm_bridge.targets import TargetError
 from django_orm_bridge.targets.rust import crate, types
@@ -68,18 +68,40 @@ def model(label: str, database: str = "default") -> dict:
         fields.append({"name": f.attname, "column": f.column, "rust": rust, "json_kind": kind, "null": f.null,
                        "secret": f.name in secrets})
     relations = []
+    excluded = excluded_fields()
+    left = "ORM_BRIDGE['EXCLUDE_FIELDS']"
+    here = meta.concrete_model._meta.label_lower
     try:
         for f in meta.local_fields:
             if f.is_relation and f.remote_field:
+                if (here, f.name) in excluded:
+                    kind = "one_to_one" if f.one_to_one else "foreign_key"
+                    relations.append({"name": f.name, "kind": kind, "left_out": f"{left}; the column {f.column} stays, "
+                                      "without a relation accessor",
+                                      "target": f.remote_field.model._meta.concrete_model._meta.label})
+                    continue
                 r = _relation(cls, f, labels)
-                relations.append({"name": r["name"], "kind": r["kind"], "target": r["to"]})
+                relations.append({"name": r["name"], "kind": r["kind"], "target": r["to"], "left_out": None})
         for f in meta.local_many_to_many:
-            r = _many_to_many(cls, f, labels)
-            relations.append({"name": r["name"], "kind": "many_to_many", "target": r["to"]})
-        for r in _reverse(cls, labels):
-            relations.append({"name": r["name"], "kind": f"reverse_{r['kind']}", "target": r["from"]})
+            if (here, f.name) in excluded:
+                relations.append({"name": f.name, "kind": "many_to_many", "left_out": left,
+                                  "target": f.remote_field.model._meta.concrete_model._meta.label})
+                continue
+            r = _many_to_many(cls, f, labels, excluded)
+            relations.append({"name": r["name"], "kind": "many_to_many", "target": r["to"], "left_out": None})
+        for r in _reverse(cls, labels, excluded):
+            relations.append({"name": r["name"], "kind": f"reverse_{r['kind']}", "target": r["from"], "left_out": None})
+        for rel in meta.related_objects:
+            if rel.one_to_many or rel.one_to_one:
+                name, source = rel.get_accessor_name(), rel.related_model._meta.label
+                kind = f"reverse_{'one_to_one' if rel.one_to_one else 'foreign_key'}"
+                if (here, name) in excluded or (rel.related_model._meta.label_lower, rel.field.name) in excluded:
+                    relations.append({"name": name, "kind": kind, "target": source, "left_out": left})
+                elif source not in labels:
+                    relations.append({"name": name, "kind": kind, "target": source,
+                                      "left_out": f"{source} is not exported"})
     except ExportError as error:
-        relations.append({"name": None, "kind": "refused", "target": str(error)})
+        relations.append({"name": None, "kind": "refused", "target": str(error), "left_out": None})
     members = []
     for m in members_of(cls):
         explained = member(meta.label, m.name, database)
@@ -119,7 +141,8 @@ def text(found: dict) -> str:
         secret = ", secret" if f["secret"] else ""
         lines.append(f"field {f['name']}: {f['rust']} ({f['json_kind']}{null}{secret})")
     for r in found["relations"]:
-        lines.append(f"relation {r['name']}: {r['kind']} -> {r['target']}")
+        out = f" (left out: {r['left_out']})" if r.get("left_out") else ""
+        lines.append(f"relation {r['name']}: {r['kind']} -> {r['target']}{out}")
     for m in found["members"]:
         lines.append(f"member {m['name']}: {m['kind']}" + (f" (refused: {m['refused']})" if m["refused"] else ""))
     return "\n".join(lines)

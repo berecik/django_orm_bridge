@@ -58,7 +58,31 @@ ORM_BRIDGE = {
 
 An entry that is no installed app or model stops (`ORM_BRIDGE['INCLUDE'] names '<entry>', which
 is not an installed app or model`), and so does a relation to an excluded model (`<app.Model>.<field>
-points to <app.Model>, which is excluded`). Proxy models are not exported (a relation to a proxy
+points to <app.Model>, which is excluded; export <app.Model>, or leave the relation out:
+ORM_BRIDGE['EXCLUDE_FIELDS'] = ['<app.Model>.<field>']`).
+
+**Leaving a relation out.** `ORM_BRIDGE["EXCLUDE_FIELDS"]` names relations (`app.Model.field`: a
+foreign key or one-to-one field, a many-to-many field, or a reverse relation by its accessor
+name) the crate leaves out, so a model does not drag in the models it points to. `auth.User` alone:
+
+```python
+ORM_BRIDGE = {
+    "INCLUDE": ["auth.User", "accounts"],
+    "EXCLUDE_FIELDS": ["auth.User.groups", "auth.User.user_permissions"],   # no Group, Permission, ContentType
+}
+```
+
+What a left-out relation is: a **forward key stays a plain key column** (`content_type_id: i32`)
+without a relation accessor, handle, `RelationMeta` or SeaORM relation (the database still has its
+foreign key); a **many-to-many or reverse relation is left out**, on both sides (leaving out a
+forward key leaves out its reverse on the other model too). The description lists them under the
+model's `"left_out"` (`{"name", "kind", "to", "column"}`); `explain` prints `(left out: ...)` on
+the relation's line, and also names reverse relations from models that are not exported, which
+are always left out. The schema the crate checks (`ensure_schema`) lists the migrations of the
+exported apps only, so it does not depend on the left-out models' apps. The smoke test sets a
+left-out nullable key to NULL and does not insert a model whose left-out key is required (a
+comment says so). An entry that is not a relation stops (`ORM_BRIDGE['EXCLUDE_FIELDS'] names
+'<entry>', which is not a relation of an installed model`). Proxy models are not exported (a relation to a proxy
 points to its concrete model); unmanaged ones are.
 
 ## Secret fields

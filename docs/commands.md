@@ -107,7 +107,7 @@ A model as JSON (`explain library.Author --format json`, abridged to one field):
   ],
   "members": [{"kind": "expression", "name": "book_count", "refused": null}],
   "model": "library.Author",
-  "relations": [{"kind": "reverse_foreign_key", "name": "books", "target": "library.Book"}],
+  "relations": [{"kind": "reverse_foreign_key", "left_out": null, "name": "books", "target": "library.Book"}],
   "shared": false,
   "table": "library_author"
 }

@@ -66,8 +66,8 @@ def test_the_json_form(capsys):
     out, _ = explain(capsys, "shop.Shop", "--format", "json")
     found = json.loads(out)
     assert sorted(found) == ["exported", "fields", "members", "model", "relations", "shared", "table"]
-    assert {"name": "categories", "kind": "many_to_many", "target": "shop.Category"} in found["relations"]
-    assert {"name": "products", "kind": "reverse_foreign_key", "target": "shop.Product"} in found["relations"]
+    assert {"name": "categories", "kind": "many_to_many", "target": "shop.Category", "left_out": None} in found["relations"]
+    assert {"name": "products", "kind": "reverse_foreign_key", "target": "shop.Product", "left_out": None} in found["relations"]
     assert {"name": "top_price", "kind": "expression", "refused": None} in found["members"]
     assert found["fields"][0] == {"name": "id", "column": "id", "rust": "i64", "json_kind": "int64",
                                   "null": False, "secret": False}

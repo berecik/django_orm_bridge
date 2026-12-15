@@ -30,6 +30,10 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
   type at generation), `ORM_BRIDGE["SMOKE_SKIP"]` leaves a model out (named in the test's output),
   and a model with check constraints and no sample carries a comment. The description lists a
   model's `"check_constraints"`, its `"smoke_skip"` and a field's `"sample"`.
+- **Leaving a relation out**: `ORM_BRIDGE["EXCLUDE_FIELDS"]`. A forward key stays a plain key
+  column without a relation accessor; a many-to-many or reverse relation is left out; `explain`
+  says so, the description lists `"left_out"`, and `ensure_schema` checks only the exported apps.
+  `auth.User` no longer needs `Group`, `Permission` and `ContentType`.
 - The description marks a model `"shared": true` (additive: format 2 stays; an older description
   reads as `false`); `explain --format json` has `"shared"`.
 

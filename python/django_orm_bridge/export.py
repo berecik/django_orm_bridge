@@ -51,6 +51,7 @@ def describe(using: str = "default") -> dict:
         raise ExportError(f"{_model_named(label)._meta.label}.{name} is in both ORM_BRIDGE['SECRET_FIELDS'] and "
                           "ORM_BRIDGE['NOT_SECRET_FIELDS']")
     secrets = secret_columns()
+    excluded_fields()
     loader = MigrationLoader(None)
     migrated = loader.project_state().apps
     return {
@@ -344,7 +345,9 @@ def _target(model, field, labels, to=None) -> str:
     """The label of the model a relation points to; a proxy's rows are those of its concrete model."""
     target = (to or field.remote_field.model)._meta.concrete_model._meta.label
     if target not in labels:
-        raise ExportError(f"{model._meta.label}.{field.name} points to {target}, which is excluded")
+        entry = f"{model._meta.label}.{field.name}"
+        raise ExportError(f"{entry} points to {target}, which is excluded; export {target}, or leave the relation "
+                          f"out: ORM_BRIDGE['EXCLUDE_FIELDS'] = ['{entry}']")
     return target
 
 
@@ -363,7 +366,9 @@ def _relation(model, field, labels) -> dict:
     }
 
 
-def _many_to_many(model, field, labels) -> dict:
+def _many_to_many(model, field, labels, excluded=frozenset()) -> dict:
+    target = field.remote_field.model._meta.concrete_model._meta.label_lower
+    related_name = _accessor(field.remote_field)
     return {
         "name": field.name,
         "to": _target(model, field, labels),
@@ -372,11 +377,15 @@ def _many_to_many(model, field, labels) -> dict:
         "through_fields": [field.m2m_field_name(), field.m2m_reverse_field_name()],
         # a symmetrical relation to itself stores both directions
         "symmetrical": bool(field.remote_field.symmetrical),
-        "related_name": _accessor(field.remote_field),
+        # the other side's relation, unless ORM_BRIDGE['EXCLUDE_FIELDS'] leaves it out
+        "related_name": None if (target, related_name) in excluded else related_name,
     }
 
 
-def _reverse(model, labels) -> list:
+def _reverse(model, labels, excluded=frozenset()) -> list:
+    """The reverse relations from exported models, but those left out (by their accessor here, or
+    their forward side there, in ORM_BRIDGE['EXCLUDE_FIELDS'])."""
+    here = model._meta.label_lower
     found = [
         {
             "name": rel.get_accessor_name(),
@@ -386,6 +395,8 @@ def _reverse(model, labels) -> list:
         }
         for rel in model._meta.related_objects
         if (rel.one_to_many or rel.one_to_one) and rel.related_model._meta.label in labels
+        and (here, rel.get_accessor_name()) not in excluded
+        and (rel.related_model._meta.label_lower, rel.field.name) not in excluded
     ]
     return sorted(found, key=lambda r: r["name"])
 
@@ -447,8 +458,30 @@ def _sample(field, value, where: str) -> dict:
     return {"kind": "constant", "value": value}
 
 
+def _left_out(model, own, excluded) -> list[dict]:
+    meta = model._meta
+    found = []
+    for f in [*own, *meta.local_many_to_many]:
+        if f.is_relation and f.remote_field and (meta.label_lower, f.name) in excluded:
+            kind = "many_to_many" if f.many_to_many else "one_to_one" if f.one_to_one else "foreign_key"
+            found.append({"name": f.name, "kind": kind, "to": f.remote_field.model._meta.concrete_model._meta.label,
+                          "column": None if f.many_to_many else f.column})
+    for rel in meta.related_objects:
+        if (meta.label_lower, rel.get_accessor_name()) in excluded:
+            found.append({"name": rel.get_accessor_name(), "kind": "reverse", "to": rel.related_model._meta.label,
+                          "column": None})
+    return found
+
+
+def excluded_fields() -> set[tuple[str, str]]:
+    """`ORM_BRIDGE['EXCLUDE_FIELDS']` as (model label in lower case, relation name)."""
+    return {(_model_named(label)._meta.concrete_model._meta.label_lower, name)
+            for label, name in field_entries("EXCLUDE_FIELDS", relations=True)}
+
+
 def _model(model, connection, labels, migrated, secret_columns_) -> dict:
     meta = model._meta
+    excluded = excluded_fields()
     pk = _migrated_pk(model, migrated)
     own = [pk if pk is not None and f.primary_key else f for f in meta.local_fields]
     secrets = {name for owner, name in secret_columns_ if owner == meta.label_lower}
@@ -468,9 +501,13 @@ def _model(model, connection, labels, migrated, secret_columns_) -> dict:
         # the smoke test leaves the model out (ORM_BRIDGE['SMOKE_SKIP'])
         "smoke_skip": meta.label_lower in model_entries("SMOKE_SKIP"),
         "check_constraints": _check_constraints(model),
-        "relations": [_relation(model, f, labels) for f in own if f.is_relation and f.remote_field],
-        "many_to_many": [_many_to_many(model, f, labels) for f in meta.local_many_to_many],
-        "reverse": _reverse(model, labels),
+        "relations": [_relation(model, f, labels) for f in own
+                      if f.is_relation and f.remote_field and (meta.label_lower, f.name) not in excluded],
+        "many_to_many": [_many_to_many(model, f, labels, excluded) for f in meta.local_many_to_many
+                         if (meta.label_lower, f.name) not in excluded],
+        "reverse": _reverse(model, labels, excluded),
+        # the relations ORM_BRIDGE['EXCLUDE_FIELDS'] leaves out (a forward key keeps its column)
+        "left_out": _left_out(model, own, excluded),
         "members": [_member(model, m, connection) for m in members_of(model)],
         "ordering": _ordering(model, own),
     }
