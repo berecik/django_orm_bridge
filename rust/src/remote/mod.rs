@@ -6,6 +6,7 @@
 //!   caller spawns its [`Driver`].
 //! - [`Dispatch`], [`dispatch_model`]: the server's side of an operation, the typed call by the
 //!   model's label (a generated crate's `remote` module implements it for its models).
+//! - [`Policy`]: what a caller may do, nothing by default; [`Policy::apply`] narrows a request.
 //! - [`transport`]: what carries them ([`transport::Transport`]: a WebSocket in practice) and
 //!   [`transport::loopback`], two transports joined in this process.
 //!
@@ -13,8 +14,10 @@
 
 mod client;
 mod dispatch;
+pub mod policy;
 pub mod protocol;
 pub mod transport;
 
 pub use client::{DEFAULT_TIMEOUT, Driver, RemoteStore};
 pub use dispatch::{Dispatch, dispatch_model, not_dispatched};
+pub use policy::{Planned, Policy, ReadAnswer};

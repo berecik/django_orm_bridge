@@ -1615,6 +1615,14 @@ impl Join<Joined> for Joined {
     type Out = Joined;
 }
 
+impl<M> Q<M, Local> {
+    /// Every row: the condition that holds for all (`Cond::All`), e.g. a policy's narrowing that
+    /// lets a caller read every row.
+    pub fn all() -> Q<M> {
+        Q::new(Cond::All)
+    }
+}
+
 impl<M, D> Q<M, D> {
     fn new(cond: Cond) -> Q<M, D> {
         Q {

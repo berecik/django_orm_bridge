@@ -18,6 +18,12 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
   an operation (the typed call by the model's label; a write must be a JSON object; secret fields
   neither leave nor enter); `QueryError::BadJson` for a value of a request that does not read as
   the model's (naming the field or the kind of value, never the value).
+- Support crate, `remote`: `Policy<C>`, what a caller may do, nothing by default (`deny_all`,
+  `read`/`insert`/`update`/`delete` rules per model as narrowing conditions of the caller's
+  context, `expression`, `readonly_fields`, `set_on_insert`, `max_rows`); `Policy::apply`, the pure
+  plan of a request: reads narrowed (ANDed), the target's read rule inside every relation step,
+  `@expression` members only when named, the conditions writes must meet on the stored rows.
+  `Q::all()`.
 - The generated crate: `src/remote.rs` behind its feature `remote` (`dispatch`, `Models`,
   `SCHEMA`, `models()`); a new `Cargo.toml` has the feature, an existing one is told the line to add
   ([docs/upgrading.md](docs/upgrading.md#upgrading-from-04)).
