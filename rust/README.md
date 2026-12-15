@@ -17,8 +17,8 @@ Two builds:
 
 ```toml
 [dependencies]
-django_orm_bridge = "0.2"                                         # data only, WASM
-# django_orm_bridge = { version = "0.2", features = ["seaorm"] }  # with a database
+django_orm_bridge = "0.3"                                         # data only, WASM
+# django_orm_bridge = { version = "0.3", features = ["seaorm"] }  # with a database
 ```
 
 Minimum Rust: 1.94. Documentation of the whole tool:

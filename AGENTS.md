@@ -27,13 +27,20 @@ feature `seaorm` the same structs are SeaORM entities. Model logic marked with `
   python manage.py orm_bridge export --output models.json [--check]
   python manage.py orm_bridge generate --target rust --out <crate dir> [--check]
   python manage.py orm_bridge parity --out parity.json --rows rows.json
+  python manage.py orm_bridge explain <app.Model>[.<member>] [--format json]
   ```
 
-  `--check` writes nothing and exits 1 listing the files that differ. The commands need a
+  `--check` writes nothing and exits 1 listing the files that differ (`--format json`: a JSON
+  object of the files by kind). `explain` shows what the tool makes of a model or a member (the
+  Rust method, the SQL, or the refusal) without generating anything. The commands need a
   database migrated by Django; use a local or throw-away one.
 - A refusal names the file, line and construct. Rewrite the member inside the accepted subset
   (README, "Decorators"), or mark it `rust="native"` and write it in the custom file. Do not
   approximate.
+- Use the models like Django on a store: `Model::objects(&store).filter(..).order_by(..).to_vec()`,
+  relation accessors, `create`/`update`/`delete`, `model.save(&store)`; `SeaOrmStore` (feature
+  `seaorm`) on the database, `MemoryStore` without one. The generated crate's own `AGENTS.md`
+  repeats these rules; the README's "Cookbook" has the recipes.
 - Verify: `makemigrations --check --dry-run`; `export --check` and `generate --check`; in the
   crate `cargo test`, `cargo test --features seaorm` (with `DATABASE_URL`), and
   `cargo check --target wasm32-unknown-unknown`.

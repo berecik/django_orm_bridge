@@ -375,6 +375,24 @@ def _expression(entity: _Entity, member: dict) -> tuple[str | None, str | None, 
     return None, constant, function
 
 
+def _generated_method(label: str, member: dict) -> tuple[str, str, str]:
+    """A generated `@shared` member's method name, return type and body expression."""
+    name = types.method_name(member["name"], label)
+    _, optional = _annotation(member, label)
+    tree = member["tree"]
+    expr = print_expr(tree)
+    returns = _tree_type(tree["type"], f"{label}.{member['name']}")
+    if optional and not isinstance(tree["type"], dict):
+        expr, returns = f"Some({expr})", f"Option<{returns}>"
+    return name, returns, expr
+
+
+def shared_method(label: str, member: dict) -> str:
+    """The default method a generated `@shared` member becomes in `<Model>Shared`."""
+    name, returns, expr = _generated_method(label, member)
+    return f"fn {name}(&self) -> {returns} {{\n    {expr}\n}}"
+
+
 def _shared(entity: _Entity) -> tuple[list[str], list[str]]:
     """The trait of the shared members, whose default methods are the generated bodies, written
     against the model's interface; the `Generated` wrapper when there are some; the SQL constants of
@@ -397,11 +415,7 @@ def _shared(entity: _Entity) -> tuple[list[str], list[str]]:
             methods.append(f"    fn {name}(&self) -> {declared};")
             natives.append(f"    fn {name}(&self) -> {declared} {{\n        self.0.{name}()\n    }}")
             continue
-        tree = member["tree"]
-        expr = print_expr(tree)
-        returns = _tree_type(tree["type"], f"{entity.label}.{member['name']}")
-        if optional and not isinstance(tree["type"], dict):
-            expr, returns = f"Some({expr})", f"Option<{returns}>"
+        _, returns, expr = _generated_method(entity.label, member)
         methods.append(f"    fn {name}(&self) -> {returns} {{\n        {expr}\n    }}")
         generated.append(f"    pub fn {name}(&self) -> {returns} {{\n"
                          f"        <Self as {entity.trait}>::{name}(self)\n    }}")
@@ -566,6 +580,9 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
         "bridge_crate": bridge,
         "sea_orm_version": json.dumps(SEA_ORM_VERSION),
         "sea_orm_features": json.dumps(SEA_ORM_FEATURES, separators=(", ", ": ")),
+    })
+    rendered.once["AGENTS.md"] = _render("AGENTS.md", {
+        "header": f"<!-- {HEADER_ONCE.removeprefix('// ')} -->", "crate": json.dumps(crate_name),
     })
     rendered.always["src/lib.rs"] = _lib(apps)
     rendered.always["src/schema_version.rs"] = _schema_version(description["schema"])

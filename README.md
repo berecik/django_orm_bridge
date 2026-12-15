@@ -49,7 +49,7 @@ Coding agents: see [AGENTS.md](AGENTS.md); Claude Code users can install the ski
 `/plugin marketplace add berecik/django_orm_bridge` and
 `/plugin install django-orm-bridge@django-orm-bridge`.
 
-Add `"django_orm_bridge"` to `INSTALLED_APPS`. The management command `orm_bridge` has three
+Add `"django_orm_bridge"` to `INSTALLED_APPS`. The management command `orm_bridge` has four
 actions; each takes `--database` (default `default`), the connection used to compile
 `@expression` members and, for `parity`, the rows read.
 
@@ -65,13 +65,29 @@ python manage.py orm_bridge generate --target rust --out ../models_rs --check
 # the Python values of the generated @shared members on every row, for the crate's parity test,
 # and every row of every model in the JSON form of the models, for its serde test
 python manage.py orm_bridge parity --out parity.json --rows rows.json
+
+# what the tool makes of a model or a member, without generating a crate (exit 1 on a refusal)
+python manage.py orm_bridge explain shop.Product.tier
+python manage.py orm_bridge explain shop.Product --format json
 ```
+
+`explain <app.Model>.<member>` prints the member's kind (`shared`, `expression`, `native`) and, for
+`@shared`, the Rust method as it would be generated, for `@expression` its SQL, or the refusal
+exactly as `export` reports it; `explain <app.Model>` prints its fields (Rust type and JSON kind),
+relations and members, one line each. `--format json` gives the same as a JSON object with stable
+keys (a member: `model`, `member`, `kind`, `decorator`, `rust`, `sql`, `refused`; a model: `model`,
+`table`, `exported`, `fields`, `relations`, `members`).
+
+`export --check` and `generate --check` take `--format json` too: on a failure they print a JSON
+object listing the files by kind, `{"differs": [...], "missing": [...], "stale": [...],
+"not_generated": [...]}` (`generate` adds `"refused"`: what `Cargo.toml` lacks), and exit 1;
+without the flag the text form is unchanged.
 
 `generate` also takes `--crate-name` (the package name; by default the name in
 `<out>/Cargo.toml`, or `django_models` for a new crate, so `--check` compares the generated tests,
 which name the crate, with the name it was created with; a `Cargo.toml` that names no package
 stops: `<out>/Cargo.toml names no package; pass --crate-name`) and `--bridge-crate` (the Cargo dependency on the support crate, default
-`"0.2"`, the release on crates.io;
+`"0.3"`, the release on crates.io;
 pass a `path` or a `git` table to use another copy; it is written as given, and must be one line
 holding a TOML inline table or a version string; one that enables the support crate's `seaorm`
 feature itself gets a warning on stderr, as the crate's default build is then not database-free).
@@ -97,6 +113,7 @@ A write reports what it keeps: `kept: src/custom/<app>/<model>.rs (its model is 
 
 ```
 Cargo.toml                    created once, yours
+AGENTS.md                     created once, yours: the rules of the crate for coding agents
 src/lib.rs                    generated: <app>::<model> re-exports, SCHEMA_VERSION
 src/schema_version.rs         generated: the migrations the crate was made from
 src/generated/<app>/<model>.rs  generated: Model, its interface, metadata, field handles, members;
@@ -544,6 +561,99 @@ store gets the database's error); stores read and write whole rows only (a remot
 a column has no partial form yet), and keys `MemoryStore` assigns offline (the largest plus one)
 will collide with keys the server assigns.
 
+## Cookbook
+
+Recipes, each as numbered commands with what to expect. `<crate>` is the generated crate's
+directory; the commands run in the Django project unless they start with `cargo`.
+
+**Add a shared property.**
+1. Mark it on the Django model: `@property` then `@shared` on a method with a return annotation.
+2. `python manage.py orm_bridge explain app.Model.name`: prints `app.Model.name: shared` and the Rust
+   method, or `refused: <why>` (exit 1): rewrite it inside the subset ("Decorators").
+3. `python manage.py orm_bridge generate --target rust --out <crate>`: the model's generated file
+   gains the method in `<Model>Shared`.
+4. `python manage.py orm_bridge parity --out parity.json --rows rows.json`, then in `<crate>`
+   `BRIDGE_PARITY_FILE=parity.json DATABASE_URL=... cargo test --features seaorm`:
+   `parity: compared N values` (Rust gives what Python gave on every row).
+
+**Add an expression member.**
+1. `@expression(<Django expression>)` on a method with a return annotation and body `...`.
+2. `orm_bridge explain app.Model.name`: prints its SQL.
+3. `generate`: the file gains `<NAME>_SQL`, `<name>_expr()` (seaorm) and a typed handle
+   `expressions::<NAME>`; `Model::objects(&store).filter(expressions::NAME.gt(0))` works on the SQL
+   store (`MemoryStore` reads values you load with `load_expression_values`).
+
+**Share logic the subset cannot express.**
+1. `@shared(rust="native")` (or `@expression(..., rust="native")`).
+2. `generate`: `<Model>Shared` declares the method; the crate does not build until you write it.
+3. Write it in `src/custom/<app>/<model>.rs`, inside `impl <Model>Shared for Model { ... }`.
+4. `cargo test`, `cargo test --features seaorm`, `cargo check --target wasm32-unknown-unknown`.
+
+**Add a model or a field.**
+1. Change the Django model, `python manage.py makemigrations`, `migrate`.
+2. `generate`: new or changed files under `src/generated/`, a new custom file for a new model,
+   `SCHEMA_VERSION` updated.
+3. Commit the migration and the generated files together; `generate --check` in CI keeps them so.
+
+**Query from Rust like Django.**
+1. `Model::objects(&store).filter(fields::TITLE.icontains("tea")).exclude(fields::NOTE.isnull(true))
+   .order_by([fields::ID.desc()]).slice(0, Some(20)).to_vec().await?`.
+2. Relations: `shop.products(&store)` (a queryset), `product.shop(&store).await?` (the row);
+   conditions across a relation with `fields::PRODUCTS.via(...)`, `.exists()`, `.is_empty()`; a
+   Django lookup across a relation maps by the table under "Queries".
+3. Writes: `objects(&store).create(New {..})`, `.filter(..).update(Changes {..})` (one statement),
+   `.filter(..).delete()` (`on_delete` followed), `model.save(&store)`.
+
+**Use the crate in a service with SeaORM.**
+1. Depend on the crate with `features = ["seaorm"]`.
+2. At start-up: `ensure_schema(&db, &<crate>::SCHEMA_VERSION).await?` (refuses a database whose
+   migrations differ), then `let store = SeaOrmStore::new(db)`.
+3. Several writes atomically: `let tx = store.begin().await?; ...; tx.commit().await?`.
+4. SeaORM code still has the connection: `store.connection()`.
+
+**Use it without a database.**
+1. Depend on the crate without features (it builds for `wasm32-unknown-unknown`).
+2. `let store = MemoryStore::new(<crate>::registry()); store.load_json("app.Model", rows)?;`
+3. The same queryset code as on the server; `cargo check --target wasm32-unknown-unknown`.
+
+**Fix a failing `generate --check` in CI.**
+1. Run `generate --check --format json` locally: the files by kind.
+2. `differs`/`missing`/`stale`: a model, migration or member changed without regenerating: run
+   `generate`, review the diff, commit it with the Django change. `not_generated`: a file of yours
+   sits where the tool writes: move it under `src/custom/`. `refused`: fix `Cargo.toml` as it says.
+
+**Upgrade from 0.2.** Follow "Upgrading from 0.2" below, step by step.
+
+## Upgrading from 0.2
+
+1. **Install 0.3** (`pip install -U django-orm-bridge`) and move the crate's dependency to
+   `django_orm_bridge = "0.3"` in its `Cargo.toml` (created once: the generator does not edit it).
+2. **Export again** if you keep a description file: 0.3 reads description format 2 and refuses
+   one written by 0.2 (`the description has format 1 ...`); `export --check` reports the
+   difference once. `generate` describes the models live and is not affected.
+3. **Generate.** New: the interface, metadata, handles, `objects`, `New`/`Changes`, the
+   `SeaOrmModel` impl and a created-once `AGENTS.md` (`generate --check` reports `missing:
+   AGENTS.md` until you generate once). Custom files written by 0.2 keep compiling unchanged.
+4. **Fix what the compiler names**, each with its exact fix:
+   - An accessor or member whose name `Model` already has (`clone`, `get`, `delete`, `objects`,
+     `save`, `refresh_from_db`, ... ; the list is `TAKEN_METHODS`) is generated with a trailing
+     `_` (`m.get_()`); rename a native member of such a name in the custom file the same way.
+   - With `seaorm`, the inherent `Model::delete`, `save`, `objects` and `refresh_from_db` take a
+     store and shadow SeaORM's `ModelTrait::delete` (and the like): write
+     `ModelTrait::delete(model, &db)` (`use sea_orm::ModelTrait`) for SeaORM's own; `model.delete(&db)`
+     with a bare connection no longer compiles. To use the Django-like methods, wrap it:
+     `SeaOrmStore::new(db)`.
+   - `<Model>Shared`'s supertrait is `<Model>Like` instead of `Borrow<Model>`: a type of yours that
+     implemented `<Model>Shared` through `Borrow<Model>` implements `<Model>Like` (one accessor per
+     field) instead, and generic code bound on `Borrow<Model>` reads the accessors.
+   - Metadata built by hand (`FieldMeta`, `RelationMeta`, ...) is `#[non_exhaustive]`: use the
+     constructors (`FieldMeta::new(..)`, `RelationMeta::new(..).on(..)`); a hand-written
+     `BridgeModel` needs `type New` and `type Changes`.
+   - A `FileField` saved through the generated writes without a value is now stored as `""`, as
+     Django stores it (0.2 left it NULL).
+5. **Verify**: `generate --check`, then in the crate `cargo test`, `cargo test --features seaorm`,
+   `cargo check --target wasm32-unknown-unknown`.
+
 ## Upgrading from 0.1
 
 0.1 generated SeaORM-only code, and its created-once files (`Cargo.toml`, the custom files) are
@@ -928,3 +1038,11 @@ database through the Django ORM, writes the parity and rows files and runs the c
 with `--features seaorm` against the database (smoke, parity and `tests/e2e/*.rs`), and `cargo
 check --target wasm32-unknown-unknown` (needs `rustup target add wasm32-unknown-unknown`).
 `tests/data/crate_0_1/` is a crate as 0.1.0 generated it, which the tests upgrade.
+
+**Releasing.** Tag `vX.Y.Z` on `main` (the version in `python/pyproject.toml`, `rust/Cargo.toml`,
+`.claude-plugin/` and the skill): the tag's pipeline runs every test job and then `publish_pypi`,
+which checks that the tag matches `python/pyproject.toml`, builds with `uv build` and publishes to
+PyPI by Trusted Publishing (an OIDC token exchanged for a short-lived upload token; no stored
+secret). PyPI needs the trusted publisher configured once: GitLab namespace
+`marysia-app/cityexplorer`, project `django_orm_bridge`, pipeline file `.gitlab-ci.yml`. The crate
+is published with `cargo publish` from the tag, in `rust/`.

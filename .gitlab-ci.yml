@@ -3,6 +3,7 @@
 
 stages:
   - test
+  - publish
 
 variables:
   # The PostGIS service below. Not a real credential.
@@ -141,3 +142,46 @@ rust_floor:
     # generates the example crate, writes its native members, and runs cargo check --all-targets,
     # plain and with the seaorm feature
     - uv run pytest -W error -m rust -k test_the_crate_compiles_once_native_members_are_written
+
+publish_pypi:
+  # A release: a tag vX.Y.Z (on main) runs every test job above, then publishes the Python package
+  # to PyPI by Trusted Publishing: GitLab's OIDC token is exchanged for a short-lived upload token,
+  # so no token is stored. PyPI's trusted publisher: namespace marysia-app/cityexplorer, project
+  # django_orm_bridge, pipeline file .gitlab-ci.yml. Never `set -x` here: it would print the tokens.
+  stage: publish
+  image: ghcr.io/astral-sh/uv:0.13.8-python3.15-trixie-slim
+  services: []
+  interruptible: false
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+  id_tokens:
+    PYPI_ID_TOKEN:
+      aud: pypi
+  script:
+    - cd python
+    - |
+      version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+      if [ "$CI_COMMIT_TAG" != "v$version" ]; then
+        echo "the tag $CI_COMMIT_TAG is not v + the version in python/pyproject.toml ($version)"
+        exit 1
+      fi
+    - uv build
+    - |
+      upload_token="$(python3 - <<'PY'
+      import json, os, sys, urllib.error, urllib.request
+      request = urllib.request.Request(
+          "https://pypi.org/_/oidc/mint-token",
+          data=json.dumps({"token": os.environ["PYPI_ID_TOKEN"]}).encode(),
+          headers={"Content-Type": "application/json"},
+          method="POST",
+      )
+      try:
+          with urllib.request.urlopen(request) as answer:
+              print(json.load(answer)["token"])
+      except urllib.error.HTTPError as error:
+          # PyPI's message names what is wrong with the publisher; it holds no secret
+          print(f"PyPI refused the token exchange ({error.code}): {error.read().decode()}", file=sys.stderr)
+          sys.exit(1)
+      PY
+      )"
+      UV_PUBLISH_TOKEN="$upload_token" uv publish

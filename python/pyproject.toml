@@ -1,6 +1,6 @@
 [project]
 name = "django-orm-bridge"
-version = "0.2.1"
+version = "0.3.0"
 description = "Django as the only schema authority: generate Rust models (serde structs, optional SeaORM entities, WASM-ready) from Django models, with model logic shared from Django"
 readme = "README.md"
 keywords = ["django", "rust", "seaorm", "orm", "codegen", "wasm", "schema", "migrations"]

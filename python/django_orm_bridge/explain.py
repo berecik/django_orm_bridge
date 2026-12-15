@@ -1,0 +1,115 @@
+"""`manage.py orm_bridge explain <app.Model>[.<member>]`: what the tool makes of a model or of one
+of its members, without generating a crate. A member: its kind (`shared`, `expression`, `native`)
+and, for `@shared`, the Rust method as it would be generated, for `@expression` its SQL, or the
+refusal exactly as `export` reports it. A model: its fields with their Rust types and JSON kinds,
+its relations and its members, one line each. The same as JSON (stable keys) for tools."""
+
+from django.apps import apps
+from django.db import connections
+
+from django_orm_bridge import members_of
+from django_orm_bridge.export import ExportError, _exported_models, _field, _many_to_many, _member, _relation, _reverse
+from django_orm_bridge.targets import TargetError
+from django_orm_bridge.targets.rust import crate, types
+
+KIND_PREFIX = types.FIELD_KIND
+
+
+class ExplainError(Exception):
+    pass
+
+
+def _model_class(label: str):
+    try:
+        return apps.get_model(label)
+    except (LookupError, ValueError) as error:
+        raise ExplainError(f"{label}: no such model ({error})") from error
+
+
+def _kind(member) -> str:
+    return "native" if member.rust == "native" else member.kind
+
+
+def member(label: str, name: str, database: str = "default") -> dict:
+    """What the tool makes of the member `name` of the model `label`."""
+    model = _model_class(label)
+    found = next((m for m in members_of(model) if m.name == name), None)
+    if found is None:
+        raise ExplainError(f"{label}.{name}: not a @shared or @expression member of the model")
+    result = {"model": model._meta.label, "member": name, "kind": _kind(found), "decorator": found.kind,
+              "rust": None, "sql": None, "refused": None}
+    try:
+        desc = _member(model, found, connections[database])
+        if found.kind == "shared" and found.rust != "native":
+            result["rust"] = crate.shared_method(model._meta.label, desc)
+        if found.kind == "expression":
+            result["sql"] = desc.get("sql")
+    except (ExportError, TargetError) as error:
+        result["refused"] = str(error)
+    return result
+
+
+def model(label: str, database: str = "default") -> dict:
+    """The fields, relations and members of the model `label`."""
+    cls = _model_class(label)
+    meta = cls._meta
+    connection = connections[database]
+    labels = {m._meta.label for m in _exported_models()}
+    fields = []
+    for f in meta.local_fields:
+        desc = {**_field(f, connection, f"{meta.label}.{f.name}"), "model": meta.label}
+        try:
+            rust, kind = types.rust_type(desc), types.field_kind(desc).removeprefix(KIND_PREFIX)
+        except TargetError as error:
+            rust, kind = None, f"refused: {error}"
+        fields.append({"name": f.attname, "column": f.column, "rust": rust, "json_kind": kind, "null": f.null})
+    relations = []
+    try:
+        for f in meta.local_fields:
+            if f.is_relation and f.remote_field:
+                r = _relation(cls, f, labels)
+                relations.append({"name": r["name"], "kind": r["kind"], "target": r["to"]})
+        for f in meta.local_many_to_many:
+            r = _many_to_many(cls, f, labels)
+            relations.append({"name": r["name"], "kind": "many_to_many", "target": r["to"]})
+        for r in _reverse(cls, labels):
+            relations.append({"name": r["name"], "kind": f"reverse_{r['kind']}", "target": r["from"]})
+    except ExportError as error:
+        relations.append({"name": None, "kind": "refused", "target": str(error)})
+    members = []
+    for m in members_of(cls):
+        explained = member(meta.label, m.name, database)
+        members.append({"name": m.name, "kind": explained["kind"], "refused": explained["refused"]})
+    return {"model": meta.label, "table": meta.db_table, "exported": meta.label in labels,
+            "fields": fields, "relations": relations, "members": members}
+
+
+def explain(target: str, database: str = "default") -> dict:
+    parts = target.split(".")
+    if len(parts) == 2:
+        return model(target, database)
+    if len(parts) == 3:
+        return member(".".join(parts[:2]), parts[2], database)
+    raise ExplainError(f"{target}: expected <app.Model> or <app.Model>.<member>")
+
+
+def text(found: dict) -> str:
+    """The text form."""
+    if "member" in found:
+        head = f"{found['model']}.{found['member']}: {found['kind']}"
+        if found["refused"]:
+            return f"{head}\nrefused: {found['refused']}"
+        if found["rust"]:
+            return f"{head}\n{found['rust']}"
+        if found["sql"]:
+            return f"{head}\nSQL: {found['sql']}"
+        return f"{head}\nwritten in the custom file (rust=\"native\")"
+    lines = [f"{found['model']} (table {found['table']}{'' if found['exported'] else ', not exported'})"]
+    for f in found["fields"]:
+        null = ", null" if f["null"] else ""
+        lines.append(f"field {f['name']}: {f['rust']} ({f['json_kind']}{null})")
+    for r in found["relations"]:
+        lines.append(f"relation {r['name']}: {r['kind']} -> {r['target']}")
+    for m in found["members"]:
+        lines.append(f"member {m['name']}: {m['kind']}" + (f" (refused: {m['refused']})" if m["refused"] else ""))
+    return "\n".join(lines)
