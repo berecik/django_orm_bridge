@@ -24,7 +24,9 @@ async fn relations_through_the_interface() {
         println!("manager: skipped (BRIDGE_ROWS_FILE is not set)");
         return;
     };
-    let shops = shop::Model::objects(&store).order_by([shop::fields::ID.asc()]).to_vec().await.unwrap();
+    // the first shop of tests/e2e/rows.py, the only one with an address (the rows' keys are given in a
+    // scrambled order, so it is not the one of the lowest key)
+    let shops = shop::Model::objects(&store).filter(shop::fields::LAST_IP.isnull(false)).to_vec().await.unwrap();
     let first = &shops[0];
     // reverse: a queryset of the products pointing here
     let products = first.products(&store).to_vec().await.unwrap();

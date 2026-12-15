@@ -46,10 +46,27 @@ PLACES = [("Kraków", 19.9450, 50.0647), ("Gdańsk", 18.6466, 54.3520), ("Berlin
 CASE_SLUGS = ["ẞ", "İstanbul", "ı", "ΟΔΟΣ", "\u212a", "50%_off\\x", "50 off"]
 
 
+# The keys of the shops and products, given in an order that is not the keys': the rows are in the
+# table (the heap) in another order than by key, so a result whose order Django leaves to the
+# database cannot pass for one ordered by key (the recheck of 0.4 found such a case this way).
+SHOP_KEYS = [4, 2, 5, 1, 3]
+PRODUCT_KEYS = [6, 3, 8, 1, 7, 2, 5, 4]
+
+
+def _reset_sequences(*models):
+    from django.core.management.color import no_style
+    from django.db import connection
+
+    with connection.cursor() as cursor:
+        for sql in connection.ops.sequence_reset_sql(no_style(), models):
+            cursor.execute(sql)
+
+
 def load():
-    shops = [Shop.objects.create(**values) for values in SHOPS]
+    shops = [Shop.objects.create(id=pk, **values) for pk, values in zip(SHOP_KEYS, SHOPS)]
     for i, (title, price) in enumerate(PRODUCTS):
-        Product.objects.create(shop=shops[i % 2], title=title, price_cents=price)
+        Product.objects.create(id=PRODUCT_KEYS[i], shop=shops[i % 2], title=title, price_cents=price)
+    _reset_sequences(Shop, Product)
     # the first rows of Defaults and Place: tests/e2e/writes.rs compares rows Rust inserts with them
     Defaults.objects.create()
     Place.objects.create(title="django defaults")
@@ -78,7 +95,7 @@ def load():
         Place.objects.create(title=title, location=Point(x, y, srid=4326), type="city")
     review_rows()
     second_review_rows()
-    member_rows()
+    member_rows(shops)
 
 
 def review_rows():
@@ -120,13 +137,12 @@ def second_review_rows():
     Category.objects.create(slug="ᾳ")
 
 
-def member_rows():
+def member_rows(shops):
     """For the members that use the database (the parity proof): notes on some products (a NULL, a
     text and an empty text in the looked-up column), a second product starting with T on the first
     shop, a third shop with one product, a category
     under `food` that `shops[2]` has (a leaf with a parent), and `drinks` on the shop without
     products."""
-    shops = list(Shop.objects.order_by("id"))
     Product.objects.filter(title="Tea").update(note="green")
     Product.objects.filter(title="pizza 🍕").update(note="")
     Product.objects.create(shop=shops[2], title="Tonic", price_cents=150, note="dry")

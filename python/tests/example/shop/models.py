@@ -184,6 +184,17 @@ class Shop(SharedModel):
 
     @property
     @shared
+    def own_products_in(self) -> int:
+        return Product.shared.filter(shop__in=[self]).count()
+
+    @property
+    @shared
+    def distinct_either(self) -> int:
+        products = self.products.distinct() if self.type is None else self.products.all()
+        return products.count()
+
+    @property
+    @shared
     def cheap_or_none(self) -> int:
         products = self.products.filter(price_cents__lt=300) if self.type is None else self.products.none()
         return products.count()
