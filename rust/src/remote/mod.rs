@@ -2,10 +2,15 @@
 //! the generated models on it exactly as the service does.
 //!
 //! - [`protocol`]: the messages, protocol 1, as JSON text, each with one fixed form.
+//! - [`RemoteStore`]: a [`crate::Store`] whose rows are in a service, through a transport; the
+//!   caller spawns its [`Driver`].
 //! - [`transport`]: what carries them ([`transport::Transport`]: a WebSocket in practice) and
 //!   [`transport::loopback`], two transports joined in this process.
 //!
 //! Plain Rust: no runtime, no SQL; it builds for `wasm32-unknown-unknown`.
 
+mod client;
 pub mod protocol;
 pub mod transport;
+
+pub use client::{DEFAULT_TIMEOUT, Driver, RemoteStore};

@@ -4,6 +4,17 @@ All notable changes. The format follows [Keep a Changelog](https://keepachangelo
 versions follow [Semantic Versioning](https://semver.org/). Before 1.0 a minor version may
 break; every break is listed here and has a section in [docs/upgrading.md](docs/upgrading.md).
 
+## Unreleased (0.5.0)
+
+### Added
+- Support crate, feature `remote` (off by default; plain Rust, no runtime, no SQL, builds for
+  `wasm32-unknown-unknown`): the data API's protocol 1 (`remote::protocol`: `Hello`, `Welcome`,
+  `Request`/`Op`, `Response`/`Answer`, `WireError`, each with one fixed JSON form; the text of a
+  backend, conflict or foreign-key error never crosses), the `Transport` trait,
+  `transport::loopback()`, and `RemoteStore` (`impl Store`; `new`/`connect` give the store and the
+  driver future the caller spawns; handshake on protocol and schema hash, requests matched by id,
+  timeout, secret fields refused before anything is sent).
+
 ## [0.4.0] - 2026-12-15
 
 ### Added

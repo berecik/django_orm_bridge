@@ -1,0 +1,692 @@
+//! [`RemoteStore`]: a [`Store`] whose rows are in a service, reached through a [`Transport`].
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::future::{Future, poll_fn};
+use std::pin::{Pin, pin};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use futures_timer::Delay;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use super::protocol::{Answer, Hello, Op, PROTOCOL, Request, Response, Welcome};
+use super::transport::Transport;
+use crate::model::BridgeModel;
+use crate::query::{Query, RawQuery, Value};
+use crate::secret::with_secrets;
+use crate::store::{
+    DELETE_SLICED, Deleted, MaybeSend, Store, StoreError, UPDATE_SLICED, json_error, unsliced,
+};
+
+/// How long a call waits for its answer unless [`RemoteStore::with_timeout`] says otherwise.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A [`Store`] whose rows are in a service: each method sends one [`Request`] over a
+/// [`Transport`] and awaits the [`Response`] with its id, many requests in flight on one
+/// connection.
+///
+/// The crate depends on no runtime: [`RemoteStore::new`] (or [`RemoteStore::connect`]) gives the
+/// store and its [`Driver`], the future that greets the server and then reads its answers, which
+/// the caller spawns on the runtime it has (`tokio::spawn`, `wasm_bindgen_futures::spawn_local`):
+///
+/// ```ignore
+/// let (store, driver) = RemoteStore::connect(transport, models::SCHEMA).await?;
+/// tokio::spawn(driver);
+/// let books = book::Model::objects(&store).filter(book::fields::PAGES.gt(100)).to_vec().await?;
+/// ```
+///
+/// - **The handshake**: the client sends its protocol and schema hash; a server that speaks
+///   another protocol or was generated from another schema is refused, the message naming both
+///   ([`StoreError::Refused`], from `connect`, from the driver and from every call).
+/// - **A closed connection** (the transport closed or failed, a message that is not protocol 1,
+///   the driver dropped) fails every waiting and every later call with
+///   [`StoreError::Unavailable`]. The driver ends with that error, or `Ok(())` once every clone of
+///   the store is dropped (the transport is then dropped, which closes it).
+/// - **The timeout** ([`DEFAULT_TIMEOUT`], [`RemoteStore::with_timeout`]): a call with no answer
+///   in time fails with [`StoreError::Unavailable`]. For a write it does not say whether the
+///   server applied it. A dropped or timed-out call leaves nothing behind: a request not sent yet
+///   is never sent, a late answer is dropped ([`RemoteStore::in_flight`]).
+/// - **An answer that does not read** (another kind than the operation's, not protocol 1, a row
+///   that is not the model's) fails its call with [`StoreError::Backend`], naming the kind of
+///   value, never the value; the connection stays.
+/// - **Secret fields never leave the process**, in either direction: a query that names one is
+///   refused before anything is sent, with the error its JSON form gives on every store
+///   ([`crate::QueryError::Secret`]); an insert of a model that has one, and an `update`,
+///   `update_where` or `save` that sets one, are refused ([`StoreError::Refused`]). A row read
+///   from the server has no secret (`None`, "not read"), and `save` of such a row is sent
+///   without it, so the server keeps the stored one.
+///
+/// A query is sent in its canonical JSON form ([`Query::canonical`]) after [`Query::check`].
+/// Cloning the store gives another handle on the same connection.
+pub struct RemoteStore {
+    shared: Arc<Shared>,
+    timeout: Duration,
+}
+
+/// The future that runs a [`RemoteStore`]'s connection: sends the hello, then the requests, and
+/// reads the answers. Spawn it; it ends with the reason the connection closed, or `Ok(())` when
+/// every handle on the store is dropped.
+#[must_use = "a RemoteStore answers nothing until its driver runs"]
+pub struct Driver {
+    future: BoxFuture,
+    // closes the connection when the driver is dropped, even before it was ever polled
+    _closes: CloseOnDrop,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type BoxFuture = Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send>>;
+#[cfg(target_arch = "wasm32")]
+type BoxFuture = Pin<Box<dyn Future<Output = Result<(), StoreError>>>>;
+
+impl Future for Driver {
+    type Output = Result<(), StoreError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.future.as_mut().poll(cx)
+    }
+}
+
+impl fmt::Debug for Driver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Driver")
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    next_id: u64,
+    /// The calls waiting for an answer, by request id.
+    pending: HashMap<u64, Slot>,
+    /// Requests not sent yet, in order.
+    outgoing: VecDeque<(u64, String)>,
+    /// The driver, waiting for a request to send or for the last handle to go.
+    driver: Option<Waker>,
+    /// `connect`, waiting for the welcome.
+    ready: Option<Waker>,
+    welcomed: bool,
+    /// Why the connection closed; every later call fails with it.
+    closed: Option<StoreError>,
+    handles: usize,
+}
+
+#[derive(Default)]
+struct Slot {
+    answer: Option<Result<Answer, StoreError>>,
+    waker: Option<Waker>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // every change of the state is complete before anything can panic
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Closes the connection (once): every waiting call fails with `error`, and so will every later
+    /// one.
+    fn close(&self, error: StoreError) {
+        let mut state = self.lock();
+        if state.closed.is_some() {
+            return;
+        }
+        state.outgoing.clear();
+        for slot in state.pending.values_mut() {
+            if slot.answer.is_none() {
+                slot.answer = Some(Err(error.clone()));
+            }
+            if let Some(waker) = slot.waker.take() {
+                waker.wake();
+            }
+        }
+        if let Some(waker) = state.ready.take() {
+            waker.wake();
+        }
+        state.closed = Some(error);
+    }
+}
+
+fn unavailable(message: impl Into<String>) -> StoreError {
+    StoreError::Unavailable(message.into())
+}
+
+impl RemoteStore {
+    /// The store and its [`Driver`], which greets the server with `schema` (the schema hash of the
+    /// generated crate) and then carries the requests; calls made before the server's welcome
+    /// wait for it. Spawn the driver.
+    pub fn new<T: Transport + 'static>(transport: T, schema: &str) -> (RemoteStore, Driver) {
+        let shared = Arc::new(Shared::default());
+        shared.lock().handles = 1;
+        let store = RemoteStore {
+            shared: shared.clone(),
+            timeout: DEFAULT_TIMEOUT,
+        };
+        let schema = schema.to_owned();
+        let driver = Driver {
+            _closes: CloseOnDrop(shared.clone()),
+            future: Box::pin(async move {
+                let ended = drive(transport, &shared, schema).await;
+                shared.close(match &ended {
+                    Ok(()) => unavailable("the store was dropped"),
+                    Err(error) => error.clone(),
+                });
+                ended
+            }),
+        };
+        (store, driver)
+    }
+
+    /// [`RemoteStore::new`], returning once the server has welcomed the client (polling the
+    /// driver until then, at most [`DEFAULT_TIMEOUT`]): a refused handshake is this call's error.
+    /// Spawn the driver it gives.
+    pub async fn connect<T: Transport + 'static>(
+        transport: T,
+        schema: &str,
+    ) -> Result<(RemoteStore, Driver), StoreError> {
+        let (store, mut driver) = RemoteStore::new(transport, schema);
+        let mut timer = pin!(Delay::new(DEFAULT_TIMEOUT));
+        let shared = store.shared.clone();
+        poll_fn(|cx| {
+            if let Poll::Ready(ended) = Pin::new(&mut driver).poll(cx) {
+                return Poll::Ready(Err(ended
+                    .err()
+                    .unwrap_or_else(|| unavailable("the driver ended"))));
+            }
+            {
+                let mut state = shared.lock();
+                if let Some(error) = &state.closed {
+                    return Poll::Ready(Err(error.clone()));
+                }
+                if state.welcomed {
+                    return Poll::Ready(Ok(()));
+                }
+                state.ready = Some(cx.waker().clone());
+            }
+            if timer.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(unavailable(format!(
+                    "no welcome from the server within {DEFAULT_TIMEOUT:?}"
+                ))));
+            }
+            Poll::Pending
+        })
+        .await?;
+        Ok((store, driver))
+    }
+
+    /// The same store whose calls wait at most `timeout` for their answer.
+    pub fn with_timeout(mut self, timeout: Duration) -> RemoteStore {
+        self.timeout = timeout;
+        self
+    }
+
+    /// How long a call waits for its answer.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// How many calls wait for an answer now.
+    pub fn in_flight(&self) -> usize {
+        self.shared.lock().pending.len()
+    }
+
+    /// Sends one request and awaits its answer.
+    async fn call(&self, op: Op) -> Result<Answer, StoreError> {
+        let id = {
+            let mut state = self.shared.lock();
+            if let Some(error) = &state.closed {
+                return Err(error.clone());
+            }
+            state.next_id += 1;
+            state.next_id
+        };
+        let name = op.name();
+        let text = serde_json::to_string(&Request { id, op })
+            .map_err(|e| json_error(&format!("the request {name}"), &e))?;
+        {
+            let mut state = self.shared.lock();
+            if let Some(error) = &state.closed {
+                return Err(error.clone());
+            }
+            state.pending.insert(id, Slot::default());
+            state.outgoing.push_back((id, text));
+            if let Some(waker) = state.driver.take() {
+                waker.wake();
+            }
+        }
+        let _forget = Forget {
+            shared: &self.shared,
+            id,
+        };
+        let mut timer = pin!(Delay::new(self.timeout));
+        let timeout = self.timeout;
+        poll_fn(|cx| {
+            {
+                let mut state = self.shared.lock();
+                let Some(slot) = state.pending.get_mut(&id) else {
+                    return Poll::Ready(Err(unavailable("the connection closed")));
+                };
+                if let Some(answer) = slot.answer.take() {
+                    return Poll::Ready(answer);
+                }
+                slot.waker = Some(cx.waker().clone());
+            }
+            if timer.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(unavailable(format!(
+                    "no answer to request {id} ({name}) within {timeout:?}"
+                ))));
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+impl Clone for RemoteStore {
+    fn clone(&self) -> RemoteStore {
+        self.shared.lock().handles += 1;
+        RemoteStore {
+            shared: self.shared.clone(),
+            timeout: self.timeout,
+        }
+    }
+}
+
+impl Drop for RemoteStore {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        state.handles -= 1;
+        if state.handles == 0
+            && let Some(waker) = state.driver.take()
+        {
+            waker.wake();
+        }
+    }
+}
+
+impl fmt::Debug for RemoteStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteStore")
+            .field("timeout", &self.timeout)
+            .field("in_flight", &self.in_flight())
+            .finish()
+    }
+}
+
+/// Takes a call out when it ends, answered or not (a timeout, a dropped future): its request, if
+/// not sent yet, is never sent, and a late answer finds no one.
+struct Forget<'a> {
+    shared: &'a Shared,
+    id: u64,
+}
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        state.pending.remove(&self.id);
+        state.outgoing.retain(|(id, _)| *id != self.id);
+    }
+}
+
+/// Closes the connection when the driver is dropped before it ended.
+struct CloseOnDrop(Arc<Shared>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.close(unavailable("the store's driver was dropped"));
+    }
+}
+
+enum Event {
+    Message(Result<Option<String>, super::transport::TransportError>),
+    Send,
+    Done,
+}
+
+/// The connection: the hello, then requests out and answers in until the transport closes or
+/// every handle on the store is gone.
+async fn drive<T: Transport>(
+    mut transport: T,
+    shared: &Shared,
+    schema: String,
+) -> Result<(), StoreError> {
+    let hello = Hello {
+        protocol: PROTOCOL,
+        schema: schema.clone(),
+    };
+    let hello = serde_json::to_string(&hello).expect("a hello is JSON");
+    transport
+        .send(hello)
+        .await
+        .map_err(|e| unavailable(format!("the connection failed: {e}")))?;
+    let mut welcomed = false;
+    loop {
+        // send what is queued, once welcomed
+        if welcomed {
+            loop {
+                let next = shared.lock().outgoing.pop_front();
+                let Some((_, text)) = next else {
+                    break;
+                };
+                transport
+                    .send(text)
+                    .await
+                    .map_err(|e| unavailable(format!("the connection failed: {e}")))?;
+            }
+        }
+        let event = {
+            let mut recv = pin!(transport.recv());
+            poll_fn(|cx| {
+                if let Poll::Ready(message) = recv.as_mut().poll(cx) {
+                    return Poll::Ready(Event::Message(message));
+                }
+                let mut state = shared.lock();
+                if state.handles == 0 {
+                    return Poll::Ready(Event::Done);
+                }
+                if welcomed && !state.outgoing.is_empty() {
+                    return Poll::Ready(Event::Send);
+                }
+                state.driver = Some(cx.waker().clone());
+                Poll::Pending
+            })
+            .await
+        };
+        let text = match event {
+            Event::Done => return Ok(()),
+            Event::Send => continue,
+            Event::Message(Ok(Some(text))) => text,
+            Event::Message(Ok(None)) => {
+                return Err(unavailable("the server closed the connection"));
+            }
+            Event::Message(Err(e)) => {
+                return Err(unavailable(format!("the connection failed: {e}")));
+            }
+        };
+        if welcomed {
+            answered(shared, &text)?;
+        } else {
+            greeted(&schema, &text)?;
+            welcomed = true;
+            let mut state = shared.lock();
+            state.welcomed = true;
+            if let Some(waker) = state.ready.take() {
+                waker.wake();
+            }
+        }
+    }
+}
+
+/// The server's first message: a welcome of the same protocol and schema, or why not.
+fn greeted(schema: &str, text: &str) -> Result<(), StoreError> {
+    let welcome: Welcome = serde_json::from_str(text).map_err(|_| {
+        unavailable(format!(
+            "protocol error: the server's first message is not a welcome of protocol {PROTOCOL}"
+        ))
+    })?;
+    let ours = format!("client: protocol {PROTOCOL}, schema {schema}");
+    match welcome {
+        Welcome::Accepted { protocol, .. } if protocol != PROTOCOL => {
+            Err(StoreError::Refused(format!(
+                "the server speaks protocol {protocol} and this client protocol {PROTOCOL}; update the older one"
+            )))
+        }
+        Welcome::Accepted { schema: theirs, .. } if theirs != schema => {
+            Err(StoreError::Refused(format!(
+                "schema mismatch: this client was generated from schema {schema}, the server from schema {theirs}; regenerate the client's crate from the service's models"
+            )))
+        }
+        Welcome::Accepted { .. } => Ok(()),
+        Welcome::Refused {
+            protocol,
+            schema: theirs,
+            reason,
+        } => Err(StoreError::Refused(format!(
+            "the server refused the handshake: {reason} ({ours}; server: protocol {protocol}, schema {theirs})"
+        ))),
+    }
+}
+
+/// An answer: to the call waiting for its id; one that does not read fails only that call, a
+/// message with no id closes the connection.
+fn answered(shared: &Shared, text: &str) -> Result<(), StoreError> {
+    let not_protocol = || {
+        unavailable(format!(
+            "protocol error: the server sent a message that is not a response of protocol {PROTOCOL}"
+        ))
+    };
+    let message: Value = serde_json::from_str(text).map_err(|_| not_protocol())?;
+    let id = message
+        .get("id")
+        .and_then(Value::as_u64)
+        .ok_or_else(not_protocol)?;
+    let result = match serde_json::from_value::<Response>(message) {
+        Ok(response) => response.result.map_err(StoreError::from),
+        Err(e) => Err(json_error(
+            &format!("request {id}: the answer is not one of protocol {PROTOCOL}"),
+            &e,
+        )),
+    };
+    let mut state = shared.lock();
+    // no one waits for it (a timeout, a dropped call): dropped
+    if let Some(slot) = state.pending.get_mut(&id)
+        && slot.answer.is_none()
+    {
+        slot.answer = Some(result);
+        if let Some(waker) = slot.waker.take() {
+            waker.wake();
+        }
+    }
+    Ok(())
+}
+
+// --- the Store methods ----------------------------------------------------------------------------
+
+fn encode<T: Serialize>(label: &str, value: &T) -> Result<Value, StoreError> {
+    serde_json::to_value(value).map_err(|e| json_error(label, &e))
+}
+
+fn decode<T: DeserializeOwned>(label: &str, value: Value) -> Result<T, StoreError> {
+    serde_json::from_value(value).map_err(|e| json_error(label, &e))
+}
+
+/// The query as sent: checked, canonical, never naming a secret field.
+fn query_of<M: BridgeModel>(query: Query<M>) -> Result<RawQuery, StoreError> {
+    Ok(query.into_raw().validate::<M>()?.into_raw())
+}
+
+fn unexpected(op: &str, answer: &Answer) -> StoreError {
+    StoreError::Backend(format!(
+        "the server answered {op} with {}, not what it gives",
+        answer.kind()
+    ))
+}
+
+/// The secret fields `value` sets (present and not null, its secrets serialised): none may leave.
+fn refuse_secrets<M: BridgeModel, T: Serialize>(value: &T, what: &str) -> Result<(), StoreError> {
+    if !M::FIELDS.iter().any(|f| f.secret) {
+        return Ok(());
+    }
+    let json =
+        with_secrets(|| serde_json::to_value(value)).map_err(|e| json_error(M::LABEL, &e))?;
+    let set: Vec<&str> = M::FIELDS
+        .iter()
+        .filter(|f| f.secret && json.get(f.name).is_some_and(|v| !v.is_null()))
+        .map(|f| f.name)
+        .collect();
+    if set.is_empty() {
+        return Ok(());
+    }
+    Err(StoreError::Refused(format!(
+        "{}.{}: a secret value never leaves the process, so a remote store cannot {what} it; write it in the service",
+        M::LABEL,
+        set.join(", ")
+    )))
+}
+
+impl Store for RemoteStore {
+    async fn get<M: BridgeModel>(&self, pk: M::Pk) -> Result<Option<M>, StoreError> {
+        let pk = encode(M::LABEL, &pk)?;
+        let op = Op::Get {
+            model: M::LABEL.to_owned(),
+            pk,
+        };
+        match self.call(op).await? {
+            Answer::Row(row) => row.map(|r| decode(M::LABEL, r)).transpose(),
+            other => Err(unexpected("get", &other)),
+        }
+    }
+
+    async fn list<M: BridgeModel>(&self, query: Query<M>) -> Result<Vec<M>, StoreError> {
+        let op = Op::List {
+            model: M::LABEL.to_owned(),
+            query: query_of(query)?,
+        };
+        match self.call(op).await? {
+            Answer::Rows(rows) => rows.into_iter().map(|r| decode(M::LABEL, r)).collect(),
+            other => Err(unexpected("list", &other)),
+        }
+    }
+
+    async fn count<M: BridgeModel>(&self, query: Query<M>) -> Result<u64, StoreError> {
+        let op = Op::Count {
+            model: M::LABEL.to_owned(),
+            query: query_of(query)?,
+        };
+        match self.call(op).await? {
+            Answer::Count(n) => Ok(n),
+            other => Err(unexpected("count", &other)),
+        }
+    }
+
+    async fn insert<M: BridgeModel>(&self, new: M::New) -> Result<M, StoreError> {
+        // its `New` either carries the secret, which never leaves, or lacks it, which every store
+        // refuses: both refused here
+        let secrets: Vec<&str> = M::FIELDS
+            .iter()
+            .filter(|f| f.secret)
+            .map(|f| f.name)
+            .collect();
+        if !secrets.is_empty() {
+            return Err(StoreError::Refused(format!(
+                "{}.{}: a model with a secret field cannot be inserted through a remote store (the secret never leaves the process); insert it in the service",
+                M::LABEL,
+                secrets.join(", ")
+            )));
+        }
+        let op = Op::Insert {
+            model: M::LABEL.to_owned(),
+            new: encode(M::LABEL, &new)?,
+        };
+        match self.call(op).await? {
+            Answer::Row(Some(row)) => decode(M::LABEL, row),
+            other => Err(unexpected("insert", &other)),
+        }
+    }
+
+    async fn update<M: BridgeModel>(
+        &self,
+        pk: M::Pk,
+        changes: M::Changes,
+    ) -> Result<M, StoreError> {
+        refuse_secrets::<M, _>(&changes, "change")?;
+        let op = Op::Update {
+            model: M::LABEL.to_owned(),
+            pk: encode(M::LABEL, &pk)?,
+            changes: encode(M::LABEL, &changes)?,
+        };
+        match self.call(op).await? {
+            Answer::Row(Some(row)) => decode(M::LABEL, row),
+            other => Err(unexpected("update", &other)),
+        }
+    }
+
+    async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
+        refuse_secrets::<M, _>(&row, "save")?;
+        let op = Op::Save {
+            model: M::LABEL.to_owned(),
+            row: encode(M::LABEL, &row)?,
+        };
+        match self.call(op).await? {
+            Answer::Row(Some(row)) => decode(M::LABEL, row),
+            other => Err(unexpected("save", &other)),
+        }
+    }
+
+    async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<Deleted, StoreError> {
+        let op = Op::Delete {
+            model: M::LABEL.to_owned(),
+            pk: encode(M::LABEL, &pk)?,
+        };
+        match self.call(op).await? {
+            Answer::Deleted(deleted) => Ok(deleted),
+            other => Err(unexpected("delete", &other)),
+        }
+    }
+
+    async fn expression_values<M: BridgeModel>(
+        &self,
+        name: &str,
+        pks: Vec<M::Pk>,
+    ) -> Result<Vec<(M::Pk, Value)>, StoreError> {
+        let op = Op::ExpressionValues {
+            model: M::LABEL.to_owned(),
+            name: name.to_owned(),
+            pks: pks
+                .iter()
+                .map(|pk| encode(M::LABEL, pk))
+                .collect::<Result<_, _>>()?,
+        };
+        match self.call(op).await? {
+            Answer::Values(values) => values
+                .into_iter()
+                .map(|(pk, value)| Ok((decode(M::LABEL, pk)?, value)))
+                .collect(),
+            other => Err(unexpected("expression_values", &other)),
+        }
+    }
+
+    async fn update_where<M: BridgeModel>(
+        &self,
+        query: Query<M>,
+        changes: M::Changes,
+    ) -> Result<u64, StoreError> {
+        unsliced(&query, UPDATE_SLICED)?;
+        let query = query_of(query)?;
+        refuse_secrets::<M, _>(&changes, "change")?;
+        let op = Op::UpdateWhere {
+            model: M::LABEL.to_owned(),
+            query,
+            changes: encode(M::LABEL, &changes)?,
+        };
+        match self.call(op).await? {
+            Answer::Count(n) => Ok(n),
+            other => Err(unexpected("update_where", &other)),
+        }
+    }
+
+    async fn delete_where<M: BridgeModel>(&self, query: Query<M>) -> Result<Deleted, StoreError> {
+        unsliced(&query, DELETE_SLICED)?;
+        let op = Op::DeleteWhere {
+            model: M::LABEL.to_owned(),
+            query: query_of(query)?,
+        };
+        match self.call(op).await? {
+            Answer::Deleted(deleted) => Ok(deleted),
+            other => Err(unexpected("delete_where", &other)),
+        }
+    }
+}
+
+// The store is shared across threads where there are any.
+const _: fn() = || {
+    fn store<S: Store + Clone + MaybeSend>() {}
+    store::<RemoteStore>();
+};
