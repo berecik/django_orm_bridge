@@ -12,8 +12,8 @@
 //!   refuse the field.
 //!
 //! A store that holds rows in this process still has them: [`crate::MemoryStore`] and
-//! [`crate::SeaOrmStore`] read, write and filter by a secret field (a token is looked up by its
-//! hash). Both stores write a secret a caller sets (`Some(value)`: through `save`, `create`,
+//! `SeaOrmStore` (feature `seaorm`) read, write and filter by a secret field (a token is looked up
+//! by its hash). Both stores write a secret a caller sets (`Some(value)`: through `save`, `create`,
 //! `update` with `Changes`, a queryset's `update`) and keep the stored one where a row comes with
 //! `None` (`save` of a row read from JSON); a new row with `None` is refused
 //! (`StoreError::Refused`), never inserted without its secret.
