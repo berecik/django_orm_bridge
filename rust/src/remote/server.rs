@@ -798,9 +798,16 @@ async fn still_within<S: Store, D: Dispatch>(
         };
         // a row the same delete removed too (a chain of SET_NULL inside the deleted rows) is gone:
         // only the rows still there are checked
-        let n = visited(models, rows.label, Count { store, filter: these.clone() })
-            .ok_or_else(|| not_allowed(root))?
-            .await?;
+        let n = visited(
+            models,
+            rows.label,
+            Count {
+                store,
+                filter: these.clone(),
+            },
+        )
+        .ok_or_else(|| not_allowed(root))?
+        .await?;
         let within = Cond::And(vec![rows.rule, these]);
         let kept = visited(
             models,
