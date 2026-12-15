@@ -106,7 +106,8 @@ class AuthToken(models.Model):
 The attribute follows Django's own per-model settings (`USERNAME_FIELD`, `REQUIRED_FIELDS`): a
 class attribute in capitals, inherited, read by no migration, where `Meta` refuses options it does
 not know. The `password` of every model of `AbstractBaseUser` (`auth.User`, a custom user model)
-is secret by default; a model's attribute **adds** to that default (a custom user model that lists
+is secret by default; a model's attribute **adds** to that default, and the lists of a model and of
+every class it inherits from add up (a child's own list keeps its abstract base's) (a custom user model that lists
 `["api_key_hash"]` keeps its `password` secret too, and `[]` un-marks nothing). Un-marking is
 explicit and only one spelling: `ORM_BRIDGE["NOT_SECRET_FIELDS"]` (`"auth.User.password"`, or a
 field of your own model).

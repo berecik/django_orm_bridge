@@ -218,3 +218,15 @@ def test_an_entry_naming_an_abstract_model_stops(settings):
     with pytest.raises(ExportError, match=r"names 'secretive\.Keyed\.key_hash', which is not a field of an "
                                           r"installed model"):
         describe()
+
+
+def test_a_childs_own_marking_adds_to_its_bases(settings, monkeypatch):
+    # the final review of 0.4, Minor 9: markings accumulate along the classes of a model
+    from django.apps import apps
+
+    settings.INSTALLED_APPS = [*settings.INSTALLED_APPS, "tests.example.secretive"]
+    monkeypatch.setattr(apps.get_model("secretive", "ApiKey"), "ORM_BRIDGE_SECRET_FIELDS", ["scope"], raising=False)
+    desc = describe()
+    assert field(desc, "secretive.ApiKey", "scope")["secret"] is True
+    assert field(desc, "secretive.ApiKey", "key_hash")["secret"] is True     # the base's marking stays
+    assert field(desc, "secretive.DeviceKey", "key_hash")["secret"] is True
