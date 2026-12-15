@@ -27,8 +27,8 @@ exact. A complete, tested program: `${CLAUDE_PLUGIN_ROOT}/examples/library/`.
    every run. Fix the Django model, the decorator, or the tool's settings instead.
 3. **Write hand-written Rust in the custom files.** A file whose first line is
    `// Created once by django_orm_bridge. This file is yours; it is never overwritten.`
-   (`src/custom/<app>/<model>.rs`, `src/custom/mod.rs`, `Cargo.toml`, `AGENTS.md`) belongs to the
-   project. Overrides of generated members and native members go there.
+   (`src/custom/<app>/<model>.rs`, `src/custom/mod.rs`; `Cargo.toml` and `AGENTS.md` carry the
+   same line as a `#` or `<!-- -->` comment) belongs to the project. Overrides of generated members and native members go there.
 4. **Do not work around a refusal.** Rewrite the member inside the accepted subset, or mark it
    `rust="native"` and write it in the custom file. Approximate nothing.
 5. **Regenerate and verify after every model change** (see "Verify").

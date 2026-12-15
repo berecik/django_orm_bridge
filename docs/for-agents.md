@@ -14,8 +14,9 @@ pass before work is done, how to read a refusal, and where to find each answer.
    `tests/smoke.rs`, `tests/parity.rs`). Change the Django model, the decorator or the settings.
 3. **Hand-written Rust goes in the created-once files**, whose first line is
    `// Created once by django_orm_bridge. This file is yours; it is never overwritten.`
-   (`src/custom/<app>/<model>.rs`, `src/custom/mod.rs`, `Cargo.toml`, `AGENTS.md`), or in files
-   and tests of your own outside `src/generated/`.
+   (`src/custom/<app>/<model>.rs`, `src/custom/mod.rs`; `Cargo.toml` and `AGENTS.md` carry the
+   same line as a `#` or `<!-- -->` comment), or in files and tests of your own outside
+   `src/generated/`.
 4. **Do not work around a refusal.** Rewrite the member inside the accepted subset, or mark it
    `rust="native"` and write it in the custom file. Nothing is approximated by the tool, and
    nothing should be approximated by hand.

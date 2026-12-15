@@ -11,6 +11,8 @@ homepage = "https://github.com/berecik/django_orm_bridge/blob/main/docs/README.m
 readme = "README.md"
 keywords = ["django", "seaorm", "orm", "codegen", "wasm"]
 categories = ["database", "web-programming", "wasm"]
+# The tests need a database Django migrated and the repository's fixtures: they stay in the repository.
+exclude = ["tests/"]
 
 [package.metadata.docs.rs]
 # Everything, the `seaorm` items marked as such (`doc(cfg)` under `--cfg docsrs`).

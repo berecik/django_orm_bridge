@@ -26,7 +26,8 @@ dependencies = ["django>=5.2"]
 
 [project.urls]
 Repository = "https://github.com/berecik/django_orm_bridge"
-Documentation = "https://github.com/berecik/django_orm_bridge/blob/main/README.md"
+Documentation = "https://github.com/berecik/django_orm_bridge/blob/main/docs/README.md"
+Changelog = "https://github.com/berecik/django_orm_bridge/blob/main/CHANGELOG.md"
 Issues = "https://github.com/berecik/django_orm_bridge/issues"
 
 [dependency-groups]

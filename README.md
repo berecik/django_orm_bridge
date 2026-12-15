@@ -13,7 +13,8 @@ Model logic marked on the Django model is carried over: `@shared` translates a P
 Rust, `@expression` compiles a Django expression to SQL. Each model has Django's interface in
 Rust, `Model::objects(&store).filter(..).order_by(..)`, over a store you choose: `MemoryStore`
 (rows in memory, no database) or `SeaOrmStore` (PostgreSQL). What cannot be carried over exactly
-is refused with a message naming the file, line and construct; nothing is approximated.
+is refused with a message naming the model and the member or field (for a member, the file and
+line too); nothing is approximated.
 
 **The rule it enforces: Django is the only schema authority.** Tables, columns, keys and
 migrations are defined by Django models and Django migrations, nowhere else. The Rust crate is
