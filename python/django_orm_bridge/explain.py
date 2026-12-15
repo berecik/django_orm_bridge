@@ -8,6 +8,7 @@ from django.apps import apps
 from django.db import connections
 
 from django_orm_bridge import members_of
+from django_orm_bridge.models import is_shared_model
 from django_orm_bridge.export import ExportError, require_postgresql, _exported_models, _field, _many_to_many, _member, _relation, _reverse
 from django_orm_bridge.targets import TargetError
 from django_orm_bridge.targets.rust import crate, types
@@ -78,6 +79,7 @@ def model(label: str, database: str = "default") -> dict:
         explained = member(meta.label, m.name, database)
         members.append({"name": m.name, "kind": explained["kind"], "refused": explained["refused"]})
     return {"model": meta.label, "table": meta.db_table, "exported": meta.label in labels,
+            "shared": is_shared_model(cls),
             "fields": fields, "relations": relations, "members": members}
 
 

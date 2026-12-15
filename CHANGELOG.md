@@ -4,6 +4,27 @@ All notable changes. The format follows [Keep a Changelog](https://keepachangelo
 versions follow [Semantic Versioning](https://semver.org/). Before 1.0 a minor version may
 break; every break is listed here and has a section in [docs/upgrading.md](docs/upgrading.md).
 
+## [0.4.0] - unreleased
+
+### Added
+- **`SharedModel`** (`django_orm_bridge.models`): an abstract model without fields (adopting it
+  needs no migration) whose `Model.shared` is the model's rows through the **shared interface**,
+  the ORM calls the Rust support crate has too, and nothing else (`NotSharedError` names the call
+  and what to do instead). `shared_view(instance)` gives an instance's relations the same way and
+  runs its `@shared` members against the view. `objects` stays Django's default manager.
+- **The shared interface as data** (`django_orm_bridge.interface`): every call with its kind and
+  its Rust counterpart, checked against the support crate's source; `manage.py orm_bridge
+  interface [--format json]` prints it, [docs/shared-model.md](docs/shared-model.md) carries it.
+- **System checks** (`manage.py check`, no database): `orm_bridge.E001` (a member of a
+  `SharedModel` cannot be translated), `orm_bridge.E002` (it reaches a model that is not a
+  `SharedModel`), `orm_bridge.W001` (a member that uses the database on a model that is not one).
+- The description marks a model `"shared": true` (additive: format 2 stays; an older description
+  reads as `false`); `explain --format json` has `"shared"`.
+
+### Changed
+- An unknown key of the `ORM_BRIDGE` setting stops the export (`ORM_BRIDGE has the key 'X',
+  which is not one of: ...`) instead of being ignored.
+
 ## [0.3.0] - 2026-12-15
 
 The Django interface in Rust. Built on **SeaORM 1.1.x** (SQLx 0.8): the support crate's public API
@@ -152,6 +173,7 @@ Rust) and `@expression` (a Django expression as SQL); generated and custom files
 Django's write-time defaults and `on_delete` in Rust; `ensure_schema`; generated smoke and
 parity tests.
 
+[0.4.0]: https://github.com/berecik/django_orm_bridge/compare/v0.3.0...main
 [0.3.0]: https://github.com/berecik/django_orm_bridge/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/berecik/django_orm_bridge/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/berecik/django_orm_bridge/compare/v0.1.0...v0.2.0

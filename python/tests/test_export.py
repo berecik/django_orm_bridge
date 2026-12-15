@@ -259,3 +259,17 @@ def test_meta_orderings_that_are_not_carried(ordering, expected):
     own = list(Shop._meta.local_fields)
     stub = SimpleNamespace(_meta=SimpleNamespace(ordering=ordering, pk=Shop._meta.pk))
     assert _ordering(stub, own) == expected
+
+
+def test_a_model_says_whether_it_is_a_shared_model(desc):
+    assert model(desc, "shop.Product")["shared"] is True
+    assert model(desc, "shapes.Place")["shared"] is True
+    assert model(desc, "auth.User")["shared"] is False
+    assert model(desc, "shop.Shop_categories")["shared"] is False   # an automatic through table
+    assert desc["format"] == 2   # additive: a description without the key reads as not shared
+
+
+def test_an_unknown_setting_key_stops(settings):
+    settings.ORM_BRIDGE = {"INCLUDES": ["shop"]}
+    with pytest.raises(ExportError, match=r"ORM_BRIDGE has the key 'INCLUDES', which is not one of: "):
+        describe()

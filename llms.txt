@@ -15,6 +15,7 @@ Each page below is one topic and can be read alone. All of them in one file: [ll
 - [The generated crate](https://raw.githubusercontent.com/berecik/django_orm_bridge/main/docs/generated-crate.md): files, the plain and `seaorm` builds, the two-file rule, WebAssembly, the interface trait, metadata and field handles
 - [The JSON form](https://raw.githubusercontent.com/berecik/django_orm_bridge/main/docs/json-form.md): how a model serialises, Django's own text for every field kind
 - [Decorators](https://raw.githubusercontent.com/berecik/django_orm_bridge/main/docs/decorators.md): `@shared` (the accepted Python subset and every refusal message), `@expression`, `rust="native"`
+- [SharedModel](https://raw.githubusercontent.com/berecik/django_orm_bridge/main/docs/shared-model.md): `SharedModel` and `Model.shared`, the ORM calls a shared member may make (the shared interface, with each call's Rust counterpart), `shared_view`, the system checks
 - [Queries](https://raw.githubusercontent.com/berecik/django_orm_bridge/main/docs/queries.md): `Query<M>`, every lookup, Django's rules, the store contract, limits, Django lookups across relations, the JSON form
 - [Using the models like Django](https://raw.githubusercontent.com/berecik/django_orm_bridge/main/docs/django-interface.md): `Model::objects(&store)`, querysets, relation accessors, `save`/`delete`, `New`/`Changes`, `StoreError`
 - [Stores](https://raw.githubusercontent.com/berecik/django_orm_bridge/main/docs/stores.md): the `Store` trait and its contract, `MemoryStore`, `SeaOrmStore`, transactions, known limits, planned additions
@@ -42,6 +43,7 @@ Each page below is one topic and can be read alone. All of them in one file: [ll
 - `python manage.py orm_bridge generate --target rust --out <dir> [--check] [--format json]`: the crate; `--check` exits 1 when it is not current
 - `python manage.py orm_bridge parity --out parity.json --rows rows.json`: data for the crate's own tests and for `MemoryStore`
 - `python manage.py orm_bridge explain <app.Model>[.<member>] [--format json]`: what the tool makes of a model or member, without generating
+- `python manage.py orm_bridge interface [--format json]`: the shared interface, what a member of a `SharedModel` may call, with its Rust counterpart
 
 ## Optional
 

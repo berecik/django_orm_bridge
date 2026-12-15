@@ -1,14 +1,14 @@
 # Commands
 
-The management command `orm_bridge` and its four actions, `export`, `generate`, `parity` and
-`explain`: every option, the exit status, and the output of each, taken from real runs.
+The management command `orm_bridge` and its actions, `export`, `generate`, `parity`, `explain` and
+`interface`: every option, the exit status, and the output of each, taken from real runs.
 
 **The database must be PostgreSQL** (with PostGIS when the models use geometry fields). Every
-action refuses another vendor before it does anything, with
+action but `interface` refuses another vendor before it does anything, with
 `django_orm_bridge needs a PostgreSQL database (the connection '<alias>' is <vendor>)`.
 
-Add `"django_orm_bridge"` to `INSTALLED_APPS`. The management command `orm_bridge` has four
-actions; each takes `--database` (default `default`), the connection used to compile
+Add `"django_orm_bridge"` to `INSTALLED_APPS`. The management command `orm_bridge` has five
+actions; the first four take `--database` (default `default`), the connection used to compile
 `@expression` members and, for `parity`, the rows read. They need a database Django migrated;
 use a local or throw-away one. `python manage.py orm_bridge --version` prints the package's
 version (also `django_orm_bridge.__version__`).
@@ -29,6 +29,10 @@ python manage.py orm_bridge parity --out parity.json --rows rows.json
 # what the tool makes of a model or a member, without generating a crate (exit 1 on a refusal)
 python manage.py orm_bridge explain shop.Product.tier
 python manage.py orm_bridge explain shop.Product --format json
+
+# the shared interface: what a member of a SharedModel may call (needs no database)
+python manage.py orm_bridge interface
+python manage.py orm_bridge interface --format json
 ```
 
 `python manage.py orm_bridge <action> --help` lists the options of an action. The outputs below
@@ -104,6 +108,7 @@ A model as JSON (`explain library.Author --format json`, abridged to one field):
   "members": [{"kind": "expression", "name": "book_count", "refused": null}],
   "model": "library.Author",
   "relations": [{"kind": "reverse_foreign_key", "name": "books", "target": "library.Book"}],
+  "shared": false,
   "table": "library_author"
 }
 ```
@@ -112,6 +117,30 @@ A name that is not `<app.Model>` or `<app.Model>.<member>` stops with
 `<name>: expected <app.Model> or <app.Model>.<member>`; an unknown model with
 `<label>: no such model (...)`; a method that is not marked with
 `<label>.<name>: not a @shared or @expression member of the model`.
+
+`"shared"` says whether the model adopts `SharedModel` ([shared-model.md](shared-model.md)).
+
+## `interface`
+
+```
+orm_bridge interface [--format {text,json}]
+```
+
+Prints the shared interface ([shared-model.md](shared-model.md)): every call a member of a
+`SharedModel` may make, its kind, how Django writes it and its counterpart in the Rust support
+crate, then the names refused with what to do instead. The text form is the Markdown table of
+[shared-model.md](shared-model.md#the-interface); `--format json` is
+`{"entries": {<kind>: [{"name", "kind", "python", "rust", "note"}, ...]}, "refused": {<name>: <reason>}}`,
+the kinds being `lazy`, `evaluating`, `write`, `instance`, `lookup`, `relation` and `geographic`.
+It needs no database.
+
+```sh
+$ python manage.py orm_bridge interface | head -4
+| Kind | Django | Rust (support crate) | Note |
+| --- | --- | --- | --- |
+| Queryset, lazy | `qs.all()` | `QuerySet::all` |  |
+| Queryset, lazy | `qs.filter(...)` | `QuerySet::filter` | the lookups below, at most one relation deep |
+```
 
 ## `generate`
 

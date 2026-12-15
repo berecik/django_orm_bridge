@@ -988,6 +988,216 @@ that implements `<Model>Shared` writes the native members in its own impl (see
 [generated-crate.md](generated-crate.md#the-interface-of-a-model-its-metadata-and-field-handles)). A native expression whose SQL does not compile is accepted.
 
 ====================================================================================================
+docs/shared-model.md
+====================================================================================================
+
+# SharedModel
+
+`SharedModel` and its `shared` interface: the ORM calls a model's members may make so that they
+mean the same in Python and in Rust, the system checks, and the table of the interface.
+
+A `@shared` member is translated to Rust ([decorators.md](decorators.md)); in Rust it runs on a
+store ([stores.md](stores.md)), whose querysets have Django's interface but not all of it
+([django-interface.md](django-interface.md)). `SharedModel` draws that line in Python: its
+`Model.shared` offers exactly the calls the Rust support crate has, and refuses the rest at once,
+so a member written against it computes in Django what its translation computes in Rust.
+
+```python
+from django.db import models
+from django_orm_bridge import shared
+from django_orm_bridge.models import SharedModel
+
+
+class Shop(SharedModel):
+    name = models.CharField(max_length=64)
+
+
+class Product(SharedModel):
+    shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name="products")
+    price_cents = models.IntegerField(default=0)
+
+    @property
+    @shared
+    def tier(self) -> str:
+        return "premium" if self.price_cents >= 10000 else "standard"
+
+
+Product.shared.filter(price_cents__gt=1).count()     # the same count as Product.objects...
+Product.shared.annotate                               # NotSharedError
+```
+
+## Adopting it
+
+`SharedModel` is an abstract model without fields: changing a model's base from `models.Model` to
+`SharedModel` needs no migration (`makemigrations --check` stays clean). It adds `shared`, a
+descriptor and not a Django manager, so Django's managers do not change: `objects` stays the
+default manager and `_base_manager` stays Django's, on a model that declares no manager as on one
+with a custom `objects`; the admin, `dumpdata` and every other part of Django read through them
+as before. The export marks such a model `"shared": true` in the description (an older
+description, without the key, reads as `false`); `explain --format json` says `"shared"` too.
+
+`Model.shared` holds every row of the model, as the Rust `Model::objects(&store)` does: a custom
+default manager that leaves rows out is not followed (that filter does not exist in Rust).
+
+## `Model.shared`
+
+`Model.shared` and everything it returns lazily is a `SharedQuerySet`: a wrapper around a Django
+queryset, not a subclass, so no other method leaks through. Any name outside the interface
+raises `NotSharedError` with the reason, when there is one:
+
+```text
+QuerySet.annotate is not in the shared interface (django_orm_bridge): use @expression
+```
+
+The same error comes for a lookup outside the table (`title__regex`), a lookup on a field of
+another kind (`price_cents__icontains`: text lookups apply to text fields, as `Op::applies_to`
+says in Rust), a lookup path across more than one relation (`shop__categories__slug`), a relation
+to a model that is not a `SharedModel`, a value that is an expression (`F("x")`, a queryset, any
+other expression: give the value), `None` in an `__in` list, `Q(...) ^ Q(...)`, an index
+(`qs[0]`: use `qs[a:b]` or `first()`), `bool(qs)` (use `exists()`), `values_list` other than
+`values_list(field, flat=True)`, and an ordering by a relation path or `"?"`. An `@expression`
+member is a value of the row: `filter(product_count__gt=0)` and `order_by("product_count")`
+compute it as the export compiles it (a subquery on the row, so other joins do not change it), as
+the Rust `Cond::Member` and `Order::Member` do. Ordering by distance is
+`order_by(Distance("location", point))` (or its `.desc()`), as Django writes it.
+
+`create` on a related queryset (`shop.products`) does not set the key, in Rust and here: pass it.
+
+## The rows: `shared_view`
+
+The rows a `SharedQuerySet` gives are ordinary model instances: Django code keeps working with
+them. `shared_view(instance)` wraps one in the interface: its fields read and write as on the
+instance; `save()`, `delete()` and `refresh_from_db()` work; a forward or one-to-one relation gives
+a view of the related row and a reverse or many-to-many relation a `SharedQuerySet`; anything
+else raises `NotSharedError`. A `@shared` member read on the view runs with the view as `self`,
+so a test can run a member against exactly what Rust has:
+
+```python
+from django_orm_bridge.models import shared_view
+
+view = shared_view(Shop.objects.get(name="Corner"))
+assert view.products.filter(price_cents__gt=300).count() == 1
+```
+
+The limit: the view protects what the member reaches through `self`. A member that imports a
+model and calls `Model.objects` itself, or reaches Django another way, is not seen by the view; the
+system checks below read the source for that, and the translator refuses what it cannot carry.
+
+## The system checks
+
+`manage.py check` (and every `runserver` reload) runs three checks on the generated `@shared`
+members, read from their source, without the database:
+
+| Id | When |
+|---|---|
+| `orm_bridge.E001` | a member of a `SharedModel` cannot be translated; the message is the translator's, with its file and line |
+| `orm_bridge.E002` | a member of a `SharedModel` reaches a model that is not a `SharedModel` (a relation it follows from `self`, a manager it names) |
+| `orm_bridge.W001` | a member that uses the database (a relation, a manager, `self.save()`...) on a model that is not a `SharedModel` |
+
+Members with `rust="native"` are written in Rust by hand and are not checked. Until the
+translator carries ORM calls, a member of a `SharedModel` that follows a relation gets E001 too
+(the translator refuses relations); silence a check with Django's `SILENCED_SYSTEM_CHECKS`.
+
+## The interface
+
+The table is generated from `django_orm_bridge/interface.py`, the only place the list exists in
+Python; `manage.py orm_bridge interface` prints it (`--format json` for tools). Each entry names
+its counterpart in the Rust support crate, which a test checks against the crate's source. (Not
+to be confused with the generated Rust trait `<Model>Like`, "the interface of a model", in
+[generated-crate.md](generated-crate.md#the-interface-of-a-model-its-metadata-and-field-handles).)
+
+<!-- interface: the output of `manage.py orm_bridge interface` -->
+| Kind | Django | Rust (support crate) | Note |
+| --- | --- | --- | --- |
+| Queryset, lazy | `qs.all()` | `QuerySet::all` |  |
+| Queryset, lazy | `qs.filter(...)` | `QuerySet::filter` | the lookups below, at most one relation deep |
+| Queryset, lazy | `qs.exclude(...)` | `QuerySet::exclude` | as filter |
+| Queryset, lazy | `qs.order_by(...)` | `QuerySet::order_by` | own fields, @expression members, Distance(field, point); no relation path, no '?' |
+| Queryset, lazy | `qs.reverse()` | `QuerySet::reverse` |  |
+| Queryset, lazy | `qs.distinct()` | `QuerySet::distinct` | without fields |
+| Queryset, lazy | `qs[a:b]` | `QuerySet::slice` | a slice without a step; not an index |
+| Queryset, lazy | `qs.none()` | `QuerySet::none` |  |
+| Queryset, evaluating | `qs.get(...)` | `QuerySet::get` |  |
+| Queryset, evaluating | `qs.first()` | `QuerySet::first` |  |
+| Queryset, evaluating | `qs.last()` | `QuerySet::last` |  |
+| Queryset, evaluating | `qs.count()` | `QuerySet::count` |  |
+| Queryset, evaluating | `qs.exists()` | `QuerySet::exists` |  |
+| Queryset, evaluating | `list(qs), for row in qs` | `QuerySet::to_vec` |  |
+| Queryset, evaluating | `qs.values_list(field, flat=True)` | `QuerySet::values_list` | one own field, flat=True |
+| Queryset writes | `Model.shared.create(**fields)` | `QuerySet::create` | values, not expressions |
+| Queryset writes | `qs.update(**fields)` | `QuerySet::update` | own fields; values, not F expressions |
+| Queryset writes | `qs.delete()` | `QuerySet::delete` |  |
+| Instance | `instance.save()` | `Store::save` | generated as `model.save(&store)` |
+| Instance | `instance.delete()` | `Store::delete` | generated as `model.delete(&store)` |
+| Instance | `instance.refresh_from_db()` | `Store::get` | generated as `model.refresh_from_db(&store)` |
+| Instance | `self.<member>, other.<member>` | generated | another @shared member of a shared model, as a value: a method of `<Model>Shared` |
+| Instance | `self.<member>; filter(<member>__gt=v), order_by('<member>')` | `Cond::Member` | an @expression member of a shared model, as a value, in a filter and in an ordering |
+| Lookups | `f=v, f__exact=v` | `Op::Exact` | the default lookup |
+| Lookups | `f__iexact=v` | `Op::Iexact` | text |
+| Lookups | `f__contains=v` | `Op::Contains` | text |
+| Lookups | `f__icontains=v` | `Op::Icontains` | text |
+| Lookups | `f__startswith=v` | `Op::Startswith` | text |
+| Lookups | `f__istartswith=v` | `Op::Istartswith` | text |
+| Lookups | `f__endswith=v` | `Op::Endswith` | text |
+| Lookups | `f__iendswith=v` | `Op::Iendswith` | text |
+| Lookups | `f__gt=v` | `Op::Gt` |  |
+| Lookups | `f__gte=v` | `Op::Gte` |  |
+| Lookups | `f__lt=v` | `Op::Lt` |  |
+| Lookups | `f__lte=v` | `Op::Lte` |  |
+| Lookups | `f__in=[...]` | `Op::In` | no None in the list |
+| Lookups | `f__isnull=True` | `Op::Isnull` |  |
+| Lookups | `f__range=(a, b)` | `Op::Range` |  |
+| Lookups | `Q(...) & Q(...)` | `Cond::And` |  |
+| Lookups | `Q(...) \| Q(...)` | `Cond::Or` |  |
+| Lookups | `~Q(...)` | `Cond::Not` |  |
+| Relations | `self.<foreign key>` | `RelationKind::ForeignKey` | the related row |
+| Relations | `self.<one-to-one field>` | `RelationKind::OneToOne` | the related row |
+| Relations | `self.<related name>.<queryset method>` | `RelationKind::Reverse` | a queryset |
+| Relations | `self.<related name>` | `RelationKind::ReverseOneToOne` | the related row |
+| Relations | `self.<many-to-many field>.<queryset method>` | `RelationKind::ManyToMany` | a queryset |
+| Relations | `filter(<relation>__<field>__<lookup>=v)` | `Cond::Via` | one relation deep |
+| Geographic | `f__dwithin=(point, D(m=...))` | `Op::Dwithin` |  |
+| Geographic | `f__distance_lte=(point, D(m=...))` | `Op::DistanceLte` |  |
+| Geographic | `order_by(Distance('f', point))` | `Order::Distance` | ordering by the distance to a point |
+
+| Refused | Instead |
+| --- | --- |
+| `F` | F expressions are not shared; give the value |
+| `RawSQL` | raw SQL is not shared |
+| `add` | related managers are read through a queryset; create or save the row instead |
+| `aggregate` | use @expression |
+| `alias` | use @expression |
+| `annotate` | use @expression |
+| `atomic` | transactions are not in the shared interface |
+| `bulk_create` | use create() for each row |
+| `bulk_update` | use save() or update() |
+| `clear` | related managers are read through a queryset; delete or save the rows instead |
+| `dates` | use values_list(field, flat=True) |
+| `datetimes` | use values_list(field, flat=True) |
+| `defer` | rows are read whole |
+| `difference` | combined querysets are not shared; use Q objects |
+| `earliest` | use order_by(...).first() |
+| `extra` | raw SQL is not shared |
+| `get_or_create` | use get() and create() |
+| `in_bulk` | use filter(pk__in=...) |
+| `intersection` | combined querysets are not shared; use Q objects |
+| `iterator` | iterate the queryset |
+| `latest` | use order_by(...).last() |
+| `only` | rows are read whole |
+| `prefetch_related` | a store reads related rows when they are asked for; follow the relation |
+| `raw` | raw SQL is not shared |
+| `remove` | related managers are read through a queryset; delete or save the row instead |
+| `select_for_update` | transactions are not in the shared interface |
+| `select_related` | a store reads related rows when they are asked for; follow the relation |
+| `set` | related managers are read through a queryset; create, save or delete the rows instead |
+| `signals` | signals are not sent by the stores |
+| `union` | combined querysets are not shared; use Q objects |
+| `update_or_create` | use get() and save(), or create() |
+| `using` | the store decides the database |
+| `values` | use values_list(field, flat=True) |
+<!-- /interface -->
+
+====================================================================================================
 docs/queries.md
 ====================================================================================================
 
@@ -1817,15 +2027,15 @@ docs/commands.md
 
 # Commands
 
-The management command `orm_bridge` and its four actions, `export`, `generate`, `parity` and
-`explain`: every option, the exit status, and the output of each, taken from real runs.
+The management command `orm_bridge` and its actions, `export`, `generate`, `parity`, `explain` and
+`interface`: every option, the exit status, and the output of each, taken from real runs.
 
 **The database must be PostgreSQL** (with PostGIS when the models use geometry fields). Every
-action refuses another vendor before it does anything, with
+action but `interface` refuses another vendor before it does anything, with
 `django_orm_bridge needs a PostgreSQL database (the connection '<alias>' is <vendor>)`.
 
-Add `"django_orm_bridge"` to `INSTALLED_APPS`. The management command `orm_bridge` has four
-actions; each takes `--database` (default `default`), the connection used to compile
+Add `"django_orm_bridge"` to `INSTALLED_APPS`. The management command `orm_bridge` has five
+actions; the first four take `--database` (default `default`), the connection used to compile
 `@expression` members and, for `parity`, the rows read. They need a database Django migrated;
 use a local or throw-away one. `python manage.py orm_bridge --version` prints the package's
 version (also `django_orm_bridge.__version__`).
@@ -1846,6 +2056,10 @@ python manage.py orm_bridge parity --out parity.json --rows rows.json
 # what the tool makes of a model or a member, without generating a crate (exit 1 on a refusal)
 python manage.py orm_bridge explain shop.Product.tier
 python manage.py orm_bridge explain shop.Product --format json
+
+# the shared interface: what a member of a SharedModel may call (needs no database)
+python manage.py orm_bridge interface
+python manage.py orm_bridge interface --format json
 ```
 
 `python manage.py orm_bridge <action> --help` lists the options of an action. The outputs below
@@ -1921,6 +2135,7 @@ A model as JSON (`explain library.Author --format json`, abridged to one field):
   "members": [{"kind": "expression", "name": "book_count", "refused": null}],
   "model": "library.Author",
   "relations": [{"kind": "reverse_foreign_key", "name": "books", "target": "library.Book"}],
+  "shared": false,
   "table": "library_author"
 }
 ```
@@ -1929,6 +2144,30 @@ A name that is not `<app.Model>` or `<app.Model>.<member>` stops with
 `<name>: expected <app.Model> or <app.Model>.<member>`; an unknown model with
 `<label>: no such model (...)`; a method that is not marked with
 `<label>.<name>: not a @shared or @expression member of the model`.
+
+`"shared"` says whether the model adopts `SharedModel` ([shared-model.md](shared-model.md)).
+
+## `interface`
+
+```
+orm_bridge interface [--format {text,json}]
+```
+
+Prints the shared interface ([shared-model.md](shared-model.md)): every call a member of a
+`SharedModel` may make, its kind, how Django writes it and its counterpart in the Rust support
+crate, then the names refused with what to do instead. The text form is the Markdown table of
+[shared-model.md](shared-model.md#the-interface); `--format json` is
+`{"entries": {<kind>: [{"name", "kind", "python", "rust", "note"}, ...]}, "refused": {<name>: <reason>}}`,
+the kinds being `lazy`, `evaluating`, `write`, `instance`, `lookup`, `relation` and `geographic`.
+It needs no database.
+
+```sh
+$ python manage.py orm_bridge interface | head -4
+| Kind | Django | Rust (support crate) | Note |
+| --- | --- | --- | --- |
+| Queryset, lazy | `qs.all()` | `QuerySet::all` |  |
+| Queryset, lazy | `qs.filter(...)` | `QuerySet::filter` | the lookups below, at most one relation deep |
+```
 
 ## `generate`
 

@@ -19,6 +19,7 @@ from django.db.models import Count
 from django.db.models.functions import Lower
 
 from django_orm_bridge import expression, shared
+from django_orm_bridge.models import SharedModel
 
 
 class Base(models.Model):
@@ -66,7 +67,7 @@ class AccountProxy(Account):
         proxy = True
 
 
-class Token(models.Model):
+class Token(SharedModel):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
     code = models.CharField(max_length=8, unique=True)
     order = models.IntegerField(db_column="Order By", default=0)
@@ -79,7 +80,7 @@ class Token(models.Model):
         return f"{self.match}-{self.order}"
 
 
-class Profile(models.Model):
+class Profile(SharedModel):
     """A one-to-one primary key."""
     token = models.OneToOneField(Token, primary_key=True, on_delete=models.CASCADE)
     bio = models.TextField(default="")
@@ -98,7 +99,7 @@ class Named(models.Manager):
         return super().get_queryset().exclude(name="")
 
 
-class Club(models.Model):
+class Club(SharedModel):
     name = models.CharField(max_length=32)
 
     objects = Named()
@@ -125,7 +126,7 @@ class Defaults(models.Model):
     spot = PointField(default=Point(1.5, -2.25, srid=4326))
 
 
-class Place(models.Model):
+class Place(SharedModel):
     title = models.CharField(max_length=1024)
     location = PointField(geography=True, default=Point(0.0, 0.0))
     type = models.CharField(max_length=128, null=True, blank=True, db_index=True)

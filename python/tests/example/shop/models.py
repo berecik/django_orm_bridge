@@ -6,14 +6,15 @@ from django.db import models
 from django.db.models import Count, Max, Q
 
 from django_orm_bridge import expression, shared
+from django_orm_bridge.models import SharedModel
 
 
-class Category(models.Model):
+class Category(SharedModel):
     slug = models.CharField(primary_key=True, max_length=32)
     parent = models.ForeignKey("self", null=True, on_delete=models.SET_NULL, related_name="children")
 
 
-class Shop(models.Model):
+class Shop(SharedModel):
     name = models.CharField(max_length=64, default='The "Corner" \\ Café')
     type = models.CharField(max_length=16, null=True)
     location = gis.PointField(srid=4326)
@@ -59,7 +60,7 @@ class Shop(models.Model):
     def top_price(self) -> int | None: ...
 
 
-class Product(models.Model):
+class Product(SharedModel):
     shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name="products")
     title = models.CharField(max_length=64)
     price_cents = models.IntegerField(default=0)

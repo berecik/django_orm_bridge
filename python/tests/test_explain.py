@@ -65,7 +65,7 @@ def test_the_json_form(capsys):
     assert (found["kind"], found["rust"], found["refused"]) == ("expression", None, None)
     out, _ = explain(capsys, "shop.Shop", "--format", "json")
     found = json.loads(out)
-    assert sorted(found) == ["exported", "fields", "members", "model", "relations", "table"]
+    assert sorted(found) == ["exported", "fields", "members", "model", "relations", "shared", "table"]
     assert {"name": "categories", "kind": "many_to_many", "target": "shop.Category"} in found["relations"]
     assert {"name": "products", "kind": "reverse_foreign_key", "target": "shop.Product"} in found["relations"]
     assert {"name": "top_price", "kind": "expression", "refused": None} in found["members"]
@@ -165,3 +165,10 @@ def test_kind_names_are_those_of_the_support_crate(capsys):
     assert kinds == {"id": "int64", "name": "text", "type": "text", "location": "geometry(4326)",
                      "opened": "datetime", "changed": "datetime", "meta": "json", "last_ip": "ip", "logo": "file",
                      "logo_url": "text", "owner_id": "int32"}
+
+
+def test_a_model_says_it_is_a_shared_model(capsys):
+    out, _ = explain(capsys, "shop.Product", "--format", "json")
+    assert json.loads(out)["shared"] is True
+    out, _ = explain(capsys, "auth.User", "--format", "json")
+    assert json.loads(out)["shared"] is False

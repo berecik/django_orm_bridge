@@ -17,6 +17,7 @@ from django.db.models.fields import NOT_PROVIDED
 
 from .decorators import members_of
 from .fields import class_path
+from .models import is_shared_model
 from .translate import TranslationError, returns_of, translate
 
 # The version of the description's shape; a generator refuses a description of another one.
@@ -71,10 +72,24 @@ def _entries(config, key) -> set:
     return entries
 
 
+# The keys of the `ORM_BRIDGE` setting; another one stops, so a misspelt key is not ignored.
+SETTING_KEYS = ("INCLUDE", "EXCLUDE", "EXCLUDE_FIELDS", "SECRET_FIELDS", "NOT_SECRET_FIELDS", "TYPES", "SAMPLES",
+                "SMOKE_SKIP")
+
+
+def config() -> dict:
+    """The `ORM_BRIDGE` setting, its keys checked."""
+    found = getattr(settings, "ORM_BRIDGE", {})
+    for key in found:
+        if key not in SETTING_KEYS:
+            raise ExportError(f"ORM_BRIDGE has the key {key!r}, which is not one of: {', '.join(SETTING_KEYS)}")
+    return found
+
+
 def _exported_models() -> list:
-    config = getattr(settings, "ORM_BRIDGE", {})
-    include = _entries(config, "INCLUDE")
-    exclude = _entries(config, "EXCLUDE")
+    config_ = config()
+    include = _entries(config_, "INCLUDE")
+    exclude = _entries(config_, "EXCLUDE")
     found = [
         m
         for m in apps.get_models(include_auto_created=True)
@@ -295,6 +310,8 @@ def _model(model, connection, labels, migrated) -> dict:
     return {
         "app": meta.app_label,
         "name": meta.object_name,
+        # adopts django_orm_bridge.models.SharedModel; a description without the key: False
+        "shared": is_shared_model(model),
         "table": meta.db_table,
         "managed": meta.managed,
         "pk": meta.pk.attname,
