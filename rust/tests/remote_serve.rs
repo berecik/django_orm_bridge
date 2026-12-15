@@ -26,6 +26,9 @@ use serde_json::json;
 
 const SCHEMA: &str = "library-schema";
 
+static LIBRARY: std::sync::LazyLock<Vec<&'static ModelMeta>> =
+    std::sync::LazyLock::new(|| library::REGISTRY.iter().collect());
+
 /// The library's models, as a generated crate's `Models`.
 struct Library;
 
@@ -50,6 +53,10 @@ impl Dispatch for Library {
 
     fn model(&self, label: &str) -> Option<&'static ModelMeta> {
         library::REGISTRY.iter().find(|m| m.label == label)
+    }
+
+    fn models(&self) -> &'static [&'static ModelMeta] {
+        &LIBRARY
     }
 }
 

@@ -207,8 +207,23 @@ async fn the_policy_on_the_database() {
     // M4 of the review: a write is a JSON object, through the generated crate's dispatcher
     let array = django_models::remote::dispatch(&store, Op::Insert { model: "shop.Product".into(), new: json!([mine, "x", 1, null]) }).await;
     assert!(matches!(array, Err(StoreError::Refused(_))), "{array:?}");
+
+    // a delete cascades only within the caller's rules (the shop's products: CASCADE)
+    let products_of = |id: i64| Query::<product::Model>::all().filter(product::fields::SHOP_ID.exact(id)).unwrap();
+    let held = store.count(products_of(theirs)).await.unwrap();
+    assert!(held > 0);
+    let shops = || Policy::<()>::deny_all().read::<shop::Model, _>(|_| Some(Q::all())).delete::<shop::Model, _>(|_| Some(Q::all()));
+    let deleted = through(&store, &shops(), (), async |r| r.delete::<shop::Model>(theirs).await).await;
+    assert_eq!(deleted, Err(StoreError::Refused("shop.Shop: not allowed".into())));
+    assert!(store.get::<shop::Model>(theirs).await.unwrap().is_some());
+    assert_eq!(store.count(products_of(theirs)).await.unwrap(), held);
+    let with_products = shops().delete::<product::Model, _>(|_| Some(Q::all()));
+    let deleted = through(&store, &with_products, (), async |r| r.delete::<shop::Model>(theirs).await).await.unwrap();
+    // the answer counts the models the caller may read: not the products, not the links
+    assert_eq!(deleted, django_orm_bridge::Deleted::from_counts([("shop.Shop".to_owned(), 1)]));
+    assert_eq!(store.count(products_of(theirs)).await.unwrap(), 0);
     store.rollback().await.unwrap();
-    println!("remote policy: the via oracle, a moved row on both stores, an unnamed member");
+    println!("remote policy: the via oracle, a moved row on both stores, an unnamed member, a cascade");
 }
 
 #[tokio::test(flavor = "multi_thread")]

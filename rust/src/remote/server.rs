@@ -9,7 +9,7 @@ use std::task::Poll;
 use serde_json::Value;
 
 use super::dispatch::{BoxFuture, Dispatch, ModelVisitor, read, write_part};
-use super::policy::{Planned, Policy, ReadAnswer, not_allowed};
+use super::policy::{Cascade, Planned, Policy, ReadAnswer, not_allowed};
 use super::protocol::{Answer, Closing, Hello, PROTOCOL, Request, Response, Welcome, WireError};
 use super::transport::{Transport, TransportError};
 use crate::model::BridgeModel;
@@ -292,7 +292,14 @@ async fn answer<S: Store, D: Dispatch, C>(
     let result = async {
         let planned = policy.apply(ctx, op)?;
         let model = planned.model();
-        match models.visit(model, Execute { store, planned }) {
+        match models.visit(
+            model,
+            Execute {
+                store,
+                models,
+                planned,
+            },
+        ) {
             Ok(done) => done.await,
             Err(_) => Err(not_allowed(model)),
         }
@@ -301,16 +308,17 @@ async fn answer<S: Store, D: Dispatch, C>(
     response(id, result)
 }
 
-struct Execute<'a, S> {
+struct Execute<'a, S, D> {
     store: &'a S,
+    models: &'a D,
     planned: Planned,
 }
 
-impl<'a, S: Store> ModelVisitor for Execute<'a, S> {
+impl<'a, S: Store, D: Dispatch> ModelVisitor for Execute<'a, S, D> {
     type Output = BoxFuture<'a, Result<Answer, StoreError>>;
 
     fn visit<M: BridgeModel>(self) -> Self::Output {
-        Box::pin(execute::<M, S>(self.store, self.planned))
+        Box::pin(execute::<M, S, D>(self.store, self.models, self.planned))
     }
 }
 
@@ -366,8 +374,9 @@ fn row_of<M: BridgeModel>(row: &M) -> Result<Value, StoreError> {
     serde_json::to_value(row).map_err(|e| json_error(M::LABEL, &e))
 }
 
-async fn execute<M: BridgeModel, S: Store>(
+async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
     store: &S,
+    models: &D,
     planned: Planned,
 ) -> Result<Answer, StoreError> {
     match planned {
@@ -423,11 +432,17 @@ async fn execute<M: BridgeModel, S: Store>(
             let stored = store.atomic(unit).await?;
             Ok(Answer::Row(Some(row_of(&stored)?)))
         }
-        Planned::Delete { pk, rule, .. } => {
+        Planned::Delete {
+            pk, rule, cascade, ..
+        } => {
             let pk = read::<M, M::Pk>("the key", pk)?;
-            Ok(Answer::Deleted(
-                store.atomic(DeleteUnit::<M> { pk, rule }).await?,
-            ))
+            let unit = DeleteUnit::<M, D> {
+                pk,
+                rule,
+                cascade,
+                models,
+            };
+            Ok(Answer::Deleted(store.atomic(unit).await?))
         }
         Planned::UpdateWhere {
             query,
@@ -449,11 +464,14 @@ async fn execute<M: BridgeModel, S: Store>(
             };
             Ok(Answer::Count(store.atomic(unit).await?))
         }
-        Planned::DeleteWhere { query, .. } => {
+        Planned::DeleteWhere { query, cascade, .. } => {
             let query = typed::<M>(query)?;
-            Ok(Answer::Deleted(
-                store.atomic(DeleteWhereUnit::<M> { query }).await?,
-            ))
+            let unit = DeleteWhereUnit::<M, D> {
+                query,
+                cascade,
+                models,
+            };
+            Ok(Answer::Deleted(store.atomic(unit).await?))
         }
         Planned::ExpressionValues {
             name,
@@ -594,12 +612,14 @@ impl<M: BridgeModel> AtomicUnit for SaveUnit<M> {
     }
 }
 
-struct DeleteUnit<M: BridgeModel> {
+struct DeleteUnit<'a, M: BridgeModel, D> {
     pk: M::Pk,
     rule: Cond,
+    cascade: Cascade,
+    models: &'a D,
 }
 
-impl<M: BridgeModel> AtomicUnit for DeleteUnit<M> {
+impl<M: BridgeModel, D: Dispatch> AtomicUnit for DeleteUnit<'_, M, D> {
     type Output = Deleted;
 
     async fn run<S: Store>(self, store: &S) -> Result<Deleted, StoreError> {
@@ -607,8 +627,186 @@ impl<M: BridgeModel> AtomicUnit for DeleteUnit<M> {
         if !holds::<M, S>(store, &self.pk, &self.rule).await? {
             return Ok(Deleted::default());
         }
-        store.delete::<M>(self.pk).await
+        let key = key_of::<M>(&self.pk)?;
+        within_cascade(store, self.models, &self.cascade, M::LABEL, vec![key]).await?;
+        let deleted = store.delete::<M>(self.pk).await?;
+        Ok(readable(deleted, &self.cascade))
     }
+}
+
+/// What a delete removed, counting only the models the caller may read.
+fn readable(deleted: Deleted, cascade: &Cascade) -> Deleted {
+    Deleted::from_counts(
+        deleted
+            .by_model
+            .into_iter()
+            .filter(|(label, _)| cascade.readable(label)),
+    )
+}
+
+/// Checks, before a delete of the rows `keys` of `root`, every row its `on_delete` rules reach,
+/// recursively, as the registry describes them (the metadata both stores delete by: `MemoryStore`'s
+/// collector reads the same `RelationMeta::on_delete`, `SeaOrmStore`'s generated collector was
+/// generated from the same description): a row deleted by CASCADE within its model's delete rule,
+/// a row whose key is set to NULL or its default within its model's update rule, the field not
+/// fixed. The link rows of a many-to-many follow the rows they link. Any row outside: the whole
+/// request is refused with the standard text, never naming the dependent rows. PROTECT and
+/// RESTRICT are the store's, as for any delete.
+async fn within_cascade<S: Store, D: Dispatch>(
+    store: &S,
+    models: &D,
+    cascade: &Cascade,
+    root: &'static str,
+    keys: Vec<Value>,
+) -> Result<(), StoreError> {
+    use crate::model::{OnDelete, RelationKind};
+
+    let refused = || not_allowed(root);
+    let through: std::collections::HashSet<&str> = models
+        .models()
+        .iter()
+        .flat_map(|m| {
+            m.relations
+                .iter()
+                .filter_map(|r| r.through.map(|t| t.label))
+        })
+        .collect();
+    let mut seen: std::collections::HashSet<(&'static str, String)> = Default::default();
+    let mut reached = 0usize;
+    let mut work = vec![(root, keys)];
+    while let Some((label, keys)) = work.pop() {
+        let keys: Vec<Value> = keys
+            .into_iter()
+            .filter(|k| seen.insert((label, k.to_string())))
+            .collect();
+        if keys.is_empty() {
+            continue;
+        }
+        let pk = models.model(label).ok_or_else(refused)?.pk;
+        for meta in models.models() {
+            for rel in meta.relations {
+                if rel.target != label
+                    || !matches!(rel.kind, RelationKind::ForeignKey | RelationKind::OneToOne)
+                {
+                    continue;
+                }
+                let deletes = match rel.on_delete {
+                    OnDelete::Cascade => true,
+                    OnDelete::SetNull | OnDelete::SetDefault(_) => false,
+                    _ => continue,
+                };
+                // the rows of `meta` pointing to the rows `keys`
+                let pointing = Cond::Via {
+                    relation: rel.name.to_owned(),
+                    cond: Box::new(Cond::Lookup {
+                        field: pk.to_owned(),
+                        op: Lookup::In,
+                        value: Value::Array(keys.clone()),
+                    }),
+                };
+                let found = visited(
+                    models,
+                    meta.label,
+                    Keys {
+                        store,
+                        filter: pointing,
+                    },
+                )
+                .ok_or_else(refused)?
+                .await?;
+                if found.is_empty() {
+                    continue;
+                }
+                reached += found.len();
+                if reached > crate::query::MAX_IN {
+                    return Err(refused());
+                }
+                let rule = if deletes {
+                    if through.contains(meta.label) {
+                        // the link rows of a many-to-many follow the rows they link
+                        work.push((meta.label, found));
+                        continue;
+                    }
+                    cascade.delete(meta.label)
+                } else {
+                    if cascade.fixed(meta.label, rel.field) {
+                        return Err(refused());
+                    }
+                    cascade.update(meta.label)
+                };
+                let Some(rule) = rule else {
+                    return Err(refused());
+                };
+                let these = Cond::Lookup {
+                    field: meta.pk.to_owned(),
+                    op: Lookup::In,
+                    value: Value::Array(found.clone()),
+                };
+                let within = Cond::And(vec![rule.clone(), these]);
+                let n = visited(
+                    models,
+                    meta.label,
+                    Count {
+                        store,
+                        filter: within,
+                    },
+                )
+                .ok_or_else(refused)?
+                .await?;
+                if n != found.len() as u64 {
+                    return Err(refused());
+                }
+                if deletes {
+                    work.push((meta.label, found));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The visit of a model by label; None when the dispatcher does not know it.
+fn visited<D: Dispatch, V: ModelVisitor>(models: &D, label: &str, visitor: V) -> Option<V::Output> {
+    models.visit(label, visitor).ok()
+}
+
+/// The keys of the rows of a model meeting `filter`.
+struct Keys<'a, S> {
+    store: &'a S,
+    filter: Cond,
+}
+
+impl<'a, S: Store> ModelVisitor for Keys<'a, S> {
+    type Output = BoxFuture<'a, Result<Vec<Value>, StoreError>>;
+
+    fn visit<M: BridgeModel>(self) -> Self::Output {
+        Box::pin(async move {
+            let rows = self.store.list(unordered::<M>(self.filter)?).await?;
+            rows.iter().map(|r| key_of::<M>(&r.pk())).collect()
+        })
+    }
+}
+
+/// How many rows of a model meet `filter`.
+struct Count<'a, S> {
+    store: &'a S,
+    filter: Cond,
+}
+
+impl<'a, S: Store> ModelVisitor for Count<'a, S> {
+    type Output = BoxFuture<'a, Result<u64, StoreError>>;
+
+    fn visit<M: BridgeModel>(self) -> Self::Output {
+        Box::pin(async move { self.store.count(unordered::<M>(self.filter)?).await })
+    }
+}
+
+fn unordered<M: BridgeModel>(filter: Cond) -> Result<Query<M>, StoreError> {
+    typed(RawQuery {
+        filter: Some(filter),
+        default_ordering: false,
+        ..RawQuery::default()
+    })
 }
 
 struct UpdateWhereUnit<M: BridgeModel> {
@@ -655,15 +853,35 @@ impl<M: BridgeModel> AtomicUnit for UpdateWhereUnit<M> {
     }
 }
 
-struct DeleteWhereUnit<M: BridgeModel> {
+struct DeleteWhereUnit<'a, M: BridgeModel, D> {
     query: Query<M>,
+    cascade: Cascade,
+    models: &'a D,
 }
 
-impl<M: BridgeModel> AtomicUnit for DeleteWhereUnit<M> {
+impl<M: BridgeModel, D: Dispatch> AtomicUnit for DeleteWhereUnit<'_, M, D> {
     type Output = Deleted;
 
     async fn run<S: Store>(self, store: &S) -> Result<Deleted, StoreError> {
-        store.delete_where(self.query).await
+        if !self.query.raw().is_sliced() {
+            let limit = crate::query::MAX_IN as u64;
+            let rows: Vec<M> = store
+                .list(Query::from_raw(
+                    self.query.clone().into_raw().slice(0, Some(limit + 1)),
+                ))
+                .await?;
+            if rows.len() as u64 > limit {
+                return Err(not_allowed(M::LABEL));
+            }
+            let keys = rows
+                .iter()
+                .map(|r| key_of::<M>(&r.pk()))
+                .collect::<Result<Vec<_>, _>>()?;
+            within_cascade(store, self.models, &self.cascade, M::LABEL, keys).await?;
+        }
+        // a sliced query: the store refuses it, with Django's message
+        let deleted = store.delete_where(self.query).await?;
+        Ok(readable(deleted, &self.cascade))
     }
 }
 
@@ -691,5 +909,8 @@ impl Dispatch for NoModels {
     }
     fn model(&self, _: &str) -> Option<&'static crate::ModelMeta> {
         None
+    }
+    fn models(&self) -> &'static [&'static crate::ModelMeta] {
+        &[]
     }
 }

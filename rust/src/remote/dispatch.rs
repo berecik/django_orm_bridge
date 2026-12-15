@@ -51,6 +51,10 @@ pub trait Dispatch: MaybeSend + MaybeSync {
 
     /// The metadata of the model labelled `label`, if the crate has it.
     fn model(&self, label: &str) -> Option<&'static ModelMeta>;
+
+    /// The metadata of every model (a generated crate's `remote::models()`): what a delete can
+    /// cascade into is read from it.
+    fn models(&self) -> &'static [&'static ModelMeta];
 }
 
 /// Code generic over a model, run for the model a label names ([`Dispatch::visit`]): how a server

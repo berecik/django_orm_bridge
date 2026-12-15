@@ -32,8 +32,14 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
   concurrently (32 at once, then back-pressure), writes in one atomic unit checked on the stored
   rows and undone on refusal, a row outside the narrowing answered as a missing one, an answer
   over `max_rows` refused, a message over 1 MiB closing the connection with the reason
-  (`{"closing": ...}`, which `RemoteStore` reports). `Policy::allow_all` (tests, trusted callers).
-  `Dispatch` is now implemented by `visit` (a `ModelVisitor` gets the model's type);
+  (`{"closing": ...}`, which `RemoteStore` reports). A delete (and `delete_where`) checks, in the
+  same atomic unit and before it deletes, every row its `on_delete` rules reach (CASCADE: within
+  that model's delete rule; SET_NULL/SET_DEFAULT: its update rule, the field not fixed; the link
+  rows of a many-to-many follow): one row outside refuses the whole request with the standard
+  text; the answer counts only the models the caller may read. `Policy::allow_all` (tests, trusted
+  callers).
+  `Dispatch` is now implemented by `visit` (a `ModelVisitor` gets the model's type) and lists
+  `models()`;
   `Transport::close` (default: nothing). Features `remote-tokio` (`remote::tokio::{connect,
   accept}`, tokio-tungstenite) and `remote-web` (`remote::web::connect`, the browser's
   WebSocket, on wasm32).

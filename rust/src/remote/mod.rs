@@ -30,5 +30,5 @@ pub mod web;
 
 pub use client::{DEFAULT_TIMEOUT, Driver, RemoteStore};
 pub use dispatch::{BoxFuture, Dispatch, ModelVisitor, dispatch_model, not_dispatched};
-pub use policy::{Planned, Policy, ReadAnswer};
+pub use policy::{Cascade, Planned, Policy, ReadAnswer};
 pub use server::{Limits, ServeError, serve};

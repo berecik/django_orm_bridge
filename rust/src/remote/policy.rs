@@ -171,7 +171,8 @@ pub enum Planned {
         /// The server's values of the fields set on insert (for the insert).
         on_insert: Vec<(&'static str, Value)>,
     },
-    /// A delete of the row `pk`, if it satisfies `rule` (else answered as missing: nothing deleted).
+    /// A delete of the row `pk`, if it satisfies `rule` (else answered as missing: nothing deleted),
+    /// and what it cascades into within `cascade`.
     Delete {
         /// The model's label.
         model: &'static str,
@@ -179,6 +180,8 @@ pub enum Planned {
         pk: Value,
         /// The delete rule's condition.
         rule: Cond,
+        /// The caller's rules on the models a delete can reach.
+        cascade: Cascade,
     },
     /// `update_where` on `query` (narrowed by the update rule); every row changed must satisfy
     /// `rule` after. At most `max` rows (more is refused, nothing changed).
@@ -194,12 +197,15 @@ pub enum Planned {
         /// [`Policy::max_rows`].
         max: u64,
     },
-    /// `delete_where` on `query`, narrowed by the delete rule.
+    /// `delete_where` on `query`, narrowed by the delete rule, and what it cascades into within
+    /// `cascade`.
     DeleteWhere {
         /// The model's label.
         model: &'static str,
         /// The query, narrowed.
         query: RawQuery,
+        /// The caller's rules on the models a delete can reach.
+        cascade: Cascade,
     },
     /// The values of a named `@expression` member, for the rows of `pks` within `read`.
     ExpressionValues {
@@ -212,6 +218,47 @@ pub enum Planned {
         /// The read rule's condition.
         read: Cond,
     },
+}
+
+/// The caller's rules on every model a delete can reach through `on_delete`: a row deleted by
+/// CASCADE must be within its model's delete rule, a row whose key is set to NULL or its default
+/// within its model's update rule (that field not fixed); the answer counts only the models the
+/// caller may read.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Cascade {
+    models: HashMap<&'static str, CascadeRules>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct CascadeRules {
+    delete: Option<Cond>,
+    update: Option<Cond>,
+    fixed: Vec<&'static str>,
+    read: bool,
+}
+
+impl Cascade {
+    /// The caller's delete rule on `label`.
+    pub fn delete(&self, label: &str) -> Option<&Cond> {
+        self.models.get(label).and_then(|r| r.delete.as_ref())
+    }
+
+    /// The caller's update rule on `label`.
+    pub fn update(&self, label: &str) -> Option<&Cond> {
+        self.models.get(label).and_then(|r| r.update.as_ref())
+    }
+
+    /// Whether the field of `label` is one a request may not set (read-only, set on insert).
+    pub fn fixed(&self, label: &str, field: &str) -> bool {
+        self.models
+            .get(label)
+            .is_some_and(|r| r.fixed.contains(&field))
+    }
+
+    /// Whether the caller may read `label`.
+    pub fn readable(&self, label: &str) -> bool {
+        self.models.get(label).is_some_and(|r| r.read)
+    }
 }
 
 /// What a [`Planned::Read`] answers.
@@ -398,6 +445,31 @@ impl<C> Policy<C> {
     /// The most rows a `list` answers.
     pub fn row_limit(&self) -> u64 {
         self.max_rows
+    }
+
+    /// The caller's rules on every model the policy names, for what a delete cascades into.
+    fn cascade(&self, ctx: &C) -> Cascade {
+        let models = self
+            .models
+            .iter()
+            .map(|(label, rules)| {
+                let rule = |r: &Option<Rule<C>>| r.as_ref().and_then(|r| r(ctx));
+                let fixed = rules
+                    .readonly
+                    .iter()
+                    .copied()
+                    .chain(rules.on_insert.iter().map(|(name, _)| *name))
+                    .collect();
+                let found = CascadeRules {
+                    delete: rule(&rules.delete),
+                    update: rule(&rules.update),
+                    fixed,
+                    read: rule(&rules.read).is_some(),
+                };
+                (*label, found)
+            })
+            .collect();
+        Cascade { models }
     }
 
     fn model(&self, label: &str) -> Result<&Rules<C>, StoreError> {
@@ -634,6 +706,7 @@ impl<C> Policy<C> {
                 model,
                 pk,
                 rule: self.rule(rules, &rules.delete, ctx)?,
+                cascade: self.cascade(ctx),
             },
             Op::UpdateWhere { query, changes, .. } => {
                 let rule = self.rule(rules, &rules.update, ctx)?;
@@ -651,6 +724,7 @@ impl<C> Policy<C> {
                 Planned::DeleteWhere {
                     model,
                     query: self.narrow(rules, ctx, query, rule)?,
+                    cascade: self.cascade(ctx),
                 }
             }
             Op::ExpressionValues { name, pks, .. } => {

@@ -707,6 +707,10 @@ impl Dispatch for Models {
     fn model(&self, label: &str) -> Option<&'static ModelMeta> {
         MODELS.iter().copied().find(|m| m.label == label)
     }
+
+    fn models(&self) -> &'static [&'static ModelMeta] {
+        MODELS
+    }
 }
 
 /// A server generic over the dispatcher, its future spawned on a multi-threaded runtime.
