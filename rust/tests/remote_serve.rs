@@ -1053,3 +1053,84 @@ async fn a_write_answer_shows_only_what_the_caller_may_read() {
         Deleted::from_counts([("library.Book".into(), 1)])
     );
 }
+
+/// A store whose unit is followed, once it has committed, by another caller's write: the row the
+/// unit wrote moved into the reader's narrowing.
+struct MovedAfter {
+    inner: Arc<MemoryStore>,
+}
+
+impl Store for MovedAfter {
+    async fn get<M: BridgeModel>(&self, pk: M::Pk) -> Result<Option<M>, StoreError> {
+        self.inner.get(pk).await
+    }
+    async fn list<M: BridgeModel>(&self, query: Query<M>) -> Result<Vec<M>, StoreError> {
+        self.inner.list(query).await
+    }
+    async fn count<M: BridgeModel>(&self, query: Query<M>) -> Result<u64, StoreError> {
+        self.inner.count(query).await
+    }
+    async fn insert<M: BridgeModel>(&self, new: M::New) -> Result<M, StoreError> {
+        self.inner.insert(new).await
+    }
+    async fn update<M: BridgeModel>(
+        &self,
+        pk: M::Pk,
+        changes: M::Changes,
+    ) -> Result<M, StoreError> {
+        self.inner.update(pk, changes).await
+    }
+    async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
+        self.inner.save(row).await
+    }
+    async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<Deleted, StoreError> {
+        self.inner.delete::<M>(pk).await
+    }
+    async fn expression_values<M: BridgeModel>(
+        &self,
+        name: &str,
+        pks: Vec<M::Pk>,
+    ) -> Result<Vec<(M::Pk, Value)>, StoreError> {
+        self.inner.expression_values::<M>(name, pks).await
+    }
+    async fn update_where<M: BridgeModel>(
+        &self,
+        query: Query<M>,
+        changes: M::Changes,
+    ) -> Result<u64, StoreError> {
+        self.inner.update_where(query, changes).await
+    }
+    async fn delete_where<M: BridgeModel>(&self, query: Query<M>) -> Result<Deleted, StoreError> {
+        self.inner.delete_where(query).await
+    }
+    async fn atomic<U: AtomicUnit>(&self, unit: U) -> Result<U::Output, StoreError> {
+        let done = self.inner.atomic(unit).await;
+        // another caller, right after the commit
+        self.inner
+            .update::<Book>(3, row(json!({"author_id": 1})))
+            .await
+            .unwrap();
+        done
+    }
+}
+
+/// The read rule is checked in the write's own unit, on the row it wrote: a row moved into the
+/// reader's narrowing after the commit does not make the answer show what was written outside it.
+#[tokio::test]
+async fn the_answer_of_a_write_is_the_row_checked_in_its_unit() {
+    let memory = Arc::new(library::store());
+    let store = Arc::new(MovedAfter {
+        inner: memory.clone(),
+    });
+    let policy = Policy::deny_all()
+        .read::<Book, _>(|r: &Reader| Some(book::AUTHOR_ID.exact(r.author)))
+        .update::<Book, _>(|_| Some(Q::all()));
+    let (remote, _server) = client(store, policy, Reader { author: 1 }, Limits::default()).await;
+    // book 3 is author 2's when it is written: not shown, though it is author 1's a moment later
+    let err = remote
+        .update::<Book>(3, row(json!({"title": "written"})))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::NotCached { .. }), "{err:?}");
+    assert_eq!(memory.get::<Book>(3).await.unwrap().unwrap().author_id, 1);
+}

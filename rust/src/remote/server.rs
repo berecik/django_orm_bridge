@@ -610,8 +610,11 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
             ..
         } => {
             let new = write_part::<M, M::New>("New", new)?;
-            let stored = store.atomic(InsertUnit::<M> { new, after }).await?;
-            written(store, &stored, &shows).await
+            let unit = Shown {
+                unit: InsertUnit::<M> { new, after },
+                shows,
+            };
+            answered(store.atomic(unit).await?)
         }
         Planned::Update {
             pk,
@@ -622,8 +625,11 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
         } => {
             let pk = read::<M, M::Pk>("the key", pk)?;
             let changes = write_part::<M, M::Changes>("Changes", changes)?;
-            let stored = store.atomic(UpdateUnit::<M> { pk, changes, rule }).await?;
-            written(store, &stored, &shows).await
+            let unit = Shown {
+                unit: UpdateUnit::<M> { pk, changes, rule },
+                shows,
+            };
+            answered(store.atomic(unit).await?)
         }
         Planned::Save {
             row,
@@ -644,8 +650,7 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
                 on_insert,
                 marker: std::marker::PhantomData,
             };
-            let stored = store.atomic(unit).await?;
-            written(store, &stored, &shows).await
+            answered(store.atomic(Shown { unit, shows }).await?)
         }
         Planned::Delete {
             pk, rule, cascade, ..
@@ -714,23 +719,30 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
     }
 }
 
-/// The answer of a write: the row as stored, when the caller may read it; otherwise `Row(None)`,
-/// "written, but not a row this caller may read" (`RemoteStore` gives `NotCached` for it). A
-/// write rule wider than the read rule must not read past it.
-async fn written<M: BridgeModel, S: Store>(
-    store: &S,
-    stored: &M,
-    shows: &Option<Cond>,
-) -> Result<Answer, StoreError> {
-    let visible = match shows {
-        Some(rule) => holds::<M, S>(store, &stored.pk(), rule).await?,
-        None => false,
-    };
-    Ok(Answer::Row(if visible {
-        Some(row_of(stored)?)
-    } else {
-        None
-    }))
+/// A write's unit, then, in the same unit (so before it commits, on the very row it wrote): whether
+/// the caller may read the row. Only then is the row answered; otherwise `Row(None)`, "written,
+/// but not a row this caller may read" (`RemoteStore` gives `NotCached`). A write rule wider than
+/// the read rule must not read past it.
+struct Shown<U> {
+    unit: U,
+    shows: Option<Cond>,
+}
+
+impl<M: BridgeModel, U: AtomicUnit<Output = M>> AtomicUnit for Shown<U> {
+    type Output = Option<M>;
+
+    async fn run<S: Store>(self, store: &S) -> Result<Option<M>, StoreError> {
+        let stored = self.unit.run(store).await?;
+        let visible = match &self.shows {
+            Some(rule) => holds::<M, S>(store, &stored.pk(), rule).await?,
+            None => false,
+        };
+        Ok(visible.then_some(stored))
+    }
+}
+
+fn answered<M: BridgeModel>(row: Option<M>) -> Result<Answer, StoreError> {
+    Ok(Answer::Row(row.as_ref().map(row_of).transpose()?))
 }
 
 struct InsertUnit<M: BridgeModel> {
