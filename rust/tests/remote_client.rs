@@ -925,3 +925,25 @@ async fn a_change_naming_a_secret_is_refused_even_as_null() {
     assert!(matches!(err, StoreError::Refused(_)), "{err:?}");
     assert_eq!(store.in_flight(), 0);
 }
+
+#[tokio::test]
+async fn the_servers_reason_for_closing_reaches_every_call() {
+    let (store, mut peer, driver) = connected().await;
+    let (got, ()) = tokio::join!(store.get::<Book>(1), async {
+        request(&mut peer).await;
+        send(
+            &mut peer,
+            json!({"closing": "a message of 2097152 bytes is over the limit of 1048576"}),
+        )
+        .await;
+    });
+    let err = got.unwrap_err();
+    assert_eq!(
+        err,
+        StoreError::Unavailable(
+            "the server closed the connection: a message of 2097152 bytes is over the limit of 1048576".into()
+        )
+    );
+    assert_eq!(driver.await.unwrap(), Err(err.clone()));
+    assert_eq!(store.get::<Book>(2).await.unwrap_err(), err);
+}

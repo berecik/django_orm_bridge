@@ -5,9 +5,11 @@
 //! through `django_orm_bridge::remote::RemoteStore`, the handshake comparing [`SCHEMA`].
 
 use django_orm_bridge::remote::protocol::{Answer, Op};
+use django_orm_bridge::remote::{Dispatch, ModelVisitor};
 use django_orm_bridge::{ModelMeta, Store, StoreError};
 
-/// The schema hash of the models: the handshake compares it, `ensure_schema` checks it.
+/// The hash of the migrations the models were generated from (`SCHEMA_VERSION.hash`): the
+/// handshake compares it.
 pub const SCHEMA: &str = crate::SCHEMA_VERSION.hash;
 
 /// The metadata of every model.
@@ -20,21 +22,21 @@ static MODELS: &[&ModelMeta] = &[
 
 /// The operation on the model it names, as the typed call on `store`
 /// (`django_orm_bridge::remote::dispatch_model`); an unknown label or a reserved operation is
-/// refused.
+/// refused. It authorises nothing: a server serves through `django_orm_bridge::remote::serve`,
+/// under a `Policy`.
 pub async fn dispatch<S: Store>(store: &S, op: Op) -> Result<Answer, StoreError> {
-    let model = op.model().map(str::to_owned);
-    match model.as_deref() {
-{{ arms }}        _ => Err(django_orm_bridge::remote::not_dispatched(&op)),
-    }
+    Models.dispatch(store, op).await
 }
 
 /// The models of this crate, for a server: `django_orm_bridge::remote::Dispatch`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Models;
 
-impl django_orm_bridge::remote::Dispatch for Models {
-    async fn dispatch<S: Store>(&self, store: &S, op: Op) -> Result<Answer, StoreError> {
-        dispatch(store, op).await
+impl Dispatch for Models {
+    fn visit<V: ModelVisitor>(&self, label: &str, visitor: V) -> Result<V::Output, V> {
+        match label {
+{{ arms }}            _ => Err(visitor),
+        }
     }
 
     fn schema(&self) -> &'static str {

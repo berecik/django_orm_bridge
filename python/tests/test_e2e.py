@@ -105,6 +105,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     (crate / "tests/proof").mkdir()
     shutil.copy(PYTHON / "tests/e2e/proof/mod.rs", crate / "tests/proof/mod.rs")
     shutil.copy(PYTHON / "tests/e2e/remote_dispatch.rs", crate / "tests/remote_dispatch.rs")
+    shutil.copy(PYTHON / "tests/e2e/remote_serve.rs", crate / "tests/remote_serve.rs")
     assert f'path = "{REPO / "rust"}"' in (crate / "Cargo.toml").read_text()
 
     # 1. plain: no database, no SeaORM; the serde test, and the models' interface, metadata and
@@ -116,7 +117,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert "warning" not in result.stdout, result.stdout
     ran = ran_tests(result.stdout)
     assert ran == {"serde": 1, "smoke": 0, "parity": 0, "interface": 7, "queries": 1, "manager": 2, "secrets": 6,
-                   "remote_dispatch": 0, **{name: 0 for name in E2E_SEAORM}}, ran
+                   "remote_dispatch": 0, "remote_serve": 0, **{name: 0 for name in E2E_SEAORM}}, ran
     found = re.search(r"queries: (\d+) queries answered as Django", result.stdout)
     n_queries = len(json.loads(queries.read_text(encoding="utf-8")))
     assert found and int(found[1]) == n_queries > 80, result.stdout
@@ -152,6 +153,27 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     totals = sorted(v for (_, m), v in values.items() if m == "product_total")
     assert totals == [0, 0, 1, 4, 5], totals
     assert {"error": "DoesNotExist"} in values.values() and {"error": "MultipleObjectsReturned"} in values.values()
+
+    # the proof once more through the data API, still on the rows Django wrote: Django against
+    # RemoteStore -> serve -> SeaOrmStore under an allow-all policy, over a loopback and over a
+    # WebSocket on localhost; the members that use the database on a row fetched through it; the
+    # policy on real rows (each server on a transaction rolled back)
+    result = cargo(crate, "test", "--features", "seaorm,remote-tokio", "--test", "remote_serve", "--test", "parity",
+                   "--", "--show-output", bridge_path=REPO / "rust", merged=True,
+                   env={"DATABASE_URL": migrated_database.url, "BRIDGE_QUERIES_FILE": str(queries),
+                        "BRIDGE_QUERY_ROWS_FILE": str(query_rows), "BRIDGE_PARITY_FILE": str(parity),
+                        "BRIDGE_MEDIA_URL": settings.MEDIA_URL})
+    assert result.returncode == 0, result.stdout
+    assert "warning" not in result.stdout, result.stdout
+    assert ran_tests(result.stdout) == {"remote_serve": 4, "parity": 2}, result.stdout
+    assert (f"remote serve: {n_queries} queries answered as Django through RemoteStore, serve and SeaOrmStore"
+            in result.stdout), result.stdout
+    assert f"websocket: {n_queries} queries answered as Django over a WebSocket on localhost" in result.stdout
+    assert (f"parity: {len(database)} of them use the database, each answered by SeaOrmStore, by MemoryStore and "
+            "by RemoteStore") in result.stdout, result.stdout
+    assert result.stdout.count(f"parity: compared {len(entries)} values, skipped 0 where Python raised") == 2
+    assert "remote policy: the via oracle, a moved row on both stores, an unnamed member" in result.stdout
+    assert re.search(r"deny all: \d+ operations refused on \d+ models", result.stdout), result.stdout
 
     # then everything, against the database (the parity file of the pure members: the others ran above)
     pure_entries = [e for e in entries if e["member"] in PURE]
@@ -194,7 +216,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     installed = subprocess.run(["rustup", "target", "list", "--installed"], capture_output=True, text=True,
                                check=False)
     assert WASM in installed.stdout.split(), f"install the Rust target: rustup target add {WASM}"
-    for features in ((), ("--features", "remote")):
+    for features in ((), ("--features", "remote"), ("--features", "remote-web")):
         result = cargo(crate, "check", "--target", WASM, *features, bridge_path=REPO / "rust")
         assert result.returncode == 0, result.stderr
         assert "warning" not in result.stderr, result.stderr

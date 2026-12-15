@@ -17,26 +17,70 @@ use crate::store::{MaybeSend, MaybeSync, Store, StoreError, json_text};
 /// call by the model's label, the schema hash the handshake compares, the metadata by label.
 /// The generated crate's unit struct `Models` implements it (feature `remote` of that crate).
 ///
-/// `dispatch` is generic over the store, so the trait is used through a type parameter
-/// (`D: Dispatch`), not as `dyn Dispatch`.
+/// A generated `Models` implements [`Dispatch::visit`] (a `match` on the label, the visitor called
+/// with that model's type); `dispatch` comes from it. Generic methods: the trait is used through a
+/// type parameter (`D: Dispatch`), not as `dyn Dispatch`.
 ///
 /// **It authorises nothing**: every operation a peer sends is carried out (a `save` of a user with
 /// `is_superuser` set included). Permission checks are the server's: `serve` with a
 /// [`super::Policy`].
 pub trait Dispatch: MaybeSend + MaybeSync {
+    /// The visitor called with the type of the model labelled `label`; given back when the crate
+    /// has no such model.
+    fn visit<V: ModelVisitor>(&self, label: &str, visitor: V) -> Result<V::Output, V>;
+
     /// The operation on the model it names, through `store`: [`dispatch_model`] for that model, or
     /// [`not_dispatched`] for an unknown label or a reserved operation.
-    fn dispatch<S: Store>(
-        &self,
-        store: &S,
+    fn dispatch<'a, S: Store>(
+        &'a self,
+        store: &'a S,
         op: Op,
-    ) -> impl Future<Output = Result<Answer, StoreError>> + MaybeSend;
+    ) -> impl Future<Output = Result<Answer, StoreError>> + MaybeSend + 'a {
+        let label = op.model().unwrap_or_default().to_owned();
+        let found = self.visit(&label, DispatchOp { store, op });
+        async move {
+            match found {
+                Ok(answer) => answer.await,
+                Err(DispatchOp { op, .. }) => Err(not_dispatched(&op)),
+            }
+        }
+    }
 
     /// The schema hash of the crate (`SCHEMA_VERSION.hash`), which the handshake compares.
     fn schema(&self) -> &'static str;
 
     /// The metadata of the model labelled `label`, if the crate has it.
     fn model(&self, label: &str) -> Option<&'static ModelMeta>;
+}
+
+/// Code generic over a model, run for the model a label names ([`Dispatch::visit`]): how a server
+/// that knows only labels reaches the typed calls of each model.
+pub trait ModelVisitor {
+    /// What the visit gives (the same type for every model: a boxed future, say).
+    type Output;
+
+    /// The visit, with the model's type.
+    fn visit<M: BridgeModel>(self) -> Self::Output;
+}
+
+/// A boxed future, `Send` except on `wasm32`: what a [`ModelVisitor`] that runs store calls gives.
+#[cfg(not(target_arch = "wasm32"))]
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+/// A boxed future, `Send` except on `wasm32`: what a [`ModelVisitor`] that runs store calls gives.
+#[cfg(target_arch = "wasm32")]
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + 'a>>;
+
+struct DispatchOp<'a, S> {
+    store: &'a S,
+    op: Op,
+}
+
+impl<'a, S: Store> ModelVisitor for DispatchOp<'a, S> {
+    type Output = BoxFuture<'a, Result<Answer, StoreError>>;
+
+    fn visit<M: BridgeModel>(self) -> Self::Output {
+        Box::pin(dispatch_model::<M, S>(self.store, self.op))
+    }
 }
 
 /// Why an operation is not dispatched to any model: a reserved one (`"subscribe is not in protocol
@@ -59,7 +103,10 @@ fn bad<M: BridgeModel>(part: &str, error: &serde_json::Error) -> StoreError {
     .into()
 }
 
-fn read<M: BridgeModel, T: DeserializeOwned>(part: &str, value: Value) -> Result<T, StoreError> {
+pub(crate) fn read<M: BridgeModel, T: DeserializeOwned>(
+    part: &str,
+    value: Value,
+) -> Result<T, StoreError> {
     serde_json::from_value(value).map_err(|e| bad::<M>(part, &e))
 }
 
@@ -83,7 +130,7 @@ fn query<M: BridgeModel>(raw: RawQuery) -> Result<Query<M>, StoreError> {
 /// without naming its key. The keys checked are the ones serde accepts: a generated struct names
 /// each field by its Django name (`FieldMeta::name`, a `rename` to it where the Rust name
 /// differs), with no `alias` and no `flatten`.
-fn write_part<M: BridgeModel, T: DeserializeOwned>(
+pub(crate) fn write_part<M: BridgeModel, T: DeserializeOwned>(
     part: &str,
     value: Value,
 ) -> Result<T, StoreError> {

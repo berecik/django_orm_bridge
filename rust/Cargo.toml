@@ -26,6 +26,10 @@ seaorm = ["dep:sea-orm", "chrono/clock", "uuid/v4"]
 # The data API's protocol, the transport trait and `RemoteStore`: plain Rust, no runtime, no SQL;
 # builds for `wasm32-unknown-unknown`.
 remote = ["dep:futures-timer"]
+# WebSocket transports on Tokio (tokio-tungstenite): `remote::tokio::{connect, accept}`.
+remote-tokio = ["remote", "dep:tokio-tungstenite", "dep:futures-util", "dep:tokio"]
+# The browser's WebSocket (web-sys), for a front built for wasm32: `remote::web::connect`.
+remote-web = ["remote", "dep:web-sys", "dep:wasm-bindgen"]
 
 [dependencies]
 chrono = { version = "0.4.46", default-features = false, features = ["serde"] }
@@ -43,10 +47,17 @@ uuid = { version = "1.29.3", default-features = false, features = ["serde"] }
 # `remote`: the timer of `RemoteStore`'s timeout, with no runtime (a helper thread natively,
 # `setTimeout` in the browser through its `wasm-bindgen` feature, below).
 futures-timer = { version = "3.0.3", optional = true }
+# `remote-tokio`: the WebSocket protocol on Tokio, and the stream and sink traits it is used through.
+tokio-tungstenite = { version = "0.30", optional = true }
+futures-util = { version = "0.3.31", optional = true, default-features = false, features = ["sink", "std"] }
+tokio = { version = "1.54.2", optional = true, default-features = false, features = ["net"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 uuid = { version = "1.29.3", default-features = false, features = ["js"] }
 futures-timer = { version = "3.0.3", optional = true, features = ["wasm-bindgen"] }
+# `remote-web`: the browser's WebSocket.
+web-sys = { version = "0.3.77", optional = true, features = ["WebSocket", "MessageEvent", "CloseEvent", "Event", "BinaryType"] }
+wasm-bindgen = { version = "0.2.100", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "time"] }

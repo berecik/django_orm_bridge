@@ -9,7 +9,7 @@ mod library;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use django_orm_bridge::remote::protocol::{Answer, Op};
-use django_orm_bridge::remote::{Dispatch, dispatch_model, not_dispatched};
+use django_orm_bridge::remote::{Dispatch, ModelVisitor, dispatch_model, not_dispatched};
 use django_orm_bridge::{
     BridgeModel, DefaultOrdering, Deleted, ExpressionMeta, FieldKind, FieldMeta, MemoryStore,
     ModelMeta, Query, QueryError, RawQuery, RelationKind, RelationMeta, Store, StoreError, Value,
@@ -692,12 +692,11 @@ struct Models;
 static MODELS: &[&ModelMeta] = &[&<Shelf as BridgeModel>::META, &<Token as BridgeModel>::META];
 
 impl Dispatch for Models {
-    async fn dispatch<S: Store>(&self, store: &S, op: Op) -> Result<Answer, StoreError> {
-        let model = op.model().map(str::to_owned);
-        match model.as_deref() {
-            Some("rooms.Shelf") => dispatch_model::<Shelf, S>(store, op).await,
-            Some("keys.Token") => dispatch_model::<Token, S>(store, op).await,
-            _ => Err(not_dispatched(&op)),
+    fn visit<V: ModelVisitor>(&self, label: &str, visitor: V) -> Result<V::Output, V> {
+        match label {
+            "rooms.Shelf" => Ok(visitor.visit::<Shelf>()),
+            "keys.Token" => Ok(visitor.visit::<Token>()),
+            _ => Err(visitor),
         }
     }
 

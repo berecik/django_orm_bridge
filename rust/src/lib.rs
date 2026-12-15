@@ -209,7 +209,7 @@ pub use schema::SchemaVersion;
 #[cfg_attr(docsrs, doc(cfg(feature = "seaorm")))]
 pub use schema::ensure_schema;
 pub use serde_temporal::{datetime_text, serde_datetime, serde_time};
-pub use store::{Deleted, MaybeSend, MaybeSync, Store, StoreError};
+pub use store::{AtomicUnit, Deleted, MaybeSend, MaybeSync, Store, StoreError};
 pub use store_memory::MemoryStore;
 #[cfg(feature = "seaorm")]
 #[cfg_attr(docsrs, doc(cfg(feature = "seaorm")))]
@@ -227,6 +227,26 @@ macro_rules! remote_module {
     () => {
         pub mod remote;
     };
+}
+
+/// The items it is given where the support crate has its feature `remote`, nothing elsewhere: for
+/// generated code (a generated test) that uses the data API without a `cfg` of its own crate. Not
+/// API for hand-written code.
+#[cfg(feature = "remote")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! if_remote {
+    ($($item:item)*) => {
+        $($item)*
+    };
+}
+
+/// See the other definition: without the feature `remote`, nothing.
+#[cfg(not(feature = "remote"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! if_remote {
+    ($($item:item)*) => {};
 }
 
 /// See the other definition: without the feature `remote`, nothing.

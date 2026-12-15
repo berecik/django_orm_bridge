@@ -12,7 +12,7 @@ use futures_timer::Delay;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::protocol::{Answer, Hello, Op, PROTOCOL, Request, Response, Welcome};
+use super::protocol::{Answer, Closing, Hello, Op, PROTOCOL, Request, Response, Welcome};
 use super::transport::Transport;
 use crate::model::BridgeModel;
 use crate::query::{Query, RawQuery, Value};
@@ -467,7 +467,10 @@ async fn drive<T: Transport>(
             .await
         };
         let text = match event {
-            Event::Done => return Ok(()),
+            Event::Done => {
+                transport.close().await;
+                return Ok(());
+            }
             Event::Send => continue,
             Event::Message(Ok(Some(text))) => text,
             Event::Message(Ok(None)) => {
@@ -519,6 +522,11 @@ async fn yield_now() {
 
 /// The server's first message: a welcome of the same protocol and schema, or why not.
 fn greeted(schema: &str, text: &str) -> Result<(), StoreError> {
+    if let Ok(Closing { closing }) = serde_json::from_str::<Closing>(text) {
+        return Err(unavailable(format!(
+            "the server closed the connection: {closing}"
+        )));
+    }
     let welcome: Welcome = serde_json::from_str(text).map_err(|_| {
         unavailable(format!(
             "protocol error: the server's first message is not a welcome of protocol {PROTOCOL}"
@@ -555,6 +563,11 @@ fn answered(shared: &Shared, text: &str) -> Result<(), StoreError> {
             "protocol error: the server sent a message that is not a response of protocol {PROTOCOL}"
         ))
     };
+    if let Ok(Closing { closing }) = serde_json::from_str::<Closing>(text) {
+        return Err(unavailable(format!(
+            "the server closed the connection: {closing}"
+        )));
+    }
     let message: Value = serde_json::from_str(text).map_err(|_| not_protocol())?;
     let id = message
         .get("id")

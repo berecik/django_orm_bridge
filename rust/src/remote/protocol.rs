@@ -14,6 +14,7 @@
 //! | [`Request`] | `{"id":1,"op":"<op>",<the operation's keys>}` |
 //! | [`Response`], an answer | `{"id":1,"ok":<answer>}` |
 //! | [`Response`], an error | `{"id":1,"error":<error>}` |
+//! | [`Closing`] | `{"closing":"<reason>"}`: the server's last message before it closes |
 //!
 //! The operations ([`Op`]) are the methods of [`crate::Store`], the model named by its label;
 //! rows, keys, `New` and `Changes` are in the model's JSON form (a secret field never in it), a
@@ -115,6 +116,16 @@ pub enum Welcome {
         /// Why.
         reason: String,
     },
+}
+
+/// The server's last message before it closes the connection (a message over its limit, one it
+/// cannot read): why. `{"closing":"<reason>"}`. The reason quotes nothing of the request but its
+/// size or what is wrong with its form.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Closing {
+    /// Why the server closes the connection.
+    pub closing: String,
 }
 
 /// One operation of [`crate::Store`], on the model named by its label (`"shop.Product"`). Values

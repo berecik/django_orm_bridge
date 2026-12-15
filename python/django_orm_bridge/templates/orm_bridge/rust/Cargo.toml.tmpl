@@ -12,6 +12,9 @@ default = []
 seaorm = ["dep:sea-orm", "django_orm_bridge/seaorm"]
 # The data API: `remote::dispatch` and `remote::Models` for a server, `RemoteStore` for a front.
 remote = ["django_orm_bridge/remote"]
+# The data API's WebSocket transports: on Tokio (a server, a native client), in the browser.
+remote-tokio = ["remote", "django_orm_bridge/remote-tokio"]
+remote-web = ["remote", "django_orm_bridge/remote-web"]
 
 [dependencies]
 django_orm_bridge = {{ bridge_crate }}

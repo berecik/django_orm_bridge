@@ -2463,6 +2463,14 @@ The list of changes of each release is in [CHANGELOG.md](../CHANGELOG.md).
    line turns on) and nothing otherwise: a `#[cfg(feature = "remote")]` in the generated crate
    would make rustc warn (`unexpected cfg condition value`) in every crate whose `Cargo.toml`
    does not declare the feature.
+   The WebSocket transports are two more lines, for a server or a native client on Tokio and for
+   a front in the browser:
+
+   ```toml
+   remote-tokio = ["remote", "django_orm_bridge/remote-tokio"]
+   remote-web = ["remote", "django_orm_bridge/remote-web"]
+   ```
+
 3. **The custom files of models no longer exported** (a model removed, or left out by `INCLUDE`
    or `EXCLUDE`) stay where they are: `generate` never deletes a file of yours, and now says so on
    stderr for each one, `warning: src/custom/<app>/<model>.rs is the custom file of a model that

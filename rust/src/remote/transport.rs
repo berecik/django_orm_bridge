@@ -44,6 +44,12 @@ pub trait Transport: MaybeSend {
 
     /// The next message; `None` when the other side closed the connection.
     fn recv(&mut self) -> impl Future<Output = Result<Option<String>, TransportError>> + MaybeSend;
+
+    /// Closes the connection in good order (a WebSocket's close frame), when the client's store
+    /// is dropped or the server ends. The default does nothing: dropping the transport closes it.
+    fn close(&mut self) -> impl Future<Output = ()> + MaybeSend {
+        async {}
+    }
 }
 
 /// Two [`Transport`]s joined in this process: what one sends the other receives, in order. For

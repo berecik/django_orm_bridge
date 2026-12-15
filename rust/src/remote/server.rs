@@ -1,0 +1,695 @@
+//! [`serve`]: the server's side of a connection. It greets the client, then answers its requests
+//! concurrently, each planned by the [`Policy`] and carried out on the store through the
+//! generated dispatcher, writes in one atomic unit checked on the stored rows.
+
+use std::future::{Future, poll_fn};
+use std::pin::pin;
+use std::task::Poll;
+
+use serde_json::Value;
+
+use super::dispatch::{BoxFuture, Dispatch, ModelVisitor, read, write_part};
+use super::policy::{Planned, Policy, ReadAnswer, not_allowed};
+use super::protocol::{Answer, Closing, Hello, PROTOCOL, Request, Response, Welcome, WireError};
+use super::transport::{Transport, TransportError};
+use crate::model::BridgeModel;
+use crate::query::{Cond, Op as Lookup, Query, QueryError, RawQuery};
+use crate::store::{
+    AtomicUnit, Deleted, MaybeSend, MaybeSync, Store, StoreError, UPDATE_SLICED, json_error,
+};
+
+/// The limits of one connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Limits {
+    /// How many requests are carried out at once (default 32). At the limit `serve` reads no more
+    /// messages until one is answered: the transport's own buffer then fills and the client waits
+    /// (back-pressure), nothing is refused.
+    pub in_flight: usize,
+    /// The largest message, in bytes (default 1 MiB). A larger one closes the connection with the
+    /// reason ([`Closing`]): a well-behaved client never sends one. A WebSocket transport should
+    /// refuse it before reading it whole (see `remote::tokio`).
+    pub message_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            in_flight: 32,
+            message_bytes: 1 << 20,
+        }
+    }
+}
+
+impl Limits {
+    /// The same limits with `n` requests at once.
+    pub fn in_flight(mut self, n: usize) -> Limits {
+        self.in_flight = n.max(1);
+        self
+    }
+
+    /// The same limits with messages of at most `bytes`.
+    pub fn message_bytes(mut self, bytes: usize) -> Limits {
+        self.message_bytes = bytes;
+        self
+    }
+}
+
+/// Why `serve` ended other than by the client's closing the connection.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ServeError {
+    /// The transport failed.
+    #[error("the connection failed: {0}")]
+    Transport(#[from] TransportError),
+    /// The handshake was refused (another protocol, another schema): the reason, sent to the
+    /// client too.
+    #[error("the handshake was refused: {0}")]
+    Handshake(String),
+    /// A message over [`Limits::message_bytes`]: the connection is closed.
+    #[error("a message of {bytes} bytes is over the limit of {limit}")]
+    MessageTooLarge {
+        /// The message's size.
+        bytes: usize,
+        /// The limit.
+        limit: usize,
+    },
+    /// A message that is not of protocol 1 and has no id to answer: the connection is closed.
+    #[error("protocol error: {0}")]
+    Protocol(String),
+}
+
+/// The server's side of one connection: the handshake (the client's protocol and schema hash
+/// against [`PROTOCOL`] and `models.schema()`, a refusal naming both), then every request
+/// planned by `policy` for the caller `ctx` and carried out on `store`, up to
+/// [`Limits::in_flight`] at once, each answered as it completes. Ends `Ok(())` when the client
+/// closes the connection.
+///
+/// - Reads are narrowed by the policy; a `get` of a row outside the narrowing answers `None`, as
+///   a missing row; a `list` of more rows than [`Policy::max_rows`] is refused, `"more than 1000
+///   rows: slice the query"`, never cut.
+/// - Writes run in one atomic unit ([`Store::atomic`]): the stored row must satisfy the write
+///   rule (after an insert; before and after an update; before a delete), else the unit is undone
+///   and the request refused, `"<label>: not allowed"`. A row outside the update or delete
+///   narrowing is answered as a missing one (`DoesNotExist`, nothing deleted), after the same
+///   store calls as a missing row. A `save` whose key is taken by a row outside the narrowing is
+///   refused: a key the caller chooses can tell whether it is taken, as a unique constraint does
+///   in Django; narrowing hides rows, not which keys are used.
+/// - A model the policy has no rule for, or the dispatcher does not know, is refused alike.
+///
+/// The store must implement [`Store::atomic`] for writes (both stores of this crate do).
+/// `serve` needs no runtime: it is one future, which the caller runs (one per connection).
+pub async fn serve<T, S, D, C>(
+    mut transport: T,
+    store: &S,
+    models: &D,
+    policy: &Policy<C>,
+    ctx: C,
+    limits: Limits,
+) -> Result<(), ServeError>
+where
+    T: Transport,
+    S: Store,
+    D: Dispatch,
+    C: MaybeSend + MaybeSync,
+{
+    let Some(text) = transport.recv().await? else {
+        return Ok(());
+    };
+    if text.len() > limits.message_bytes {
+        return too_large(&mut transport, text.len(), limits).await;
+    }
+    let Ok(hello) = serde_json::from_str::<Hello>(&text) else {
+        let reason = format!("the first message is not a hello of protocol {PROTOCOL}");
+        return close(&mut transport, reason).await;
+    };
+    let reason = if hello.protocol != PROTOCOL {
+        Some(format!(
+            "this server speaks protocol {PROTOCOL}, the client protocol {}",
+            hello.protocol
+        ))
+    } else if hello.schema != models.schema() {
+        Some(format!(
+            "schema mismatch: the server's models are schema {}, the client's schema {}; regenerate the client's crate from the service's models",
+            models.schema(),
+            hello.schema
+        ))
+    } else {
+        None
+    };
+    let welcome = match &reason {
+        None => Welcome::Accepted {
+            protocol: PROTOCOL,
+            schema: models.schema().to_owned(),
+        },
+        Some(reason) => Welcome::Refused {
+            protocol: PROTOCOL,
+            schema: models.schema().to_owned(),
+            reason: reason.clone(),
+        },
+    };
+    transport.send(json(&welcome)).await?;
+    if let Some(reason) = reason {
+        return Err(ServeError::Handshake(reason));
+    }
+
+    let ctx = &ctx;
+    let mut running: Vec<BoxFuture<'_, String>> = Vec::new();
+    let mut read_count: u64 = 0;
+    loop {
+        let event = {
+            let mut recv = pin!(transport.recv());
+            poll_fn(|cx| {
+                let mut i = 0;
+                while i < running.len() {
+                    if let Poll::Ready(answer) = running[i].as_mut().poll(cx) {
+                        drop(running.swap_remove(i));
+                        return Poll::Ready(Event::Answer(answer));
+                    }
+                    i += 1;
+                }
+                // at the limit nothing more is read: back-pressure
+                if running.len() < limits.in_flight
+                    && let Poll::Ready(message) = recv.as_mut().poll(cx)
+                {
+                    return Poll::Ready(Event::Message(message));
+                }
+                Poll::Pending
+            })
+            .await
+        };
+        let text = match event {
+            Event::Answer(answer) => {
+                transport.send(answer).await?;
+                continue;
+            }
+            Event::Message(Ok(None)) => return Ok(()),
+            Event::Message(Err(error)) => return Err(error.into()),
+            Event::Message(Ok(Some(text))) => text,
+        };
+        if text.len() > limits.message_bytes {
+            return too_large(&mut transport, text.len(), limits).await;
+        }
+        match serde_json::from_str::<Request>(&text) {
+            Ok(Request { id, op }) => {
+                running.push(Box::pin(answer(store, models, policy, ctx, id, op)));
+            }
+            Err(error) => {
+                let id = serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|v| v.get("id").and_then(Value::as_u64));
+                let Some(id) = id else {
+                    let reason =
+                        format!("a message that is not a request of protocol {PROTOCOL} (no id)");
+                    return close(&mut transport, reason).await;
+                };
+                // answered at once: the caller's own request is what is wrong
+                let error = StoreError::Refused(format!(
+                    "not a request of protocol {PROTOCOL}: {}",
+                    crate::store::json_text(&error)
+                ));
+                transport.send(response(id, Err(error))).await?;
+            }
+        }
+        // a peer that floods: let the executor run other tasks now and then
+        read_count += 1;
+        if read_count.is_multiple_of(64) {
+            yield_now().await;
+        }
+    }
+}
+
+enum Event {
+    Answer(String),
+    Message(Result<Option<String>, TransportError>),
+}
+
+fn json<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_string(value).expect("a message of the protocol is JSON")
+}
+
+fn response(id: u64, result: Result<Answer, StoreError>) -> String {
+    let result = result.map_err(|e| WireError::from_store(e, id));
+    match serde_json::to_string(&Response { id, result }) {
+        Ok(text) => text,
+        // a value with no JSON form (a non-finite float in a row): the store's failure
+        Err(_) => json(&Response {
+            id,
+            result: Err(WireError::Backend { request: id }),
+        }),
+    }
+}
+
+async fn close<T: Transport>(transport: &mut T, reason: String) -> Result<(), ServeError> {
+    let _ = transport
+        .send(json(&Closing {
+            closing: reason.clone(),
+        }))
+        .await;
+    Err(ServeError::Protocol(reason))
+}
+
+async fn too_large<T: Transport>(
+    transport: &mut T,
+    bytes: usize,
+    limits: Limits,
+) -> Result<(), ServeError> {
+    let error = ServeError::MessageTooLarge {
+        bytes,
+        limit: limits.message_bytes,
+    };
+    let _ = transport
+        .send(json(&Closing {
+            closing: error.to_string(),
+        }))
+        .await;
+    Err(error)
+}
+
+async fn yield_now() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// One request, planned and carried out: the response's text.
+async fn answer<S: Store, D: Dispatch, C>(
+    store: &S,
+    models: &D,
+    policy: &Policy<C>,
+    ctx: &C,
+    id: u64,
+    op: super::protocol::Op,
+) -> String {
+    let result = async {
+        let planned = policy.apply(ctx, op)?;
+        let model = planned.model();
+        match models.visit(model, Execute { store, planned }) {
+            Ok(done) => done.await,
+            Err(_) => Err(not_allowed(model)),
+        }
+    }
+    .await;
+    response(id, result)
+}
+
+struct Execute<'a, S> {
+    store: &'a S,
+    planned: Planned,
+}
+
+impl<'a, S: Store> ModelVisitor for Execute<'a, S> {
+    type Output = BoxFuture<'a, Result<Answer, StoreError>>;
+
+    fn visit<M: BridgeModel>(self) -> Self::Output {
+        Box::pin(execute::<M, S>(self.store, self.planned))
+    }
+}
+
+// --- carrying out a plan, typed ------------------------------------------------------------------
+
+/// A planned query as the model's: checked (a narrowing may name a secret field: it is the
+/// server's own condition).
+fn typed<M: BridgeModel>(raw: RawQuery) -> Result<Query<M>, StoreError> {
+    let query = Query::from_raw(raw);
+    query.check()?;
+    Ok(query)
+}
+
+fn key_of<M: BridgeModel>(pk: &M::Pk) -> Result<Value, StoreError> {
+    serde_json::to_value(pk).map_err(|e| json_error(M::LABEL, &e))
+}
+
+/// The rows of `keys` (a JSON key, or an `in` list) that satisfy `rule`: unordered, unsliced.
+fn within<M: BridgeModel>(keys: Cond, rule: &Cond) -> Result<Query<M>, StoreError> {
+    typed(RawQuery {
+        filter: Some(Cond::And(vec![rule.clone(), keys])),
+        default_ordering: false,
+        ..RawQuery::default()
+    })
+}
+
+fn key_is<M: BridgeModel>(pk: &M::Pk) -> Result<Cond, StoreError> {
+    Ok(Cond::Lookup {
+        field: M::PK.to_owned(),
+        op: Lookup::Exact,
+        value: key_of::<M>(pk)?,
+    })
+}
+
+fn keys_in<M: BridgeModel>(keys: Vec<Value>) -> Cond {
+    Cond::Lookup {
+        field: M::PK.to_owned(),
+        op: Lookup::In,
+        value: Value::Array(keys),
+    }
+}
+
+/// Whether the row `pk` satisfies `rule`.
+async fn holds<M: BridgeModel, S: Store>(
+    store: &S,
+    pk: &M::Pk,
+    rule: &Cond,
+) -> Result<bool, StoreError> {
+    Ok(store.count(within::<M>(key_is::<M>(pk)?, rule)?).await? == 1)
+}
+
+fn row_of<M: BridgeModel>(row: &M) -> Result<Value, StoreError> {
+    serde_json::to_value(row).map_err(|e| json_error(M::LABEL, &e))
+}
+
+async fn execute<M: BridgeModel, S: Store>(
+    store: &S,
+    planned: Planned,
+) -> Result<Answer, StoreError> {
+    match planned {
+        Planned::Read { query, answer, .. } => match answer {
+            ReadAnswer::Row => {
+                let rows = store.list(typed::<M>(query)?).await?;
+                Ok(Answer::Row(rows.first().map(row_of).transpose()?))
+            }
+            ReadAnswer::Rows { max } => {
+                let rows = store.list(typed::<M>(query)?).await?;
+                if rows.len() as u64 > max {
+                    return Err(StoreError::Refused(format!(
+                        "more than {max} rows: slice the query"
+                    )));
+                }
+                Ok(Answer::Rows(
+                    rows.iter().map(row_of).collect::<Result<_, _>>()?,
+                ))
+            }
+            ReadAnswer::Count => Ok(Answer::Count(store.count(typed::<M>(query)?).await?)),
+        },
+        Planned::Insert { new, after, .. } => {
+            let new = write_part::<M, M::New>("New", new)?;
+            let stored = store.atomic(InsertUnit::<M> { new, after }).await?;
+            Ok(Answer::Row(Some(row_of(&stored)?)))
+        }
+        Planned::Update {
+            pk, changes, rule, ..
+        } => {
+            let pk = read::<M, M::Pk>("the key", pk)?;
+            let changes = write_part::<M, M::Changes>("Changes", changes)?;
+            let stored = store.atomic(UpdateUnit::<M> { pk, changes, rule }).await?;
+            Ok(Answer::Row(Some(row_of(&stored)?)))
+        }
+        Planned::Save {
+            row,
+            update,
+            insert,
+            readonly,
+            on_insert,
+            ..
+        } => {
+            let typed_row = write_part::<M, M>("the row", row.clone())?;
+            let unit = SaveUnit::<M> {
+                pk: typed_row.pk(),
+                row,
+                update,
+                insert,
+                readonly,
+                on_insert,
+                marker: std::marker::PhantomData,
+            };
+            let stored = store.atomic(unit).await?;
+            Ok(Answer::Row(Some(row_of(&stored)?)))
+        }
+        Planned::Delete { pk, rule, .. } => {
+            let pk = read::<M, M::Pk>("the key", pk)?;
+            Ok(Answer::Deleted(
+                store.atomic(DeleteUnit::<M> { pk, rule }).await?,
+            ))
+        }
+        Planned::UpdateWhere {
+            query,
+            changes,
+            rule,
+            max,
+            ..
+        } => {
+            if query.is_sliced() {
+                return Err(QueryError::Sliced(UPDATE_SLICED).into());
+            }
+            let query = typed::<M>(query)?;
+            let changes = write_part::<M, M::Changes>("Changes", changes)?;
+            let unit = UpdateWhereUnit::<M> {
+                query,
+                changes,
+                rule,
+                max,
+            };
+            Ok(Answer::Count(store.atomic(unit).await?))
+        }
+        Planned::DeleteWhere { query, .. } => {
+            let query = typed::<M>(query)?;
+            Ok(Answer::Deleted(
+                store.atomic(DeleteWhereUnit::<M> { query }).await?,
+            ))
+        }
+        Planned::ExpressionValues {
+            name,
+            pks,
+            read: rule,
+            ..
+        } => {
+            let keys = pks
+                .into_iter()
+                .map(|pk| read::<M, M::Pk>("a key", pk).and_then(|pk| key_of::<M>(&pk)))
+                .collect::<Result<Vec<_>, _>>()?;
+            // only the rows the caller may read
+            let visible = store.list(within::<M>(keys_in::<M>(keys), &rule)?).await?;
+            let pks = visible.iter().map(BridgeModel::pk).collect();
+            let values = store.expression_values::<M>(&name, pks).await?;
+            Ok(Answer::Values(
+                values
+                    .into_iter()
+                    .map(|(pk, value)| Ok((key_of::<M>(&pk)?, value)))
+                    .collect::<Result<_, StoreError>>()?,
+            ))
+        }
+    }
+}
+
+struct InsertUnit<M: BridgeModel> {
+    new: M::New,
+    after: Cond,
+}
+
+impl<M: BridgeModel> AtomicUnit for InsertUnit<M> {
+    type Output = M;
+
+    async fn run<S: Store>(self, store: &S) -> Result<M, StoreError> {
+        let stored = store.insert::<M>(self.new).await?;
+        if !holds::<M, S>(store, &stored.pk(), &self.after).await? {
+            return Err(not_allowed(M::LABEL));
+        }
+        Ok(stored)
+    }
+}
+
+struct UpdateUnit<M: BridgeModel> {
+    pk: M::Pk,
+    changes: M::Changes,
+    rule: Cond,
+}
+
+impl<M: BridgeModel> AtomicUnit for UpdateUnit<M> {
+    type Output = M;
+
+    async fn run<S: Store>(self, store: &S) -> Result<M, StoreError> {
+        // outside the narrowing: as a missing row (the store's own answer to one)
+        if !holds::<M, S>(store, &self.pk, &self.rule).await? {
+            return Err(StoreError::DoesNotExist {
+                model: M::LABEL.to_owned(),
+            });
+        }
+        let stored = store.update::<M>(self.pk.clone(), self.changes).await?;
+        if !holds::<M, S>(store, &self.pk, &self.rule).await? {
+            return Err(not_allowed(M::LABEL));
+        }
+        Ok(stored)
+    }
+}
+
+struct SaveUnit<M: BridgeModel> {
+    pk: M::Pk,
+    row: Value,
+    update: Option<Cond>,
+    insert: Option<Cond>,
+    readonly: Vec<&'static str>,
+    on_insert: Vec<(&'static str, Value)>,
+    marker: std::marker::PhantomData<fn() -> M>,
+}
+
+impl<M: BridgeModel> AtomicUnit for SaveUnit<M> {
+    type Output = M;
+
+    async fn run<S: Store>(self, store: &S) -> Result<M, StoreError> {
+        let SaveUnit {
+            pk,
+            mut row,
+            update,
+            insert,
+            readonly,
+            on_insert,
+            ..
+        } = self;
+        if let Some(rule) = &update
+            && holds::<M, S>(store, &pk, rule).await?
+        {
+            // an update: the fields a request may not set are as stored
+            let stored =
+                store
+                    .get::<M>(pk.clone())
+                    .await?
+                    .ok_or_else(|| StoreError::DoesNotExist {
+                        model: M::LABEL.to_owned(),
+                    })?;
+            let stored = row_of(&stored)?;
+            for name in &readonly {
+                if row.get(*name) != stored.get(*name) {
+                    return Err(not_allowed(&format!("{}.{name}", M::LABEL)));
+                }
+            }
+            let saved = store.save(write_part::<M, M>("the row", row)?).await?;
+            if !holds::<M, S>(store, &pk, rule).await? {
+                return Err(not_allowed(M::LABEL));
+            }
+            return Ok(saved);
+        }
+        // the key is taken by a row the caller may not update
+        if store.get::<M>(pk.clone()).await?.is_some() {
+            return Err(not_allowed(M::LABEL));
+        }
+        let Some(rule) = insert else {
+            return Err(not_allowed(M::LABEL));
+        };
+        let fields = row.as_object_mut().expect("a row is an object (planned)");
+        for name in &readonly {
+            let set = on_insert.iter().find(|(n, _)| n == name);
+            match set {
+                Some((_, value)) => {
+                    fields.insert((*name).to_owned(), value.clone());
+                }
+                None if fields.get(*name).is_some_and(|v| !v.is_null()) => {
+                    return Err(not_allowed(&format!("{}.{name}", M::LABEL)));
+                }
+                None => {}
+            }
+        }
+        let saved = store.save(write_part::<M, M>("the row", row)?).await?;
+        if !holds::<M, S>(store, &saved.pk(), &rule).await? {
+            return Err(not_allowed(M::LABEL));
+        }
+        Ok(saved)
+    }
+}
+
+struct DeleteUnit<M: BridgeModel> {
+    pk: M::Pk,
+    rule: Cond,
+}
+
+impl<M: BridgeModel> AtomicUnit for DeleteUnit<M> {
+    type Output = Deleted;
+
+    async fn run<S: Store>(self, store: &S) -> Result<Deleted, StoreError> {
+        // outside the narrowing: as a missing row, nothing deleted
+        if !holds::<M, S>(store, &self.pk, &self.rule).await? {
+            return Ok(Deleted::default());
+        }
+        store.delete::<M>(self.pk).await
+    }
+}
+
+struct UpdateWhereUnit<M: BridgeModel> {
+    query: Query<M>,
+    changes: M::Changes,
+    rule: Cond,
+    max: u64,
+}
+
+impl<M: BridgeModel> AtomicUnit for UpdateWhereUnit<M> {
+    type Output = u64;
+
+    async fn run<S: Store>(self, store: &S) -> Result<u64, StoreError> {
+        let max = self.max;
+        let rows: Vec<M> = store
+            .list(Query::from_raw(
+                self.query.into_raw().slice(0, Some(max.saturating_add(1))),
+            ))
+            .await?;
+        if rows.len() as u64 > max {
+            return Err(StoreError::Refused(format!(
+                "more than {max} rows: narrow the query"
+            )));
+        }
+        let keys = rows
+            .iter()
+            .map(|r| key_of::<M>(&r.pk()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let n = keys.len() as u64;
+        let these = typed::<M>(RawQuery {
+            filter: Some(keys_in::<M>(keys.clone())),
+            default_ordering: false,
+            ..RawQuery::default()
+        })?;
+        let changed = store.update_where(these, self.changes).await?;
+        // every row changed still within the narrowing
+        let kept = store
+            .count(within::<M>(keys_in::<M>(keys), &self.rule)?)
+            .await?;
+        if kept != n {
+            return Err(not_allowed(M::LABEL));
+        }
+        Ok(changed)
+    }
+}
+
+struct DeleteWhereUnit<M: BridgeModel> {
+    query: Query<M>,
+}
+
+impl<M: BridgeModel> AtomicUnit for DeleteWhereUnit<M> {
+    type Output = Deleted;
+
+    async fn run<S: Store>(self, store: &S) -> Result<Deleted, StoreError> {
+        store.delete_where(self.query).await
+    }
+}
+
+// a server's future is `Send` where there are threads: `serve` can be spawned
+#[cfg(not(target_arch = "wasm32"))]
+const _: fn() = || {
+    fn sent<F: Future + Send>(_: F) {}
+    #[allow(unreachable_code, clippy::diverging_sub_expression)]
+    fn check<T: Transport + 'static, S: Store, D: Dispatch>(t: T, s: &S, d: &D, p: &Policy<()>) {
+        sent(serve(t, s, d, p, (), Limits::default()));
+    }
+    let _ = check::<super::transport::Loopback, crate::MemoryStore, NoModels>;
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+struct NoModels;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Dispatch for NoModels {
+    fn visit<V: ModelVisitor>(&self, _: &str, visitor: V) -> Result<V::Output, V> {
+        Err(visitor)
+    }
+    fn schema(&self) -> &'static str {
+        ""
+    }
+    fn model(&self, _: &str) -> Option<&'static crate::ModelMeta> {
+        None
+    }
+}

@@ -67,14 +67,24 @@ def blocks(entities: dict) -> dict:
             functions.append(
                 f"async fn {function}<S: Store>(row: &{module}::Model, store: &S) -> Result<Value, StoreError> {{\n"
                 f"    let value = {call};\n    Ok({_converted(m['tree']['type'])})\n}}")
-            calls.append(f"                {name} => vec![\n"
-                         f"                    (\"SeaOrmStore\", outcome({function}(&row, sea).await)?),\n"
-                         f"                    (\"MemoryStore\", outcome({function}(&row, memory).await)?),\n"
-                         "                ],\n")
+            calls.append(f"                {name} => {{\n"
+                         "                    let mut found = vec![\n"
+                         f"                        (\"SeaOrmStore\", outcome({function}(&row, sea).await)?),\n"
+                         f"                        (\"MemoryStore\", outcome({function}(&row, memory).await)?),\n"
+                         "                    ];\n"
+                         "                    if let Some((on, extra)) = extra {\n"
+                         "                        // the row as that store gives it, and the member on that store\n"
+                         f"                        let row = extra.get::<{module}::Model>(key.clone()).await?;\n"
+                         f'                        let row = row.ok_or_else(|| format!("{label} pk {{pk}}: no such row on {{on}}"))?;\n'
+                         f"                        found.push((on, outcome({function}(&row, extra).await)?));\n"
+                         "                    }\n"
+                         "                    found\n"
+                         "                }\n")
+        uses = any(database(m["tree"]) != "none" for m in members)
         arms.append(
             f"        {types.rust_string(label)} => {{\n"
             f"            let key = {_KEYS[rust]};\n"
-            f"            let row = {module}::Entity::find_by_id(key).one(db).await?;\n"
+            f"            let row = {module}::Entity::find_by_id({'key.clone()' if uses else 'key'}).one(db).await?;\n"
             f'            let row = row.ok_or_else(|| format!("{label} pk {{pk}}: no such row"))?;\n'
             f"            match member {{\n{''.join(calls)}"
             "                _ => unreachable!(\"the table lists the members\"),\n"

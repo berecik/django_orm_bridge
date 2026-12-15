@@ -24,6 +24,19 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
   plan of a request: reads narrowed (ANDed), the target's read rule inside every relation step,
   `@expression` members only when named, the conditions writes must meet on the stored rows.
   `Q::all()`.
+- Support crate: `Store::atomic(unit)` and the trait `AtomicUnit`, one atomic unit of work
+  (`SeaOrmStore`: a transaction; `MemoryStore`: a snapshot restored on failure, units one at a
+  time); the default refuses, so a store of 0.4 builds unchanged.
+- Support crate, `remote`: `serve(transport, &store, &models, &policy, ctx, Limits)`, the server's
+  side of a connection: the handshake, requests planned by the `Policy` and carried out
+  concurrently (32 at once, then back-pressure), writes in one atomic unit checked on the stored
+  rows and undone on refusal, a row outside the narrowing answered as a missing one, an answer
+  over `max_rows` refused, a message over 1 MiB closing the connection with the reason
+  (`{"closing": ...}`, which `RemoteStore` reports). `Policy::allow_all` (tests, trusted callers).
+  `Dispatch` is now implemented by `visit` (a `ModelVisitor` gets the model's type);
+  `Transport::close` (default: nothing). Features `remote-tokio` (`remote::tokio::{connect,
+  accept}`, tokio-tungstenite) and `remote-web` (`remote::web::connect`, the browser's
+  WebSocket, on wasm32).
 - The generated crate: `src/remote.rs` behind its feature `remote` (`dispatch`, `Models`,
   `SCHEMA`, `models()`); a new `Cargo.toml` has the feature, an existing one is told the line to add
   ([docs/upgrading.md](docs/upgrading.md#upgrading-from-04)).

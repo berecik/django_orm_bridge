@@ -25,19 +25,19 @@ def test_the_dispatcher_is_generated_behind_the_feature(crate):
     # through the support crate: a cfg here would warn in a crate whose Cargo.toml lacks the feature
     assert "\ndjango_orm_bridge::remote_module!();\n" in lib
     assert "cfg(feature = \"remote\")" not in lib
-    # one arm per model, the label to the typed call
+    # one arm per model: the label to the model's type, for any visitor (the dispatcher, serve)
     for label in labels():
-        assert f'Some("{label}") => ' in text, label
-    assert text.count("dispatch_model::<") == len(labels())
-    assert '_ => Err(django_orm_bridge::remote::not_dispatched(&op)),' in text
-    assert ('Some("shop.Product") => {\n'
-            "            django_orm_bridge::remote::dispatch_model::<crate::generated::shop::product::Model, S>"
-            "(store, op).await\n        }") in text, text
+        assert f'"{label}" => Ok(visitor.visit::<' in text, label
+    assert text.count("visitor.visit::<") == len(labels())
+    assert "            _ => Err(visitor),\n" in text
+    assert '"shop.Product" => Ok(visitor.visit::<crate::generated::shop::product::Model>()),' in text, text
+    assert "pub async fn dispatch<S: Store>(store: &S, op: Op) -> Result<Answer, StoreError> {\n" \
+           "    Models.dispatch(store, op).await\n}" in text
     # the hash the handshake compares is the one `ensure_schema` checks
     assert "pub const SCHEMA: &str = crate::SCHEMA_VERSION.hash;" in text
     assert "pub fn models() -> &'static [&'static ModelMeta]" in text
     assert "pub struct Models;" in text
-    assert "impl django_orm_bridge::remote::Dispatch for Models {" in text
+    assert "impl Dispatch for Models {" in text
 
 
 def test_a_new_crate_has_the_feature(crate):

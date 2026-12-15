@@ -644,11 +644,8 @@ def _remote(apps: dict[str, list[_Entity]]) -> str:
     """`src/remote.rs`: the dispatcher of the data API, by label (the feature `remote`)."""
     models = [e for models in apps.values() for e in models]
     metas = "".join(f"    &<{e.path}::Model as django_orm_bridge::BridgeModel>::META,\n" for e in models)
-    arms = "".join(
-        f"        Some({types.rust_string(e.label)}) => {{\n"
-        f"            django_orm_bridge::remote::dispatch_model::<{e.path}::Model, S>(store, op).await\n"
-        "        }\n"
-        for e in models)
+    arms = "".join(f"            {types.rust_string(e.label)} => Ok(visitor.visit::<{e.path}::Model>()),\n"
+                   for e in models)
     return _render("remote.rs", {"header": HEADER_GENERATED, "metas": metas, "arms": arms})
 
 

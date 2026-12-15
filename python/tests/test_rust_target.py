@@ -277,7 +277,9 @@ def test_no_field_type_comes_from_seaorm(rendered):
 def test_cargo_features(rendered):
     cargo = tomllib.loads(rendered["Cargo.toml"])
     assert cargo["features"] == {"default": [], "seaorm": ["dep:sea-orm", "django_orm_bridge/seaorm"],
-                                 "remote": ["django_orm_bridge/remote"]}
+                                 "remote": ["django_orm_bridge/remote"],
+                                 "remote-tokio": ["remote", "django_orm_bridge/remote-tokio"],
+                                 "remote-web": ["remote", "django_orm_bridge/remote-web"]}
     assert cargo["dependencies"]["sea-orm"]["optional"] is True
 
 

@@ -181,7 +181,7 @@ pub enum Planned {
         rule: Cond,
     },
     /// `update_where` on `query` (narrowed by the update rule); every row changed must satisfy
-    /// `rule` after.
+    /// `rule` after. At most `max` rows (more is refused, nothing changed).
     UpdateWhere {
         /// The model's label.
         model: &'static str,
@@ -191,6 +191,8 @@ pub enum Planned {
         changes: Value,
         /// The update rule's condition.
         rule: Cond,
+        /// [`Policy::max_rows`].
+        max: u64,
     },
     /// `delete_where` on `query`, narrowed by the delete rule.
     DeleteWhere {
@@ -350,6 +352,40 @@ impl<C> Policy<C> {
         let setter: Setter<C> = Box::new(move |c| serde_json::to_value(value(c)));
         self.rules::<M>().on_insert.push((field.name, setter));
         self
+    }
+
+    /// Every operation on every model of `models` (a generated crate's `remote::models()`), every
+    /// row, every `@expression` member that reads no secret field: **for tests, and for a caller
+    /// the service trusts as itself** (another of its own processes). Secret fields stay where
+    /// they are: no policy lets them out.
+    pub fn allow_all<D: super::Dispatch>(models: &D, metas: &[&'static ModelMeta]) -> Policy<C>
+    where
+        C: 'static,
+    {
+        struct Allow<C>(Policy<C>);
+        impl<C: 'static> super::ModelVisitor for Allow<C> {
+            type Output = Policy<C>;
+            fn visit<M: BridgeModel>(self) -> Policy<C> {
+                let mut policy = self
+                    .0
+                    .read::<M, _>(|_| Some(Q::all()))
+                    .insert::<M, _>(|_| Some(Q::all()))
+                    .update::<M, _>(|_| Some(Q::all()))
+                    .delete::<M, _>(|_| Some(Q::all()));
+                for member in M::EXPRESSIONS.iter().filter(|m| !m.secret) {
+                    policy = policy.expression::<M>(member.name);
+                }
+                policy
+            }
+        }
+        let mut policy = Policy::deny_all();
+        for meta in metas {
+            policy = match models.visit(meta.label, Allow(policy)) {
+                Ok(policy) => policy,
+                Err(Allow(policy)) => policy,
+            };
+        }
+        policy
     }
 
     /// The most rows a `list` answers (default [`MAX_ROWS`]): a query with more is refused,
@@ -516,8 +552,10 @@ impl<C> Policy<C> {
                     op: crate::query::Op::Exact,
                     value: pk,
                 };
+                // a key is one row: no ordering (`Meta.ordering` that is not carried does not stop it)
                 let query = RawQuery {
                     filter: Some(key),
+                    default_ordering: false,
                     ..RawQuery::default()
                 };
                 Planned::Read {
@@ -605,6 +643,7 @@ impl<C> Policy<C> {
                     query: self.narrow(rules, ctx, query, rule.clone())?,
                     changes: Value::Object(changes),
                     rule,
+                    max: self.max_rows,
                 }
             }
             Op::DeleteWhere { query, .. } => {
@@ -616,6 +655,13 @@ impl<C> Policy<C> {
             }
             Op::ExpressionValues { name, pks, .. } => {
                 self.member(rules, &name)?;
+                if pks.len() > crate::query::MAX_IN {
+                    return Err(QueryError::TooLarge(format!(
+                        "more than {} keys in expression_values",
+                        crate::query::MAX_IN
+                    ))
+                    .into());
+                }
                 Planned::ExpressionValues {
                     model,
                     name,

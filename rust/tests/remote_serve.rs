@@ -1,0 +1,778 @@
+//! `serve` (feature `remote`): a `RemoteStore` and a server over the loopback, on a `MemoryStore`.
+//! Under an allow-all policy the client answers as the store behind it; a write that leaves the
+//! writer's rows is undone (Review Focus 2); a row outside the narrowing is a missing row, after
+//! the same store calls; and a slow or hostile peer meets the limits (Review Focus 4): 32 requests
+//! in flight, a message over 1 MiB, an answer over 1 000 rows.
+
+#![cfg(feature = "remote")]
+
+mod library;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use django_orm_bridge::remote::protocol::{Hello, Welcome};
+use django_orm_bridge::remote::transport::{Loopback, Transport, loopback};
+use django_orm_bridge::remote::{
+    Dispatch, Limits, ModelVisitor, Policy, RemoteStore, ServeError, serve,
+};
+use django_orm_bridge::{
+    AtomicUnit, BridgeModel, Deleted, MemoryStore, ModelMeta, Q, Query, QuerySet, Store,
+    StoreError, Value,
+};
+use library::{Author, Badge, Book, BookTags, Loan, Note, Review, Tag, author, book, row};
+use serde_json::json;
+
+const SCHEMA: &str = "library-schema";
+
+/// The library's models, as a generated crate's `Models`.
+struct Library;
+
+impl Dispatch for Library {
+    fn visit<V: ModelVisitor>(&self, label: &str, visitor: V) -> Result<V::Output, V> {
+        Ok(match label {
+            "library.Author" => visitor.visit::<Author>(),
+            "library.Book" => visitor.visit::<Book>(),
+            "library.Tag" => visitor.visit::<Tag>(),
+            "library.BookTags" => visitor.visit::<BookTags>(),
+            "library.Review" => visitor.visit::<Review>(),
+            "library.Loan" => visitor.visit::<Loan>(),
+            "library.Note" => visitor.visit::<Note>(),
+            "library.Badge" => visitor.visit::<Badge>(),
+            _ => return Err(visitor),
+        })
+    }
+
+    fn schema(&self) -> &'static str {
+        SCHEMA
+    }
+
+    fn model(&self, label: &str) -> Option<&'static ModelMeta> {
+        library::REGISTRY.iter().find(|m| m.label == label)
+    }
+}
+
+/// The caller: an author.
+#[derive(Clone)]
+struct Reader {
+    author: i64,
+}
+
+fn allow<M: BridgeModel>(policy: Policy<Reader>) -> Policy<Reader> {
+    let mut policy = policy
+        .read::<M, _>(|_| Some(Q::all()))
+        .insert::<M, _>(|_| Some(Q::all()))
+        .update::<M, _>(|_| Some(Q::all()))
+        .delete::<M, _>(|_| Some(Q::all()));
+    for member in M::EXPRESSIONS {
+        policy = policy.expression::<M>(member.name);
+    }
+    policy
+}
+
+fn allow_all() -> Policy<Reader> {
+    let p = Policy::deny_all();
+    let p = allow::<Author>(allow::<Book>(allow::<Tag>(allow::<BookTags>(p))));
+    allow::<Review>(allow::<Loan>(allow::<Note>(allow::<Badge>(p))))
+}
+
+/// A reader of every author; a writer of their own books only.
+fn own_books() -> Policy<Reader> {
+    Policy::deny_all()
+        .read::<Author, _>(|_| Some(Q::all()))
+        .read::<Book, _>(|r: &Reader| Some(book::AUTHOR_ID.exact(r.author)))
+        .insert::<Book, _>(|r: &Reader| Some(book::AUTHOR_ID.exact(r.author)))
+        .update::<Book, _>(|r: &Reader| Some(book::AUTHOR_ID.exact(r.author)))
+        .delete::<Book, _>(|r: &Reader| Some(book::AUTHOR_ID.exact(r.author)))
+}
+
+/// A client on a server of `store` under `policy`, for `reader`; the server's task.
+async fn client<S: Store + 'static>(
+    store: Arc<S>,
+    policy: Policy<Reader>,
+    reader: Reader,
+    limits: Limits,
+) -> (RemoteStore, tokio::task::JoinHandle<Result<(), ServeError>>) {
+    let (near, far) = loopback();
+    let server =
+        tokio::spawn(async move { serve(far, &*store, &Library, &policy, reader, limits).await });
+    let (remote, driver) = RemoteStore::connect(near, SCHEMA).await.expect("welcomed");
+    tokio::spawn(driver);
+    (remote, server)
+}
+
+async fn mine(policy: Policy<Reader>, author: i64) -> (RemoteStore, Arc<MemoryStore>) {
+    let store = Arc::new(library::store());
+    let (remote, _server) =
+        client(store.clone(), policy, Reader { author }, Limits::default()).await;
+    (remote, store)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn under_an_allow_all_policy_the_client_answers_as_the_store() {
+    let (remote, store) = mine(allow_all(), 1).await;
+    let books = || Query::<Book>::all();
+    let queries = [
+        books(),
+        books().filter(book::PAGES.gt(60)).unwrap(),
+        books()
+            .exclude(book::PAGES.gt(60))
+            .unwrap()
+            .order_by([book::TITLE.desc()])
+            .unwrap(),
+        books()
+            .filter(book::TAGS.via(library::tag::SLUG.exact("fun")))
+            .unwrap(),
+        books()
+            .filter(!book::REVIEWS.exists())
+            .unwrap()
+            .order_by([book::ID.asc()])
+            .unwrap()
+            .slice(1, Some(3)),
+        books()
+            .filter(book::AUTHOR.via(author::NAME.icontains("ë")))
+            .unwrap(),
+    ];
+    for q in queries {
+        assert_eq!(
+            remote.list(q.clone()).await.unwrap(),
+            store.list(q.clone()).await.unwrap(),
+            "{q:?}"
+        );
+        assert_eq!(
+            remote.count(q.clone()).await.unwrap(),
+            store.count(q.clone()).await.unwrap(),
+            "{q:?}"
+        );
+    }
+    // a queryset on the remote store, Django's interface
+    let first = QuerySet::<Book, _>::new(&remote)
+        .order_by([book::TITLE.asc()])
+        .first()
+        .await
+        .unwrap();
+    assert_eq!(
+        first,
+        QuerySet::<Book, _>::new(&*store)
+            .order_by([book::TITLE.asc()])
+            .first()
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        remote.get::<Book>(3).await.unwrap(),
+        store.get::<Book>(3).await.unwrap()
+    );
+    assert_eq!(remote.get::<Book>(99).await.unwrap(), None);
+    // writes, through the server's atomic unit
+    let written = remote
+        .insert::<Book>(row(
+            json!({"author_id": 3, "title": "New", "pages": 1, "price": null}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get::<Book>(written.id).await.unwrap(),
+        Some(written.clone())
+    );
+    let changed = remote
+        .update::<Book>(written.id, row(json!({"title": "Renamed"})))
+        .await
+        .unwrap();
+    assert_eq!(changed.title, "Renamed");
+    assert_eq!(
+        remote
+            .update_where(
+                books().filter(book::ID.exact(written.id)).unwrap(),
+                row(json!({"pages": 7}))
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        remote.delete::<Book>(written.id).await.unwrap(),
+        Deleted::from_counts([("library.Book".into(), 1)])
+    );
+    // the expression values the store holds
+    store
+        .load_expression_values::<Author>("book_count", [(1, json!(2)), (2, json!(2))])
+        .unwrap();
+    assert_eq!(
+        remote
+            .expression_values::<Author>("book_count", vec![1, 2])
+            .await
+            .unwrap(),
+        [(1, json!(2)), (2, json!(2))]
+    );
+}
+
+/// Review Focus 2: a write that moves a row out of the writer's narrowing is refused and leaves
+/// nothing behind.
+#[tokio::test]
+async fn a_write_that_leaves_the_writers_rows_is_undone() {
+    let (remote, store) = mine(own_books(), 1).await;
+    let before = store.rows_json("library.Book").unwrap();
+    let refused =
+        |e: StoreError| assert_eq!(e, StoreError::Refused("library.Book: not allowed".into()));
+    // an update moving my book to another author
+    refused(
+        remote
+            .update::<Book>(1, row(json!({"author_id": 2})))
+            .await
+            .unwrap_err(),
+    );
+    // a bulk update moving them all
+    let all_mine = Query::<Book>::all();
+    refused(
+        remote
+            .update_where(all_mine, row(json!({"author_id": 2})))
+            .await
+            .unwrap_err(),
+    );
+    // an insert of another's book
+    refused(
+        remote
+            .insert::<Book>(row(
+                json!({"author_id": 2, "title": "x", "pages": 1, "price": null}),
+            ))
+            .await
+            .unwrap_err(),
+    );
+    // a save that moves it
+    let mut book: Book = store.get::<Book>(1).await.unwrap().unwrap();
+    book.author_id = 2;
+    refused(remote.save(book).await.unwrap_err());
+    assert_eq!(store.rows_json("library.Book").unwrap(), before);
+    // within the narrowing, the same writes go through
+    let mine = remote
+        .update::<Book>(1, row(json!({"title": "Mine"})))
+        .await
+        .unwrap();
+    assert_eq!((mine.author_id, mine.title.as_str()), (1, "Mine"));
+}
+
+#[tokio::test]
+async fn a_row_outside_the_narrowing_is_a_missing_row() {
+    let counting = Arc::new(Counting::new());
+    let (remote, _server) = client(
+        counting.clone(),
+        own_books(),
+        Reader { author: 1 },
+        Limits::default(),
+    )
+    .await;
+    // book 3 is author 2's; book 99 does not exist
+    let mut seen = Vec::new();
+    for pk in [3, 99] {
+        let before = counting.calls();
+        let got = remote.get::<Book>(pk).await;
+        let updated = remote.update::<Book>(pk, row(json!({"title": "x"}))).await;
+        let deleted = remote.delete::<Book>(pk).await;
+        seen.push((got, updated, deleted, counting.calls() - before));
+    }
+    assert_eq!(seen[0], seen[1]);
+    let (got, updated, deleted, _) = &seen[0];
+    assert_eq!(got, &Ok(None));
+    assert_eq!(
+        updated,
+        &Err(StoreError::DoesNotExist {
+            model: "library.Book".into()
+        })
+    );
+    assert_eq!(deleted, &Ok(Deleted::default()));
+    // and the list, the count: the other author's rows are not there
+    assert_eq!(remote.count(Query::<Book>::all()).await.unwrap(), 2);
+}
+
+/// Review Focus 3, through the server: a member not named is refused; a named one answers only
+/// the rows the caller may read.
+#[tokio::test]
+async fn an_expression_through_the_server() {
+    let (remote, store) = mine(
+        own_books()
+            .expression::<Author>("book_count")
+            .read::<Author, _>(|r: &Reader| Some(author::ID.exact(r.author))),
+        1,
+    )
+    .await;
+    store
+        .load_expression_values::<Author>("book_count", [(1, json!(2)), (2, json!(2))])
+        .unwrap();
+    assert_eq!(
+        remote
+            .expression_values::<Author>("book_count", vec![1, 2])
+            .await
+            .unwrap(),
+        [(1, json!(2))]
+    );
+    let (remote, _) = mine(own_books(), 1).await;
+    assert_eq!(
+        remote
+            .expression_values::<Author>("book_count", vec![1])
+            .await
+            .unwrap_err(),
+        StoreError::Refused("library.Author.book_count: not allowed".into())
+    );
+}
+
+#[tokio::test]
+async fn deny_all_refuses_every_operation() {
+    let (remote, _) = mine(Policy::deny_all(), 1).await;
+    let refused = |model: &str| StoreError::Refused(format!("{model}: not allowed"));
+    assert_eq!(
+        remote.get::<Book>(1).await.unwrap_err(),
+        refused("library.Book")
+    );
+    assert_eq!(
+        remote.list(Query::<Tag>::all()).await.unwrap_err(),
+        refused("library.Tag")
+    );
+    assert_eq!(
+        remote.count(Query::<Author>::all()).await.unwrap_err(),
+        refused("library.Author")
+    );
+    assert_eq!(
+        remote.update::<Book>(1, row(json!({}))).await.unwrap_err(),
+        refused("library.Book")
+    );
+    assert_eq!(
+        remote.delete::<Review>(1).await.unwrap_err(),
+        refused("library.Review")
+    );
+    assert_eq!(
+        remote.delete_where(Query::<Note>::all()).await.unwrap_err(),
+        refused("library.Note")
+    );
+}
+
+#[tokio::test]
+async fn an_answer_over_the_row_limit_is_refused_never_cut() {
+    let store = MemoryStore::new(library::REGISTRY);
+    store
+        .load_json(
+            "library.Author",
+            [json!({"id": 1, "name": "a", "born": null, "home": null})],
+        )
+        .unwrap();
+    store
+        .load_json(
+            "library.Book",
+            (1..=5_000).map(
+                |id| json!({"id": id, "author_id": 1, "title": "t", "pages": null, "price": null}),
+            ),
+        )
+        .unwrap();
+    store.mark_all_complete().unwrap();
+    let (remote, _server) = client(
+        Arc::new(store),
+        allow_all(),
+        Reader { author: 1 },
+        Limits::default(),
+    )
+    .await;
+    assert_eq!(
+        remote.list(Query::<Book>::all()).await.unwrap_err(),
+        StoreError::Refused("more than 1000 rows: slice the query".into())
+    );
+    let page = Query::<Book>::all()
+        .order_by([book::ID.asc()])
+        .unwrap()
+        .slice(1_000, Some(2_000));
+    let rows = remote.list(page).await.unwrap();
+    assert_eq!((rows.len(), rows[0].id), (1_000, 1_001));
+    assert_eq!(remote.count(Query::<Book>::all()).await.unwrap(), 5_000);
+    // a bulk update of them all: refused too, nothing changed
+    assert_eq!(
+        remote
+            .update_where(Query::<Book>::all(), row(json!({"pages": 1})))
+            .await
+            .unwrap_err(),
+        StoreError::Refused("more than 1000 rows: narrow the query".into())
+    );
+}
+
+// --- the raw peer --------------------------------------------------------------------------------
+
+async fn greet(peer: &mut Loopback, schema: &str, protocol: u32) -> Welcome {
+    peer.send(
+        serde_json::to_string(&Hello {
+            protocol,
+            schema: schema.into(),
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    serde_json::from_str(&peer.recv().await.unwrap().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn the_handshake_refuses_another_schema_or_protocol() {
+    for (schema, protocol, part) in [
+        ("other-schema", 1, "other-schema"),
+        (SCHEMA, 2, "protocol 2"),
+    ] {
+        let (mut peer, far) = loopback();
+        let store = library::store();
+        let server = tokio::spawn(async move {
+            serve(
+                far,
+                &store,
+                &Library,
+                &allow_all(),
+                Reader { author: 1 },
+                Limits::default(),
+            )
+            .await
+        });
+        let Welcome::Refused {
+            reason,
+            schema: ours,
+            ..
+        } = greet(&mut peer, schema, protocol).await
+        else {
+            panic!()
+        };
+        assert!(reason.contains(part), "{reason}");
+        assert!(protocol == 2 || reason.contains(SCHEMA), "{reason}");
+        assert_eq!(ours, SCHEMA);
+        assert!(matches!(
+            server.await.unwrap(),
+            Err(ServeError::Handshake(_))
+        ));
+    }
+    // and the client names both hashes
+    let (near, far) = loopback();
+    let store = library::store();
+    tokio::spawn(async move {
+        serve(
+            far,
+            &store,
+            &Library,
+            &allow_all(),
+            Reader { author: 1 },
+            Limits::default(),
+        )
+        .await
+    });
+    let err = RemoteStore::connect(near, "client-schema")
+        .await
+        .unwrap_err();
+    let StoreError::Refused(text) = &err else {
+        panic!("{err:?}")
+    };
+    assert!(
+        text.contains("client-schema") && text.contains(SCHEMA),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_message_over_the_limit_closes_the_connection_with_the_reason() {
+    let (near, far) = loopback();
+    let store = library::store();
+    let server = tokio::spawn(async move {
+        serve(
+            far,
+            &store,
+            &Library,
+            &allow_all(),
+            Reader { author: 1 },
+            Limits::default(),
+        )
+        .await
+    });
+    let (remote, driver) = RemoteStore::connect(near, SCHEMA).await.unwrap();
+    let driver = tokio::spawn(driver);
+    // a 2 MiB title
+    let big = "x".repeat(2 << 20);
+    let err = remote
+        .insert::<Book>(row(json!({"author_id": 1, "title": big})))
+        .await
+        .unwrap_err();
+    let StoreError::Unavailable(text) = &err else {
+        panic!("{err:?}")
+    };
+    assert!(
+        text.starts_with("the server closed the connection: a message of ")
+            && text.ends_with("over the limit of 1048576"),
+        "{text}"
+    );
+    assert!(matches!(
+        server.await.unwrap(),
+        Err(ServeError::MessageTooLarge {
+            limit: 1_048_576,
+            ..
+        })
+    ));
+    assert!(driver.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn a_message_that_is_no_request() {
+    let (mut peer, far) = loopback();
+    let store = library::store();
+    let server = tokio::spawn(async move {
+        serve(
+            far,
+            &store,
+            &Library,
+            &allow_all(),
+            Reader { author: 1 },
+            Limits::default(),
+        )
+        .await
+    });
+    assert!(matches!(
+        greet(&mut peer, SCHEMA, 1).await,
+        Welcome::Accepted { .. }
+    ));
+    // with an id: answered, refused; the connection stays
+    peer.send(r#"{"id":5,"op":"truncate","model":"library.Book"}"#.into())
+        .await
+        .unwrap();
+    let answer: Value = serde_json::from_str(&peer.recv().await.unwrap().unwrap()).unwrap();
+    assert_eq!(answer["id"], 5);
+    assert_eq!(answer["error"]["kind"], "refused");
+    peer.send(r#"{"id":6,"op":"count","model":"library.Book","query":{}}"#.into())
+        .await
+        .unwrap();
+    let answer: Value = serde_json::from_str(&peer.recv().await.unwrap().unwrap()).unwrap();
+    assert_eq!(answer, json!({"id": 6, "ok": {"count": 4}}));
+    // without one: closed, with the reason
+    peer.send("garbage".into()).await.unwrap();
+    let closing: Value = serde_json::from_str(&peer.recv().await.unwrap().unwrap()).unwrap();
+    assert!(
+        closing["closing"].as_str().unwrap().contains("no id"),
+        "{closing}"
+    );
+    assert!(matches!(
+        server.await.unwrap(),
+        Err(ServeError::Protocol(_))
+    ));
+}
+
+/// Review Focus 4: 32 requests at once; the 33rd is not read until one is answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_most_32_requests_run_at_once() {
+    let gated = Arc::new(Gated::default());
+    let (mut peer, far) = loopback();
+    let store = gated.clone();
+    let server = tokio::spawn(async move {
+        serve(
+            far,
+            &*store,
+            &Library,
+            &allow_all(),
+            Reader { author: 1 },
+            Limits::default(),
+        )
+        .await
+    });
+    assert!(matches!(
+        greet(&mut peer, SCHEMA, 1).await,
+        Welcome::Accepted { .. }
+    ));
+    for id in 1..=40 {
+        peer.send(
+            json!({"id": id, "op": "count", "model": "library.Book", "query": {}}).to_string(),
+        )
+        .await
+        .unwrap();
+    }
+    for _ in 0..200 {
+        if gated.started.load(Ordering::SeqCst) >= 32 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(gated.started.load(Ordering::SeqCst), 32);
+    gated.open.store(true, Ordering::SeqCst);
+    let mut ids = Vec::new();
+    for _ in 1..=40 {
+        let answer: Value = serde_json::from_str(&peer.recv().await.unwrap().unwrap()).unwrap();
+        assert_eq!(answer["ok"], json!({"count": 4}), "{answer}");
+        ids.push(answer["id"].as_u64().unwrap());
+    }
+    ids.sort();
+    assert_eq!(ids, (1..=40).collect::<Vec<_>>());
+    assert_eq!(gated.started.load(Ordering::SeqCst), 40);
+    drop(peer);
+    assert!(server.await.unwrap().is_ok());
+}
+
+// --- stores for the tests ------------------------------------------------------------------------
+
+/// A store that counts its calls (atomic units run on it, counted too).
+struct Counting {
+    inner: MemoryStore,
+    calls: AtomicUsize,
+}
+
+impl Counting {
+    fn new() -> Counting {
+        Counting {
+            inner: library::store(),
+            calls: AtomicUsize::new(0),
+        }
+    }
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+    fn call(&self) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A store whose `count` waits until the gate opens, counting the calls that started.
+#[derive(Default)]
+struct Gated {
+    started: AtomicUsize,
+    open: AtomicBool,
+}
+
+macro_rules! delegate {
+    ($store:ty, $inner:expr, $before:ident) => {
+        impl Store for $store {
+            async fn get<M: BridgeModel>(&self, pk: M::Pk) -> Result<Option<M>, StoreError> {
+                self.$before().await;
+                $inner(self).get(pk).await
+            }
+            async fn list<M: BridgeModel>(&self, query: Query<M>) -> Result<Vec<M>, StoreError> {
+                self.$before().await;
+                $inner(self).list(query).await
+            }
+            async fn count<M: BridgeModel>(&self, query: Query<M>) -> Result<u64, StoreError> {
+                self.$before().await;
+                $inner(self).count(query).await
+            }
+            async fn insert<M: BridgeModel>(&self, new: M::New) -> Result<M, StoreError> {
+                self.$before().await;
+                $inner(self).insert(new).await
+            }
+            async fn update<M: BridgeModel>(
+                &self,
+                pk: M::Pk,
+                changes: M::Changes,
+            ) -> Result<M, StoreError> {
+                self.$before().await;
+                $inner(self).update(pk, changes).await
+            }
+            async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
+                self.$before().await;
+                $inner(self).save(row).await
+            }
+            async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<Deleted, StoreError> {
+                self.$before().await;
+                $inner(self).delete::<M>(pk).await
+            }
+            async fn expression_values<M: BridgeModel>(
+                &self,
+                name: &str,
+                pks: Vec<M::Pk>,
+            ) -> Result<Vec<(M::Pk, Value)>, StoreError> {
+                self.$before().await;
+                $inner(self).expression_values::<M>(name, pks).await
+            }
+            async fn update_where<M: BridgeModel>(
+                &self,
+                query: Query<M>,
+                changes: M::Changes,
+            ) -> Result<u64, StoreError> {
+                self.$before().await;
+                $inner(self).update_where(query, changes).await
+            }
+            async fn delete_where<M: BridgeModel>(
+                &self,
+                query: Query<M>,
+            ) -> Result<Deleted, StoreError> {
+                self.$before().await;
+                $inner(self).delete_where(query).await
+            }
+            async fn atomic<U: AtomicUnit>(&self, unit: U) -> Result<U::Output, StoreError> {
+                unit.run(self).await
+            }
+        }
+    };
+}
+
+impl Counting {
+    async fn before(&self) {
+        self.call();
+    }
+}
+
+static GATED_ROWS: std::sync::OnceLock<MemoryStore> = std::sync::OnceLock::new();
+
+impl Gated {
+    async fn before(&self) {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        while !self.open.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+}
+
+fn gated_rows(_: &Gated) -> &'static MemoryStore {
+    GATED_ROWS.get_or_init(library::store)
+}
+
+fn counting_rows(s: &Counting) -> &MemoryStore {
+    &s.inner
+}
+
+delegate!(Counting, counting_rows, before);
+delegate!(Gated, gated_rows, before);
+
+/// A real WebSocket on localhost (feature `remote-tokio`): the same client, the same server.
+#[cfg(feature = "remote-tokio")]
+#[tokio::test(flavor = "multi_thread")]
+async fn over_a_websocket_on_localhost() {
+    use django_orm_bridge::remote::tokio::{accept, connect};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let store = Arc::new(library::store());
+    let served = store.clone();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let socket = accept(stream).await.unwrap();
+        serve(
+            socket,
+            &*served,
+            &Library,
+            &allow_all(),
+            Reader { author: 1 },
+            Limits::default(),
+        )
+        .await
+    });
+    let socket = connect(
+        &format!("ws://{address}/data"),
+        [("authorization", "Bearer t")],
+    )
+    .await
+    .unwrap();
+    let (remote, driver) = RemoteStore::connect(socket, SCHEMA).await.unwrap();
+    let driver = tokio::spawn(driver);
+    let q = Query::<Book>::all()
+        .filter(book::PAGES.gt(60))
+        .unwrap()
+        .order_by([book::ID.asc()])
+        .unwrap();
+    assert_eq!(
+        remote.list(q.clone()).await.unwrap(),
+        store.list(q).await.unwrap()
+    );
+    assert_eq!(
+        remote.get::<Book>(3).await.unwrap(),
+        store.get::<Book>(3).await.unwrap()
+    );
+    drop(remote);
+    assert_eq!(driver.await.unwrap(), Ok(()));
+    let ended = server.await.unwrap();
+    assert!(ended.is_ok(), "{ended:?}");
+}
