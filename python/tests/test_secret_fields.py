@@ -299,3 +299,78 @@ def test_a_description_carrying_an_expression_over_a_secret_marks_it(desc):
                                "sql": '(SELECT SUBSTRING(U0."password", 1, 40) FROM "shapes_account" U0)'})
     text = render(desc).always["src/generated/shapes/account.rs"]
     assert re.search(r'ExpressionMeta::new\("pw_head", [^)]*\)\s*\.secret\(\),', text), text
+
+
+# the check fails closed: every way around the tree walk is refused (review of the fix)
+
+def _refused(monkeypatch, model, name, expr, returns="str"):
+    _with_expression(monkeypatch, model, name, expr, returns)
+    with pytest.raises(ExportError, match=re.escape(f"{model._meta.label}.{name}: ")) as found:
+        describe()
+    text = str(found.value)
+    assert "secret" in text, text
+    return text
+
+
+def test_a_subquery_ordered_by_a_secret_is_refused(monkeypatch):
+    from django.db.models import OuterRef, Subquery
+    from tests.example.shapes.models import AccountProxy
+
+    # which account comes first by password: an oracle on the hashes' order
+    first = Subquery(AccountProxy.objects.exclude(pk=OuterRef("owner")).order_by("password").values("username")[:1])
+    text = _refused(monkeypatch, Token, "first_by_pw", first)
+    assert "shapes.Account.password" in text, text
+
+
+def test_a_union_is_refused(monkeypatch):
+    from django.db.models import Subquery
+    from tests.example.shapes.models import AccountProxy
+
+    union = AccountProxy.objects.values("password").union(AccountProxy.objects.values("username"))
+    _refused(monkeypatch, Token, "either", Subquery(union.values("password")[:1]))
+
+
+def test_extra_sql_is_refused(monkeypatch):
+    from django.db.models import Subquery
+    from tests.example.shapes.models import AccountProxy
+
+    extra = AccountProxy.objects.extra(select={"p": "username"}).values("p")[:1]
+    text = _refused(monkeypatch, Token, "extra_sql", Subquery(extra))
+    assert "cannot be checked" in text, text
+
+
+def test_raw_sql_is_refused(monkeypatch):
+    from django.db.models.expressions import RawSQL
+
+    text = _refused(monkeypatch, Token, "raw", RawSQL("SELECT 'x'", []))
+    assert "cannot be checked" in text, text
+
+
+def test_an_expression_the_check_cannot_walk_is_refused(monkeypatch):
+    import django_orm_bridge.export as export
+
+    def broken(node):
+        raise RuntimeError("cannot walk")
+        yield
+
+    monkeypatch.setattr(export, "_columns", broken)
+    # the first expression member exported stops the export: none passes unchecked
+    with pytest.raises(ExportError, match=r"^\w+\.\w+\.\w+: the expression cannot be checked for secret fields "
+                                          r"\(cannot walk\)$"):
+        describe()
+
+
+def test_a_secret_two_relations_away_is_refused(monkeypatch):
+    from tests.example.shapes.models import Profile
+
+    text = _refused(monkeypatch, Profile, "owner_pw_len", Length("token__owner__password"), "int")
+    assert "shapes.Account.password" in text, text
+
+
+def test_the_sql_net_catches_what_the_walk_misses(monkeypatch):
+    import django_orm_bridge.export as export
+
+    # the walk sees nothing; the compiled SQL still names the secret column of an involved table
+    monkeypatch.setattr(export, "_columns", lambda node: iter(()))
+    text = _refused(monkeypatch, Account, "pw_len", Length("password"), "int")
+    assert '"shapes_account"."password"' in text or "password" in text, text

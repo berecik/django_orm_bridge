@@ -27,7 +27,7 @@ from django.core import checks
 from django.core.exceptions import FieldDoesNotExist
 
 from .decorators import members_of
-from .export import secret_reads
+from .export import ExportError, checked_secret_reads
 from .models import SharedManager, is_shared_model
 from .translate import TranslationError, _Translator, translate
 
@@ -140,13 +140,10 @@ def check_model(model) -> list[checks.CheckMessage]:
         if member.kind != "expression":
             continue
         try:
-            read = secret_reads(model, member)
-        except Exception:
-            continue   # an expression that does not resolve: the export says why
-        if read:
+            checked_secret_reads(model, member)
+        except ExportError as error:
             found.append(checks.Error(
-                f"{label}.{member.name}: an @expression may not read a secret field ({', '.join(read)})",
-                hint="compute it in the service, or leave the secret out of the expression",
+                str(error), hint="compute it in the service, or leave the secret out of the expression",
                 obj=model, id="orm_bridge.E004"))
     for member in _generated_shared(model):
         where = f"{label}.{member.name}"

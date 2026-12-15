@@ -34,7 +34,10 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
   a secret field (<app.Model.field>)`, also the system check `orm_bridge.E004`; its value, or a
   condition or an ordering on it, would be an oracle on the secret. A description that carries one
   anyway gets it marked (`ExpressionMeta::secret`), and no query read from data nor the data API
-  uses it. A primary key cannot be secret (refused at export).
+  uses it. A primary key cannot be secret (refused at export). The check fails closed: two nets
+  (the resolved query walked, orderings by name and combined queries included; and its compiled
+  SQL searched for a secret column of a table in it), and an expression it cannot analyse (raw
+  SQL, `extra()`, anything it cannot see into) is refused, native ones too.
 - `RawQuery::validate` checks the condition before folding it to its canonical form, so a part the
   folding drops (`or` with `all`) is checked too.
 - A query read from data (`RawQuery::validate`, a `Query<M>` deserialised) cannot order by a

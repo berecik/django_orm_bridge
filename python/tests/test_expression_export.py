@@ -50,8 +50,11 @@ def test_native_expression_keeps_sql_and_a_failure_drops_it():
 
     assert "sql" in _member(Shop, make("native"), connection)
 
+    # an expression the secret check cannot analyse is refused, native or not (it fails closed;
+    # before 0.5 a native one whose SQL failed was exported without it)
     bad = make("native"); bad.expr = Broken()
-    assert "sql" not in _member(Shop, bad, connection)
+    with pytest.raises(ExportError, match=r"shop\.Shop\.total: the expression cannot be checked for secret fields"):
+        _member(Shop, bad, connection)
     bad.rust = "generated"
-    with pytest.raises(ExportError, match=r"shop\.Shop\.total: cannot compile the expression to SQL: "):
+    with pytest.raises(ExportError, match=r"shop\.Shop\.total: the expression cannot be checked for secret fields"):
         _member(Shop, bad, connection)
