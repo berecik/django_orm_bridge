@@ -10,6 +10,7 @@ overview is the [README](../README.md); a complete, tested program is
 | [generated-crate.md](generated-crate.md) | The crate `generate` writes: files, the plain and `seaorm` builds, the two-file rule, WebAssembly, the interface, metadata and field handles |
 | [json-form.md](json-form.md) | How a model serialises: Django's own text for every field kind |
 | [decorators.md](decorators.md) | `@shared` (the accepted Python subset and every refusal), `@expression`, `rust="native"` |
+| [shared-model.md](shared-model.md) | `SharedModel`: the shared interface in Python (`Model.shared`, `shared_view`), the system checks, the interface's table |
 | [queries.md](queries.md) | `Query<M>`: every lookup, Django's rules, the store contract, limits, lookups across relations, the JSON form |
 | [django-interface.md](django-interface.md) | `Model::objects(&store)`, querysets, relation accessors, `save`/`delete`, `New`/`Changes`, errors |
 | [stores.md](stores.md) | The `Store` trait and its contract, `MemoryStore`, `SeaOrmStore`, known limits, planned additions |

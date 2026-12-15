@@ -8,14 +8,20 @@
 //! and `BRIDGE_MEDIA_URL` set to Django's `MEDIA_URL` when a member builds file URLs. Without
 //! `BRIDGE_PARITY_FILE` it is skipped. A row on which the Python member raised an accepted
 //! exception (division by zero, overflow) is not compared, but a file with entries must compare one.
+//! A member that uses the database is answered by `SeaOrmStore` and by a `MemoryStore` holding the
+//! same rows; a row is compared as its key, a queryset as the keys of its rows (in order, or as a
+//! set when the Python queryset is not ordered), and `DoesNotExist` or `MultipleObjectsReturned`
+//! as Python's `{"error": ...}`.
 
 use library_models as models;
+use django_orm_bridge::{BridgeModel, MemoryStore, SeaOrmStore, Store, StoreError};
 use sea_orm::entity::prelude::*;
 use sea_orm::{Database, DatabaseConnection};
 use serde_json::Value;
 
 /// The members compared, per model: those with a generated body.
 const MEMBERS: &[(&str, &[&str])] = &[
+    ("library.Author", &["latest_title"]),
     ("library.Book", &["display_title"]),
 ];
 
@@ -58,6 +64,69 @@ impl<T: Py> Py for Option<T> {
     }
 }
 
+impl<T: Py> Py for Vec<T> {
+    fn py(&self) -> Value {
+        Value::Array(self.iter().map(Py::py).collect())
+    }
+}
+
+/// A row as the parity file writes it: its key.
+fn key<M: BridgeModel>(row: &M) -> Value {
+    serde_json::to_value(row.pk()).expect("a key has a JSON form")
+}
+
+fn keys<M: BridgeModel>(rows: &[M]) -> Value {
+    Value::Array(rows.iter().map(key).collect())
+}
+
+/// Django's `DoesNotExist` and `MultipleObjectsReturned` as the parity file writes them.
+fn outcome(found: Result<Value, StoreError>) -> Result<Value, StoreError> {
+    match found {
+        Err(StoreError::DoesNotExist { .. }) => Ok(serde_json::json!({ "error": "DoesNotExist" })),
+        Err(StoreError::MultipleObjectsReturned { .. }) => Ok(serde_json::json!({ "error": "MultipleObjectsReturned" })),
+        other => other,
+    }
+}
+
+async fn library_author_latest_title<S: Store>(row: &models::library::author::Model, store: &S) -> Result<Value, StoreError> {
+    let value = models::library::author::Generated(row).latest_title(store).await?;
+    Ok(value.py())
+}
+
+/// Every row of every model and the values of their `@expression` members, read from the
+/// database, in a `MemoryStore`.
+async fn memory_store(sea: &SeaOrmStore) -> Result<MemoryStore, Box<dyn std::error::Error>> {
+    let memory = MemoryStore::new(models::registry());
+    let rows = models::library::author::Model::objects(sea).order_by([]).to_vec().await?;
+    let pks: Vec<_> = rows.iter().map(BridgeModel::pk).collect();
+    memory.load(rows)?;
+    let values = sea.expression_values::<models::library::author::Model>("book_count", pks.clone()).await?;
+    memory.load_expression_values::<models::library::author::Model>("book_count", values)?;
+    let rows = models::library::book::Model::objects(sea).order_by([]).to_vec().await?;
+    memory.load(rows)?;
+    let rows = models::library::book_tags::Model::objects(sea).order_by([]).to_vec().await?;
+    memory.load(rows)?;
+    let rows = models::library::tag::Model::objects(sea).order_by([]).to_vec().await?;
+    memory.load(rows)?;
+    memory.mark_all_complete()?;
+    Ok(memory)
+}
+
+/// Equal as Python compares them: an int and a float by value; an unordered queryset as a set.
+fn same_as_set(python: &Value, rust: &Value) -> bool {
+    match (python, rust) {
+        (Value::Array(a), Value::Array(b)) => {
+            let sorted = |v: &Vec<Value>| {
+                let mut v: Vec<String> = v.iter().map(Value::to_string).collect();
+                v.sort();
+                v
+            };
+            sorted(a) == sorted(b)
+        }
+        _ => same(python, rust),
+    }
+}
+
 /// Equal as Python compares them: an int and a float by value.
 fn same(python: &Value, rust: &Value) -> bool {
     match (python, rust) {
@@ -65,24 +134,40 @@ fn same(python: &Value, rust: &Value) -> bool {
             (Some(a), Some(b)) => a == b,
             _ => a.as_f64() == b.as_f64(),
         },
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b)),
         _ => python == rust,
     }
 }
 
-/// The Rust value of `model`'s `member` on the row `pk`.
+/// The Rust values of `model`'s `member` on the row `pk`: one for a member without the
+/// database, one per store for a member that uses it.
 async fn rust_value(
     db: &DatabaseConnection,
+    sea: &SeaOrmStore,
+    memory: &MemoryStore,
     model: &str,
     pk: &Value,
     member: &str,
-) -> Result<Value, Box<dyn std::error::Error>> {
+) -> Result<Vec<(&'static str, Value)>, Box<dyn std::error::Error>> {
     Ok(match model {
+        "library.Author" => {
+            let key = serde_json::from_value::<i64>(pk.clone())?;
+            let row = models::library::author::Entity::find_by_id(key).one(db).await?;
+            let row = row.ok_or_else(|| format!("library.Author pk {pk}: no such row"))?;
+            match member {
+                "latest_title" => vec![
+                    ("SeaOrmStore", outcome(library_author_latest_title(&row, sea).await)?),
+                    ("MemoryStore", outcome(library_author_latest_title(&row, memory).await)?),
+                ],
+                _ => unreachable!("the table lists the members"),
+            }
+        }
         "library.Book" => {
             let key = serde_json::from_value::<i64>(pk.clone())?;
             let row = models::library::book::Entity::find_by_id(key).one(db).await?;
             let row = row.ok_or_else(|| format!("library.Book pk {pk}: no such row"))?;
             match member {
-                "display_title" => models::library::book::Generated(&row).display_title().py(),
+                "display_title" => vec![("", models::library::book::Generated(&row).display_title().py())],
                 _ => unreachable!("the table lists the members"),
             }
         }
@@ -102,7 +187,10 @@ async fn shared_members_compute_what_python_computes() -> Result<(), Box<dyn std
     let entries: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&path).map_err(|e| format!("BRIDGE_PARITY_FILE={path}: {e}"))?)
         .map_err(|e| format!("BRIDGE_PARITY_FILE={path}: {e}"))?;
     let db = Database::connect(std::env::var("DATABASE_URL")?).await?;
+    let sea = SeaOrmStore::new(db.clone());
+    let memory = memory_store(&sea).await?;
     let (mut compared, mut raised, mut differ) = (0, 0, Vec::new());
+    let mut on_stores = 0;
     for entry in &entries {
         let (Some(model), Some(member)) = (entry["model"].as_str(), entry["member"].as_str()) else {
             return Err(format!("an entry without a model or a member: {entry}").into());
@@ -116,14 +204,26 @@ async fn shared_members_compute_what_python_computes() -> Result<(), Box<dyn std
         }
         let python = entry.get("value").ok_or_else(|| format!("an entry without a value: {entry}"))?;
         let pk = &entry["pk"];
-        let rust = rust_value(&db, model, pk, member).await?;
-        if same(python, &rust) {
+        let set = entry.get("ordered") == Some(&Value::Bool(false));
+        let mut all = true;
+        let values = rust_value(&db, &sea, &memory, model, pk, member).await?;
+        let stores = values.len() > 1;
+        for (store, rust) in values {
+            if !(if set { same_as_set(python, &rust) } else { same(python, &rust) }) {
+                all = false;
+                let on = if store.is_empty() { String::new() } else { format!(" on {store}") };
+                differ.push(format!("{model} pk {pk} {member}: Python {python}, Rust {rust}{on}"));
+            }
+        }
+        if all {
             compared += 1;
-        } else {
-            differ.push(format!("{model} pk {pk} {member}: Python {python}, Rust {rust}"));
+            on_stores += usize::from(stores);
         }
     }
     println!("parity: compared {compared} values, skipped {raised} where Python raised");
+    if on_stores > 0 {
+        println!("parity: {on_stores} of them use the database, each answered by SeaOrmStore and by MemoryStore");
+    }
     assert!(differ.is_empty(), "the Rust values differ:\n{}", differ.join("\n"));
     // a file whose every row raised in Python proves nothing
     assert!(entries.is_empty() || compared > 0, "parity: none of the {} entries was compared", entries.len());

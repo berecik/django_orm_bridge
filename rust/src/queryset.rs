@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::model::{BridgeModel, Field};
+use crate::model::{BridgeModel, Expression, Field};
 use crate::query::{Order, OrderBy, Q, Query, QueryError};
 use crate::store::{Deleted, Store, StoreError};
 
@@ -205,12 +205,26 @@ impl<'s, M: BridgeModel, S: Store> QuerySet<'s, M, S> {
         let rows = self.to_vec().await?;
         rows.iter()
             .map(|row| {
-                let mut json =
-                    serde_json::to_value(row).map_err(|e| StoreError::Backend(e.to_string()))?;
-                serde_json::from_value(json[field.name].take())
-                    .map_err(|e| StoreError::Backend(e.to_string()))
+                // the rows are this process's: a secret field's values too
+                let mut json = crate::secret::with_secrets(|| serde_json::to_value(row))
+                    .map_err(|e| crate::store::json_error(M::LABEL, &e))?;
+                serde_json::from_value(json[field.name].take()).map_err(|e| {
+                    crate::store::json_error(&format!("{}.{}", M::LABEL, field.name), &e)
+                })
             })
             .collect()
+    }
+
+    /// The values of the `@expression` member `member` on the queryset's rows, in its order, typed
+    /// as the handle says (`shop::expressions::PRODUCT_COUNT` gives `Vec<(Pk, i64)>`): the rows
+    /// first, then the store's [`Store::expression_values`].
+    pub async fn expression_values<T: serde::de::DeserializeOwned>(
+        self,
+        member: Expression<M, T>,
+    ) -> Result<Vec<(M::Pk, T)>, StoreError> {
+        let store = self.store;
+        let pks = self.to_vec().await?.iter().map(BridgeModel::pk).collect();
+        member.values(store, pks).await
     }
 
     /// `create(**new)`: inserts a row.
@@ -232,5 +246,37 @@ impl<'s, M: BridgeModel, S: Store> QuerySet<'s, M, S> {
     pub async fn delete(self) -> Result<Deleted, StoreError> {
         let (store, query) = self.ready()?;
         store.delete_where(query).await
+    }
+}
+
+impl<M: BridgeModel, T: serde::de::DeserializeOwned> Expression<M, T> {
+    /// The member's values for the rows `pks` (those that exist), in the order of `pks`, typed:
+    /// [`Store::expression_values`], whose JSON values are read as `T`. A value that does not read
+    /// as `T` (a NULL for a member not annotated `| None`) is a [`StoreError::Backend`] naming the
+    /// member, never the value.
+    pub async fn values<S: Store>(
+        &self,
+        store: &S,
+        pks: Vec<M::Pk>,
+    ) -> Result<Vec<(M::Pk, T)>, StoreError> {
+        let key = |pk: &M::Pk| serde_json::to_value(pk).map(|v| v.to_string());
+        let order: Result<Vec<String>, _> = pks.iter().map(key).collect();
+        let order = order
+            .map_err(|_| StoreError::Backend(format!("{}: a key has no JSON form", M::LABEL)))?;
+        let mut found = std::collections::HashMap::new();
+        for (pk, value) in store.expression_values::<M>(self.name, pks).await? {
+            let typed: T = serde_json::from_value(value).map_err(|_| {
+                StoreError::Backend(format!(
+                    "{}.{}: a value does not read as the member's Rust type",
+                    M::LABEL,
+                    self.name
+                ))
+            })?;
+            let k = key(&pk).map_err(|_| {
+                StoreError::Backend(format!("{}: a key has no JSON form", M::LABEL))
+            })?;
+            found.insert(k, (pk, typed));
+        }
+        Ok(order.iter().filter_map(|k| found.remove(k)).collect())
     }
 }

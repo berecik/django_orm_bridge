@@ -8,11 +8,11 @@ from django.core.management.base import BaseCommand, CommandError
 
 import django_orm_bridge
 from django_orm_bridge.export import ExportError, describe, dumps, require_postgresql
-from django_orm_bridge import explain, generate, parity
+from django_orm_bridge import explain, generate, interface, parity
 from django_orm_bridge.targets import ALIAS_NOTICES, TargetError, get_target
 
 DEFAULT_CRATE_NAME = "django_models"
-BRIDGE_CRATE = '"0.3"'
+BRIDGE_CRATE = '"0.4"'
 
 
 def _crate_name(out: Path) -> str:
@@ -78,8 +78,14 @@ class Command(BaseCommand):
         par.add_argument("--rows", help="The JSON file to write every row of every model to, in the JSON form of "
                                         "the models, for the generated crate's serde test and a MemoryStore.")
         par.add_argument("--database", default="default", help=DATABASE_HELP + ", whose rows are read.")
+        shared = sub.add_parser("interface", help="Print the shared interface: what a member of a SharedModel may "
+                                                  "call on the ORM, and its Rust counterpart. Needs no database.")
+        shared.add_argument("--format", choices=("text", "json"), default="text",
+                            help=FORMAT_HELP + "; text is the Markdown table of docs/shared-model.md.")
 
     def handle(self, *args, action, **options):
+        if action == "interface":
+            return self._interface(**options)
         try:
             require_postgresql(options["database"])
         except ExportError as error:
@@ -88,6 +94,12 @@ class Command(BaseCommand):
 
     def _json(self, value) -> None:
         self.stdout.write(json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False))
+
+    def _interface(self, format, **_):
+        if format == "json":
+            self._json(interface.as_json())
+        else:
+            self.stdout.write(interface.markdown(), ending="")
 
     def _explain(self, name, format, database, **_):
         try:

@@ -362,3 +362,34 @@ async fn queryset_on_the_memory_store() {
     assert_eq!(qs().get(book::ID.exact(3)).await.unwrap().title, "Coffee");
     assert_eq!(qs().values_list(book::PRICE).await.unwrap().len(), 4);
 }
+
+#[tokio::test]
+async fn expression_values_typed_by_their_handle() {
+    let s = store();
+    s.load_expression_values::<Author>("book_count", [(1, json!(2)), (2, json!(1)), (3, json!(0))])
+        .unwrap();
+    // the handle knows its Rust type: (pk, i64), for the keys asked, in their order
+    let counts: Vec<(i64, i64)> = author::BOOK_COUNT.values(&s, vec![3, 9, 1]).await.unwrap();
+    assert_eq!(counts, [(3, 0), (1, 2)]);
+    // on a queryset: its rows, in its order
+    let ordered = QuerySet::<Author, _>::new(&s).order_by([author::NAME.desc()]);
+    let names: Vec<i64> = ordered
+        .clone()
+        .to_vec()
+        .await
+        .unwrap()
+        .iter()
+        .map(|a| a.id)
+        .collect();
+    let counts = ordered.expression_values(author::BOOK_COUNT).await.unwrap();
+    assert_eq!(counts.iter().map(|(pk, _)| *pk).collect::<Vec<_>>(), names);
+    assert!(counts.contains(&(2, 1)));
+    // a value that does not read as the type: an error that names the member, not the value
+    s.load_expression_values::<Author>("book_count", [(1, json!("s3cr3t"))])
+        .unwrap();
+    let error = author::BOOK_COUNT.values(&s, vec![1]).await.unwrap_err();
+    assert!(
+        matches!(&error, StoreError::Backend(text) if text.contains("library.Author.book_count"))
+    );
+    assert!(!error.to_string().contains("s3cr3t"), "{error}");
+}

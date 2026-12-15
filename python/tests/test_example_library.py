@@ -139,7 +139,9 @@ def test_the_library_example_is_current_and_prints_what_its_readme_says(example,
                          env={"DATABASE_URL": example.url, "BRIDGE_ROWS_FILE": str(rows),
                               "BRIDGE_PARITY_FILE": str(parity)})
     assert done.returncode == 0, done.stdout + done.stderr
-    assert "parity: compared 4 values" in done.stdout, done.stdout
+    # 4 books' display_title, 3 authors' latest_title, which uses the database: on both stores
+    assert "parity: compared 7 values" in done.stdout, done.stdout
+    assert "parity: 3 of them use the database, each answered by SeaOrmStore and by MemoryStore" in done.stdout
     assert "serde: compared 16 rows" in done.stdout, done.stdout
 
     # the plain build of the generated crate builds for the browser

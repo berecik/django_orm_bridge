@@ -264,12 +264,84 @@ pub trait Store: MaybeSend + MaybeSync {
     }
 }
 
+/// A JSON value that does not read as the model (or a member) says: as a
+/// [`StoreError::Backend`] naming `context` and the kind of value found, never the value itself
+/// (serde writes `invalid type: string "<the value>"`; a type's own message may echo its input).
+pub(crate) fn json_error(context: &str, error: &serde_json::Error) -> StoreError {
+    let text = error.to_string();
+    let text = match text.rfind(" at line ") {
+        Some(at) => &text[..at],
+        None => &text,
+    };
+    let redacted = if let Some(rest) = text
+        .strip_prefix("invalid type: ")
+        .map(|r| ("invalid type", r))
+        .or_else(|| {
+            text.strip_prefix("invalid value: ")
+                .map(|r| ("invalid value", r))
+        }) {
+        let (head, rest) = rest;
+        let (found, expected) = rest
+            .rsplit_once(", expected ")
+            .unwrap_or((rest, "another value"));
+        let kind = found.split(['"', '`']).next().unwrap_or(found).trim();
+        format!("{head}: {kind}, expected {expected}")
+    } else if text.starts_with("missing field ")
+        || text.starts_with("unknown field ")
+        || text.starts_with("duplicate field ")
+    {
+        text.to_owned()
+    } else {
+        "a value does not read as its type (the value is left out)".to_owned()
+    };
+    StoreError::Backend(format!("{context}: {redacted}"))
+}
+
 /// Whether `changes` changes nothing (its JSON form is empty); a change of the key is refused by
 /// the store that writes it.
 pub(crate) fn no_changes<C: serde::Serialize>(changes: &C) -> Result<bool, StoreError> {
-    match serde_json::to_value(changes) {
+    // a change of a secret field is a change
+    match crate::secret::with_secrets(|| serde_json::to_value(changes)) {
         Ok(Value::Object(map)) => Ok(map.is_empty()),
         Ok(_) => Ok(false),
-        Err(e) => Err(StoreError::Backend(e.to_string())),
+        Err(e) => Err(json_error("Changes", &e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(value: Value, read: impl Fn(Value) -> Result<(), serde_json::Error>) -> String {
+        json_error("library.Book", &read(value).unwrap_err()).to_string()
+    }
+
+    #[test]
+    fn a_json_error_names_the_kind_never_the_value() {
+        let as_int = |v| serde_json::from_value::<i64>(v).map(drop);
+        let found = text(serde_json::json!("s3cr3t"), as_int);
+        assert_eq!(found, "library.Book: invalid type: string, expected i64");
+        let found = text(serde_json::json!(-5), |v| {
+            serde_json::from_value::<u8>(v).map(drop)
+        });
+        assert!(
+            found.starts_with("library.Book: invalid value: integer, expected")
+                && !found.contains("-5"),
+            "{found}"
+        );
+        #[derive(Debug, serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Row {
+            title: String,
+        }
+        let read_row = |v| serde_json::from_value::<Row>(v).map(drop);
+        assert_eq!(
+            text(serde_json::json!({}), read_row),
+            "library.Book: missing field `title`"
+        );
+        // a message of a type's own (which may echo its input) is not passed on
+        let as_date = |v| serde_json::from_value::<crate::types::Uuid>(v).map(drop);
+        let found = text(serde_json::json!("s3cr3t-uuid"), as_date);
+        assert!(!found.contains("s3cr3t"), "{found}");
     }
 }

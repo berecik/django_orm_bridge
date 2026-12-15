@@ -37,6 +37,14 @@ refused on a slice, with Django's messages; `update` sets no `auto_now` field (D
 `QuerySet.update()` does not; `model.save()` does), and `delete` collects every row in one
 collector, as Django's `QuerySet.delete()` (a `RESTRICT` is lifted when the restricting row goes
 in the same delete). `count()` across a multi-valued relation counts each row once.
+The values of an `@expression` member, typed by its handle:
+`queryset.expression_values(shop::expressions::PRODUCT_COUNT)` gives `Vec<(Pk, i64)>` for the
+queryset's rows in its order, and `shop::expressions::PRODUCT_COUNT.values(&store, pks)` the same
+for given keys (the store's `Store::expression_values`, which stays, returns JSON values). Only a
+member annotated `int`, `float`, `bool` or `str` (or one of them `| None`) has a typed handle, and so
+typed values (a `Sum` of a decimal field or a `Max` of a datetime has none: read its JSON values).
+`values(&store, pks)` gives one value per key, in the order of `pks`: a key given twice comes once,
+so it can be shorter than the `to_vec()` of a queryset that repeats a row.
 `get` fails with `StoreError::DoesNotExist` or `MultipleObjectsReturned { at_least: 2 }` (it asks
 for two rows). `first()` and `last()` follow Django: the queryset's order (its own or
 `Meta.ordering`), else the key; `last()` reverses an ordered queryset.
@@ -78,7 +86,8 @@ the model, leaving out what is not given.
 
 ## Errors
 
-`StoreError`: `DoesNotExist`, `MultipleObjectsReturned`, `Backend`, `Conflict` (a unique
+`StoreError`: `DoesNotExist`, `MultipleObjectsReturned`, `Backend` (the store's own failure;
+what it carries is in [stores.md](stores.md#what-storeerrorbackend-carries)), `Conflict` (a unique
 constraint, the key included: a conflict, not a failure), `ForeignKey` (a key pointing to no
 row; with Django's deferred keys, at commit), `Refused` (a protected row, a write the store
 cannot apply, a key change), `NotCached` (an `@expression` value, or every row of a model, that

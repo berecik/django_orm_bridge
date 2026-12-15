@@ -228,10 +228,10 @@ def test_module_names(crate):
         "gis/mod.rs", "gis/post_gis_geometry_columns.rs", "gis/post_gis_spatial_ref_sys.rs",
         "mod.rs",
         "rules/album.rs", "rules/artist.rs", "rules/city.rs", "rules/country.rs", "rules/holder.rs",
-        "rules/keeper.rs", "rules/mod.rs", "rules/node.rs", "rules/passport.rs", "rules/person.rs", "rules/pet.rs",
+        "rules/keeper.rs", "rules/limited.rs", "rules/mod.rs", "rules/node.rs", "rules/passport.rs", "rules/person.rs", "rules/pet.rs",
         "rules/region.rs", "rules/song.rs", "rules/x.rs",
         "shapes/account.rs", "shapes/account_groups.rs", "shapes/account_user_permissions.rs", "shapes/area.rs",
-        "shapes/base.rs", "shapes/child.rs", "shapes/club.rs", "shapes/defaults.rs", "shapes/membership.rs",
+        "shapes/base.rs", "shapes/child.rs", "shapes/club.rs", "shapes/club_fans.rs", "shapes/defaults.rs", "shapes/membership.rs",
         "shapes/mod.rs", "shapes/mod_.rs", "shapes/person.rs", "shapes/person_friends.rs", "shapes/place.rs",
         "shapes/profile.rs", "shapes/reading.rs", "shapes/token.rs",
         "shop/category.rs", "shop/mod.rs", "shop/product.rs", "shop/shop.rs", "shop/shop_categories.rs",
@@ -289,7 +289,7 @@ def test_crate_name_and_default_bridge_crate(tmp_path):
     call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path), "--crate-name", "shop_db")
     ours = tomllib.loads((tmp_path / "Cargo.toml").read_text())
     assert ours["package"]["name"] == "shop_db"
-    assert ours["dependencies"]["django_orm_bridge"] == "0.3"   # the support crate, from crates.io
+    assert ours["dependencies"]["django_orm_bridge"] == "0.4"   # the support crate, from crates.io
 
 
 def test_orphans_and_check_api(tmp_path):
@@ -404,9 +404,23 @@ def test_shared_members(crate):
     assert '    fn lon(&self) -> f64 {\n        self.location().x().expect("point")\n    }\n' in src
     assert "    pub fn lon(&self) -> f64 {\n        <Self as ShopShared>::lon(self)\n    }\n" in src
     assert "    fn picture(&self) -> Option<String> {\n" in src
-    category = (crate / "src/generated/shop/category.rs").read_text()
-    assert "pub trait CategoryShared: CategoryLike {}\n" in category
-    assert "struct Generated" not in category
+    # a model without shared members: an empty trait, no `Generated`
+    user = (crate / "src/generated/auth/user.rs").read_text()
+    assert "pub trait UserShared: UserLike {}\n" in user
+    assert "struct Generated" not in user
+    # a member that uses the database (tests/test_translate_orm.py has the bodies): its future, and
+    # the `Generated` method that asks for the generated body
+    assert ("    fn product_total<S: django_orm_bridge::Store>(&self, store: &S) -> impl std::future::Future<"
+            "Output = Result<i64, django_orm_bridge::StoreError>> + django_orm_bridge::MaybeSend\n"
+            "    where\n        Self: django_orm_bridge::MaybeSync,\n    {\n        async move {\n") in src
+    assert ("    pub fn product_total<S: django_orm_bridge::Store>(&self, store: &S) -> impl std::future::Future<"
+            "Output = Result<i64, django_orm_bridge::StoreError>> + django_orm_bridge::MaybeSend\n"
+            "    where\n        T: django_orm_bridge::MaybeSync,\n    {\n"
+            "        <Self as ShopShared>::product_total(self, store)\n    }\n") in src
+    # the value of an @expression member, through the interface, from the store
+    assert ("    fn product_count<S: django_orm_bridge::Store>(&self, store: &S) -> impl std::future::Future<"
+            "Output = Result<i64, django_orm_bridge::StoreError>> + django_orm_bridge::MaybeSend {\n"
+            "        let key = self.id();\n") in src
 
 
 def test_expression_members(crate):
@@ -451,8 +465,8 @@ def test_a_native_expression_is_written_in_the_custom_file():
     src = render(native_expression()).always["src/generated/shop/shop.rs"]
     assert "PRODUCT_COUNT_SQL" not in src and "CHEAP_COUNT_SQL" in src
     trait = src.split("pub trait ShopShared")[1].split("\n}\n")[0]
-    assert trait.endswith("\n    fn score(&self) -> f64;\n\n"
-                          '    #[cfg(feature = "seaorm")]\n    fn product_count_expr() -> sea_orm::sea_query::SimpleExpr;')
+    assert "\n    fn score(&self) -> f64;\n\n" in trait
+    assert trait.endswith('\n\n    #[cfg(feature = "seaorm")]\n    fn product_count_expr() -> sea_orm::sea_query::SimpleExpr;')
     assert ("/// shop.Shop.product_count: written natively in the custom file.\n"
             '#[cfg(feature = "seaorm")]\n'
             "pub fn product_count_expr() -> sea_orm::sea_query::SimpleExpr {\n"
@@ -756,7 +770,9 @@ def test_the_custom_files_of_0_2_build_unchanged_in_both_builds(tmp_path):
                                manifest.read_text()))
     custom_before = {rel: text for rel, text in files_of(tmp_path).items() if rel.startswith("src/custom/")}
     generate(tmp_path)
-    assert {rel: text for rel, text in files_of(tmp_path).items() if rel.startswith("src/custom/")} == custom_before
+    # the custom files 0.2 created are unchanged (a model added since gets its own, new one)
+    after = files_of(tmp_path)
+    assert {rel: after[rel] for rel in custom_before} == custom_before
     (tmp_path / "tests/legacy.rs").write_text(LEGACY_TEST)
     for features in ((), SEAORM):
         result = cargo(tmp_path, "test", *features, "--test", "legacy", bridge_path=REPO / "rust", merged=True)
@@ -821,3 +837,31 @@ def test_a_description_string_cannot_leave_a_comment():
             # in a comment or an attribute, or escaped in a string literal (the metadata's TABLE)
             escaped = rust_string(shop["table"]) in line
             assert line.lstrip().startswith(("//", "#[")) or escaped, line
+
+
+def old_support(requirement):
+    return (f'Cargo.toml depends on django_orm_bridge "{requirement}"; the code 0.4 generates needs "0.4": change it '
+            "in Cargo.toml (see docs/upgrading.md, Upgrading from 0.3)")
+
+
+@pytest.mark.parametrize("dependency, requirement", [
+    ('"0.3"', "0.3"),
+    ('{ version = "0.3.0", features = ["seaorm"] }', "0.3.0"),
+    ('"=0.2.1"', "=0.2.1"),
+])
+def test_a_crate_on_an_older_support_crate_stops_before_writing(tmp_path, dependency, requirement):
+    generate(tmp_path)
+    manifest = tmp_path / "Cargo.toml"
+    manifest.write_text(re.sub(r"(?m)^django_orm_bridge = .*$", f"django_orm_bridge = {dependency}", manifest.read_text()))
+    before = files_of(tmp_path)
+    with pytest.raises(CommandError, match=f"^{re.escape(old_support(requirement))}$"):
+        call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path))
+    assert files_of(tmp_path) == before
+
+
+def test_the_default_support_crate_is_this_minor_version(tmp_path):
+    from django_orm_bridge.management.commands.orm_bridge import BRIDGE_CRATE
+
+    assert BRIDGE_CRATE == '"0.4"'
+    call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path))
+    assert tomllib.loads((tmp_path / "Cargo.toml").read_text())["dependencies"]["django_orm_bridge"] == "0.4"

@@ -3,6 +3,10 @@
 Where the rows are: the `Store` trait a queryset runs on, the contract a store implements, and the
 two stores, `MemoryStore` (plain Rust, WebAssembly) and `SeaOrmStore` (PostgreSQL, feature `seaorm`).
 
+A store reads one database, the connection it was given; Django's `using()`, `db_manager()` and
+database routers are not carried, so a project that routes models to several databases gives each
+store the right connection ([differences-from-django.md](differences-from-django.md)).
+
 ## Choosing a store
 
 | | `MemoryStore` | `SeaOrmStore` |
@@ -29,7 +33,11 @@ the defaults, `auto_now_add` and `auto_now`); `save` is `save()` (`auto_now` set
 changes)` is `save(update_fields=...)` (`auto_now` set; no changes, nothing written);
 `update_where` is `QuerySet.update` (no `auto_now`, no defaults; no changes: 0, nothing touched);
 `delete`/`delete_where` are `delete()` and return `Deleted { total, by_model }`, Django's `(total,
-{label: n})`. `update_where` and `delete_where` refuse a sliced query with Django's messages.
+{label: n})`. A secret field ([types-and-settings.md](types-and-settings.md#secret-fields)) is `Option<T>` in
+Rust, `None` meaning "not read": every store writes a secret the caller sets (`Some`), keeps the
+stored one for `None` (`save` of a row read from JSON), and refuses to insert a new row with `None`
+(`StoreError::Refused`). A store of your own follows the same rule (the end-to-end proof
+`python/tests/e2e/secrets.rs` runs one function against both stores here). `update_where` and `delete_where` refuse a sliced query with Django's messages.
 `MemoryStore` has no clock and no defaults: it applies none of them (a cache in front of a server
 gets those values from the server's answer). They return
 futures that are `Send` except on `wasm32` (`MaybeSend`), so code generic over `S: Store` can be
@@ -115,6 +123,32 @@ key `StoreError::ForeignKey` (Django's keys are deferred: in a transaction, at i
 generated model implements `SeaOrmModel` (its entity, `New`/`Changes` as active models, its
 write-time values, its members' SQL, its delete), which `BridgeModel::SEA_ORM` makes reachable from
 code that knows only `M: BridgeModel`.
+
+## What `StoreError::Backend` carries
+
+`Backend` is the store's own failure, as text for a log. **For the store's own statements it never
+carries a SQL parameter, a row value or a secret** (a value a log would leak): each store writes it
+so. `db_error`, which turns any SeaORM error into a `StoreError`, is public; on a statement of your
+own it promises less, since PostgreSQL quotes a parameter in some errors outside SQLSTATE class 22
+(`to_tsquery($1)`: `42601 syntax error in tsquery: "<param>"`, `$1::regclass`: `42P01 relation
+"<param>" does not exist`). A refusal (`Refused`) of a value that does not fit its field may name
+the value, except a value compared with a secret field ([queries.md](queries.md#a-secret-field-in-a-query)),
+which no error names.
+
+- **`SeaOrmStore`**: `database error <SQLSTATE>: <the database's message>` (PostgreSQL's primary
+  message names tables, columns and constraints, not values; its detail, which quotes the row, is
+  never read) and ` (constraint <name>)` when there is one. A data error (SQLSTATE class 22,
+  `invalid input syntax for type integer: "..."`) quotes the value it refused, so only its code
+  goes in. A column that did not decode gives its position, a JSON value that did not read
+  nothing of the value. Connection and pool failures keep SeaORM's text (no values in it). SQL text
+  is never part of it. A unique violation is `Conflict` and a foreign key `ForeignKey`, each with
+  the database's primary message.
+- **`MemoryStore`**: a poisoned lock, or a JSON value of its rows that does not read as the model:
+  `<label>: invalid type: string, expected i64` (the kind of value found, never the value; a
+  type's own message, which may echo its input, is replaced). A refused load (`Refused`) names the
+  row's index and field, and writes `<secret>` for a secret field's value.
+- **The typed helpers** (`values_list`, `Expression::values`) name the model and the field or
+  member, never the value.
 
 ## Known limits
 

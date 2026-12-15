@@ -95,7 +95,10 @@ def test_members(desc):
         "tree": {"op": "attr", "fn": "point_x", "type": "float",
                  "x": {"op": "field", "name": "location", "type": "point",
                        "class": "django.contrib.gis.db.models.PointField"}},
+        "database": "none",   # how it uses the store (0.4): a pure member
     }
+    assert member_desc(desc, "shop.Shop", "leaf_categories")["database"] == "async"
+    assert member_desc(desc, "shop.Shop", "cheap_products")["database"] == "queryset"
     assert member_desc(desc, "shop.Shop", "product_count")["returns"] == "int"
     assert member_desc(desc, "shop.Product", "label")["returns"] == "str"
     assert model(desc, "auth.User")["members"] == []
@@ -117,7 +120,7 @@ def test_a_squashed_migration_is_reported_with_what_it_replaces(settings):
 
 def test_exclude_narrows_and_dangling_relation_stops(settings):
     settings.ORM_BRIDGE = {"EXCLUDE": ["auth", "shapes"]}   # shapes.Account points to auth too
-    with pytest.raises(ExportError, match="shop.Shop.owner points to auth.User, which is excluded"):
+    with pytest.raises(ExportError, match=r"shop\.Shop has relations to models that are not exported: owner -> auth\.User"):
         describe()
 
 
@@ -129,7 +132,7 @@ def test_exclude_a_model_nothing_points_to(settings):
 
 def test_include_limits_to_listed_apps_and_models(settings):
     settings.ORM_BRIDGE = {"INCLUDE": ["shop.Category", "shop.Shop", "shop.Product"], "EXCLUDE": ["shop.Shop"]}
-    with pytest.raises(ExportError, match="shop.Product.shop points to shop.Shop, which is excluded"):
+    with pytest.raises(ExportError, match=r"shop\.Product has relations to models that are not exported: shop -> shop\.Shop"):
         describe()
     settings.ORM_BRIDGE = {"INCLUDE": ["shop.Category"]}
     assert [f'{m["app"]}.{m["name"]}' for m in describe()["models"]] == ["shop.Category"]
@@ -259,3 +262,17 @@ def test_meta_orderings_that_are_not_carried(ordering, expected):
     own = list(Shop._meta.local_fields)
     stub = SimpleNamespace(_meta=SimpleNamespace(ordering=ordering, pk=Shop._meta.pk))
     assert _ordering(stub, own) == expected
+
+
+def test_a_model_says_whether_it_is_a_shared_model(desc):
+    assert model(desc, "shop.Product")["shared"] is True
+    assert model(desc, "shapes.Place")["shared"] is True
+    assert model(desc, "auth.User")["shared"] is False
+    assert model(desc, "shop.Shop_categories")["shared"] is False   # an automatic through table
+    assert desc["format"] == 2   # additive: a description without the key reads as not shared
+
+
+def test_an_unknown_setting_key_stops(settings):
+    settings.ORM_BRIDGE = {"INCLUDES": ["shop"]}
+    with pytest.raises(ExportError, match=r"ORM_BRIDGE has the key 'INCLUDES', which is not one of: "):
+        describe()

@@ -22,7 +22,8 @@ client, an offline cache) works with the same models as the Django project witho
 twice. The crate has one plain, serialisable struct per model (serde; it builds for
 `wasm32-unknown-unknown`), and with its feature `seaorm` the same structs are SeaORM entities.
 Model logic marked on the Django model is carried over: `@shared` translates a Python property to
-Rust, `@expression` compiles a Django expression to SQL. Each model has Django's interface in
+Rust (on a `SharedModel`, also one that uses querysets, relations and other members: it takes the
+store in Rust), `@expression` compiles a Django expression to SQL. Each model has Django's interface in
 Rust, `Model::objects(&store).filter(..).order_by(..)`, over a store you choose: `MemoryStore`
 (rows in memory, no database) or `SeaOrmStore` (PostgreSQL). What cannot be carried over exactly
 is refused with a message naming the model and the member or field (for a member, the file and
@@ -41,14 +42,14 @@ pip install django-orm-bridge        # or: uv add django-orm-bridge
 
 The project's database must be PostgreSQL. Add `"django_orm_bridge"` to `INSTALLED_APPS`. The
 generated crate depends on the support crate [`django_orm_bridge`](https://crates.io/crates/django_orm_bridge) from crates.io
-(`django_orm_bridge = "0.3"`). The Python package lives in `python/`, the support crate in `rust/`.
+(`django_orm_bridge = "0.4"`). The Python package lives in `python/`, the support crate in `rust/`.
 
 ## In one page
 
 The example [`examples/library`](examples/library/README.md), whose files these are (the test
 suite compares them and runs the program); [docs/quickstart.md](docs/quickstart.md) has every
 step, from an empty directory, and the PostgreSQL program. The Django models, with one member of
-each kind (`library/models.py`):
+each kind and one `@shared` member that uses the database on a `SharedModel` (`library/models.py`):
 
 <!-- file: examples/library/library/models.py -->
 ```python
@@ -56,21 +57,30 @@ from django.db import models
 from django.db.models import Count
 
 from django_orm_bridge import expression, shared
+from django_orm_bridge.models import SharedModel
 
 
-class Author(models.Model):
+class Author(SharedModel):
     name = models.CharField(max_length=100)
     born = models.DateField(null=True)
 
     @expression(Count("books"))
     def book_count(self) -> int: ...
 
+    @property
+    @shared
+    def latest_title(self) -> str | None:
+        book = self.books.filter(published__isnull=False).order_by("-published").first()
+        if book is None:
+            return None
+        return book.display_title
+
 
 class Tag(models.Model):
     name = models.SlugField(unique=True)
 
 
-class Book(models.Model):
+class Book(SharedModel):
     author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="books")
     title = models.CharField(max_length=200)
     subtitle = models.CharField(max_length=200, null=True)
@@ -105,7 +115,7 @@ edition = "2024"
 
 [dependencies]
 library_models = { path = "../models_rs" }
-django_orm_bridge = "0.3"
+django_orm_bridge = "0.4"
 pollster = "0.4"
 serde_json = "1"
 ```
@@ -177,7 +187,8 @@ feature `seaorm` ([quickstart, step 8](docs/quickstart.md#8-query-postgresql)).
 - **Django's JSON** for every field kind, so rows Django wrote read and write back unchanged:
   [docs/json-form.md](docs/json-form.md).
 - **Model logic from Django**: `@shared`, `@expression`, `rust="native"`, with the accepted subset
-  and every refusal: [docs/decorators.md](docs/decorators.md).
+  and every refusal: [docs/decorators.md](docs/decorators.md); members that use the database on a
+  `SharedModel`, whose shared interface is the same in Python and Rust: [docs/shared-model.md](docs/shared-model.md).
 - **Django's interface in Rust**: `objects`, lazy querysets, relation accessors, `save`, `delete`,
   `DoesNotExist`: [docs/django-interface.md](docs/django-interface.md).
 - **Queries as data**, typed lookups with Django's rules, a canonical JSON form:
@@ -303,21 +314,30 @@ from django.db import models
 from django.db.models import Count
 
 from django_orm_bridge import expression, shared
+from django_orm_bridge.models import SharedModel
 
 
-class Author(models.Model):
+class Author(SharedModel):
     name = models.CharField(max_length=100)
     born = models.DateField(null=True)
 
     @expression(Count("books"))
     def book_count(self) -> int: ...
 
+    @property
+    @shared
+    def latest_title(self) -> str | None:
+        book = self.books.filter(published__isnull=False).order_by("-published").first()
+        if book is None:
+            return None
+        return book.display_title
+
 
 class Tag(models.Model):
     name = models.SlugField(unique=True)
 
 
-class Book(models.Model):
+class Book(SharedModel):
     author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="books")
     title = models.CharField(max_length=200)
     subtitle = models.CharField(max_length=200, null=True)
@@ -409,7 +429,7 @@ edition = "2024"
 
 [dependencies]
 library_models = { path = "../models_rs" }
-django_orm_bridge = "0.3"
+django_orm_bridge = "0.4"
 pollster = "0.4"
 serde_json = "1"
 ```
@@ -497,7 +517,7 @@ edition = "2024"
 
 [dependencies]
 library_models = { path = "../models_rs", features = ["seaorm"] }
-django_orm_bridge = { version = "0.3", features = ["seaorm"] }
+django_orm_bridge = { version = "0.4", features = ["seaorm"] }
 sea-orm = { version = "1.1", default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -770,7 +790,7 @@ through the accessors; one that should run on other implementations too uses the
 
 **The metadata**: `Model` implements `django_orm_bridge::BridgeModel`: `LABEL`
 (`"shop.Product"`), `TABLE`, `PK` (the key's field name), `FIELDS` (each field's name, column,
-`FieldKind` and nullability, in the struct's order), `RELATIONS` (each forward, reverse and
+`FieldKind`, nullability and whether it is secret, in the struct's order), `RELATIONS` (each forward, reverse and
 many-to-many relation: its kind, target label, the fields and columns it matches, and for a
 many-to-many the through table and its two columns), `EXPRESSIONS` (the `@expression` members),
 `ORDERING` (`Meta.ordering`, see [queries.md](queries.md#metaordering)), `META` (all of these in
@@ -785,7 +805,12 @@ and a `Rel<Model, Target>` per relation (`product::fields::SHOP: Rel<product::Mo
 shop::Model>`, `shop::fields::PRODUCTS`, `shop::fields::CATEGORIES`). Their names are the Django
 names in upper snake case (`logoUrl` is `LOGO_URL`, `type` is `TYPE`); a name already taken gets
 `_` appended, fields first, so a relation yields to a field. A handle is `Copy`, holds the name
-only and gives its metadata with `.meta()`; queries are built from them ([queries.md](queries.md)).
+only and gives its metadata with `.meta()` (and `.is_secret()`); queries are built from them
+([queries.md](queries.md)).
+
+A model with a secret field ([types-and-settings.md](types-and-settings.md#secret-fields)) has its
+`Debug` written out instead of derived, on `Model`, `New` and `Changes`, with `<secret>` in place of
+the value.
 
 ====================================================================================================
 docs/json-form.md
@@ -824,6 +849,7 @@ written by `orm_bridge parity --rows`):
 | geometry | `geometry(<srid>)`, `geography(<srid>)` | `{"srid": 4326, "wkt": "POINT (19.9354 50.054)"}` |
 | a class the project maps (`ORM_BRIDGE["TYPES"]`) | `other` | as its Rust type writes it |
 | None | | `null` |
+| a secret field ([types-and-settings.md](types-and-settings.md#secret-fields)) | | left out; read as its empty value when absent |
 
 Datetimes and times are written as Python's `isoformat()` writes them: microseconds as six
 digits when there are some, none when there are not, and a datetime's offset as `+hh:mm`, never
@@ -895,7 +921,7 @@ scope. Only this subset is accepted:
 |---|---|
 | Function | a method or `@property` with `self` as the only parameter; an optional docstring |
 | Return annotation | `int`, `float`, `bool`, `str`, or one of them `\| None` (`Optional[...]`) |
-| Statements | `return` and `if` / `elif` / `else` that return on every path; statements after an `if` without `else` are its `else` |
+| Statements | `return` and `if` / `elif` / `else` that return on every path; statements after an `if` without `else` are its `else`; `name = <expr>`, a local assigned once on every path before its use (no reassignment, no augmented assignment, no tuple target) |
 | Fields | `self.<field>` of the model's own table (fields of abstract bases included, not those of a multi-table parent): integer fields (`int`), `FloatField` (`float`), `BooleanField` (`bool`), `CharField`, `TextField`, `SlugField`, `EmailField`, `URLField`, `FilePathField`, `GenericIPAddressField` (`str`); a foreign key's own column `self.<name>_id`; a point field's `.x` and `.y`; a file field's `.url` once its truthiness is checked, when the field is stored in a plain `FileSystemStorage` on `MEDIA_URL`; other field types only in a `None` test |
 | Literals | `int`, `float`, `bool`, `str`, `None`; a negative number |
 | Arithmetic | `+ - * / // %` on numbers (`/` always gives a float); `str + str` |
@@ -919,7 +945,8 @@ prefixed with `<file>:<line>: `:
 - `self.<field> can be None here; handle None first`
 - `self.<field> can be empty here; check it first` (a file's `.url` without a truthiness check)
 - `self.<field> is not a field of <Model>`
-- `self.<field> is a relation; members that follow a relation are not translated`
+- `self.<field> is a relation; members that follow a relation are not translated` (a relation
+  read in a way the translator does not carry, such as a field named by its relation)
 - `self.<field> is a field of the parent model <app.Parent>; members that reach a parent row are not
   translated` (multi-table inheritance: the column is in the parent's table, not the child's entity)
 - `self.<field>.url: the field is stored in <storage class>, whose URLs are not translated (only a
@@ -929,8 +956,194 @@ prefixed with `<file>:<line>: `:
 - `returns <type> on some path but is annotated <type>`
 - `source of <qualname> is not available: <error>`
 
+## `@shared` on a `SharedModel`: members that use the database
+
+On a model that adopts `SharedModel` ([shared-model.md](shared-model.md)) a `@shared` member may
+also use the shared interface: querysets, relations and the model's other members. The translator
+checks every call against `interface.py` (the table of shared-model.md) and prints the same calls
+in Rust on the generated API, so the member runs on any store and on any implementation of
+`<Model>Like` (a remote handle, a cached row):
+
+```python
+from django.db.models import Q, QuerySet
+
+class Shop(SharedModel):
+    @property
+    @shared
+    def leaf_categories(self) -> QuerySet["Category"]:
+        categories = self.categories.filter(children__isnull=True)
+        if self.product_count:            # an @expression member: the store answers it
+            return categories.filter(parent__isnull=False)
+        return categories
+
+    @property
+    @shared
+    def first_title(self) -> str | None:
+        product = self.products.order_by("price_cents").first()
+        if product is None:
+            return None
+        return product.title
+```
+
+```rust
+fn leaf_categories<'s, S: django_orm_bridge::Store>(&self, store: &'s S) -> impl std::future::Future<Output = Result<django_orm_bridge::QuerySet<'s, crate::generated::shop::category::Model, S>, django_orm_bridge::StoreError>> + django_orm_bridge::MaybeSend
+where
+    Self: django_orm_bridge::MaybeSync,
+{
+    async move {
+        let categories = self.categories(store).filter(crate::generated::shop::category::fields::CHILDREN.is_empty());
+        Ok(if self.product_count(store).await? != 0 { categories.filter(crate::generated::shop::category::fields::PARENT_ID.isnull(false)) } else { categories })
+    }
+}
+```
+
+What is accepted, beyond the table above:
+
+| Construct | Accepted |
+|---|---|
+| Querysets | `self.<reverse or many-to-many relation>` followed by a method, `<SharedModel>.shared`, `<SharedModel>.objects` (Django's own manager only: a custom one is refused), another member that returns a queryset |
+| Lazy methods | `all()`, `filter(...)`, `exclude(...)`, `order_by("f", "-f", "<@expression member>", "pk")`, `reverse()`, `distinct()`, `none()`, `[a:b]` with literal integers from 0 |
+| Evaluating | `count()` (`int`), `exists()` (`bool`), `first()`, `last()` (`Model \| None`), `get(...)` (`Model`), `list(qs)` (`list[Model]`; a `for` loop is not translated), `values_list("f", flat=True)` and `list(...)` of it (`list[T]` of an `int`, `float`, `bool` or `str` column) |
+| Conditions | keyword lookups of the interface on an own column, an `@expression` member or one relation deep, and `Q(...)` with `&`, `\|`, `~`; values: literals, a literal list for `__in` and a pair for `__range`, or a value of the subset of the field's kind (`self.shop_id`, a local) |
+| Relations | `self.<foreign key or one-to-one>` and `self.<reverse one-to-one>` (the related row), then a field or a member of it; `self.<relation> is None` and a narrowed `self.<relation>.f` for a nullable key |
+| Members | another `@shared` member (a property read, a method called), native or generated, of `self` or of a related row; an `@expression` member annotated `int`, `float`, `bool` or `str` (or `\| None`) |
+| Locals | `name = <expr>`, each name assigned once on every path before its use |
+| Return annotations | also `QuerySet[Model]` / `QuerySet["Model"]`, a model class, `Model \| None`, `list[T]` |
+
+The conditions follow the table "Django's lookups across a relation" of
+[queries.md](queries.md#djangos-lookups-across-a-relation) exactly: several keywords across one
+multi-valued relation in one `filter` call are one related row (`REL.via(A & B)`), chained calls
+are two; `exclude` with several keywords is `!(REL.via(A) & REL.via(B))`; `rel__f__isnull=True`
+also matches a row without related rows; a forward key's own lookups (`parent__isnull=False`,
+`shop=5`) are its column's. `None` in an `__in` list is translated as the Django that runs the
+export treats it (6.1 keeps it under `exclude` as `OR f IS NULL`; 5.2 and 6.0 drop it), and the
+condition records that version (`"django": "6.1"`), so a description exported on another version
+differs (`export --check` says so).
+
+**Each row once.** A store gives a row once across a multi-valued relation; Django repeats it, once
+per matching related row, unless the queryset is `distinct()`. A `filter` across a reverse or
+many-to-many relation that can repeat a row is refused unless the chain has `.distinct()`
+somewhere; conditions that cannot repeat a row need none: `rel__isnull=True` and a negated lookup
+(`exclude(...)`, `~Q(...)`), which Django writes as a subquery. Whether a queryset can repeat rows
+belongs to the value: it is carried through locals, through both branches of a conditional
+(`a if c else b` repeats when either does) and through a member that returns a queryset, and is
+checked wherever the rows are read or returned. So are the other facts the translator keeps of a
+queryset, each with its rule over the branches: `distinct()` taken (on every branch, for the
+row-once rule; on some branch, for `values_list`), a many-to-many manager's join, an order, a
+slice, and a bare manager. The rule is strict: `exists()`, `first()` and
+`last()`, whose answer a repeated row cannot change, need `.distinct()` too. `values_list(f,
+flat=True)` of a `distinct()` queryset is refused: Django removes duplicate **values** there
+(`SELECT DISTINCT` on the column), the stores give one value per row.
+
+**Orders and slices.** A slice needs an order: Django gives the rows of an unordered queryset in
+the database's order, the stores by key, so `qs[a:b]` is accepted only after `order_by(...)` or on a
+model with `Meta.ordering` (`a slice of a queryset without an order: add order_by(...) before
+slicing`), and so are `list(qs)` and `values_list(...)`, whose results are sequences
+(`list(...) of a queryset without an order: add order_by(...) before it`). A member may return an
+unordered queryset: the proof compares it as a set of keys. What Django refuses after a slice is refused with Django's message (`filter`, `exclude`,
+`get(...)`, `order_by`, `reverse`, `last`, `distinct`). `first()` and `last()` of an unordered
+queryset order by the key, as Django does. The stores add the key as the last ordering key, Django
+does not: order totally (end with a unique key, `order_by("price", "id")`) wherever ties can occur.
+
+**Managers.** A member sees every row of a related model only through Django's plain managers:
+`self.<reverse or many-to-many relation>` reads the target's default manager in Django, a related
+row its base manager; a relation to a model whose manager is a custom one (one that leaves rows
+out) is refused, as `Model.objects` with a custom manager is (`self.<relation> reads <app.Model>
+through its default manager <Manager>, a custom manager whose rows Rust does not know
+(<Class>.<name>): use <Model>.shared.filter(...), or declare the manager in
+ORM_BRIDGE['PLAIN_MANAGERS'] if it returns every row`). A manager is plain only when that is known:
+Django's own classes from an allowlist (`Manager`, `BaseManager`, `QuerySet` and their bases,
+`UserManager`, `BaseUserManager`; anything else of Django, such as `CurrentSiteManager`, is not),
+and a class of the project or of another package, in the manager's or its QuerySet class's
+ancestry, only when it defines nothing a plain one has: no name of Django's `Manager` or `QuerySet`
+(`get_queryset`, `all`, `filter`, `_clone`, ...), no `__init__`, `__new__`, `__getattr__`, no
+`_iterable_class`; methods and attributes of its own, `use_in_migrations`, `__repr__`, `__str__`
+and what typing adds (`Manager, Generic[T]`, `Manager["Book"]`) are fine. `_queryset_class` is fine
+too, and the QuerySet class it names is judged the same way: `Manager.from_queryset(QS)` and
+`QS.as_manager()` are plain when `QS` is, while `BaseManager.from_queryset(QS)`, which copies every
+QuerySet method onto the manager, is refused; write `Manager.from_queryset(QS)`, or declare it in
+`PLAIN_MANAGERS`. The manager instance may hold only what Django sets on it (`model`, `name`, `_db`,
+...): `objects.get_queryset = ...` on an instance is refused, and so is a manager `db_manager()`
+bound to a database or to router hints. The rule judges the manager's classes
+and instance as they are when the tool runs; code that changes a manager afterwards is outside what
+the tool can see. A manager the tool cannot know is plain is the project's to declare:
+`ORM_BRIDGE["PLAIN_MANAGERS"]` ([types-and-settings.md](types-and-settings.md)). `<Model>.shared`
+is always every row.
+
+**Values.** `filter(shop=self)` and `shop__in=[self]` compare with the row's key, as Django does,
+where the relation leads to the member's model (or a parent of it); elsewhere (`title=self`,
+`pk=self`, `shop__pk=self`, a relation to another model) it is refused as Django refuses it
+(`<key>=self: self is a <app.Model>, and <key> is ...`). `rel__pk` names the related model's key. A local named as Rust reserves (`Ok`, `Some`, `Err`, `super`, `crate`, `Self`,
+`store`, `key`) gets `_` appended in Rust; a local read once as the result is inlined.
+
+**How it is printed.** How a member uses the store is in its description (`"database"`): `none`
+(pure: the signature of 0.3, `fn name(&self) -> T`), `queryset` (it only builds a queryset:
+`fn name<'s, S: Store>(&self, store: &'s S) -> QuerySet<'s, M, S>`, synchronous), or `async` (it
+evaluates a queryset, reads a related row or a member that does:
+`fn name<S: Store>(&self, store: &S) -> impl Future<Output = Result<T, StoreError>> + MaybeSend`,
+`where Self: MaybeSync`, awaited and `?`-ed inside). The futures are `Send` where there are threads
+(a multi-threaded tokio service spawns them with `SeaOrmStore`) and nothing on `wasm32`, as the
+stores' are. A related row is `<target>::Model`, a nullable one `Option<...>`; an `@expression`
+member is read through `<Model>Like::<member>(&self, store)`, which asks the store; a member uses
+only `<Model>Like` accessors and the `Store` / `QuerySet` API, never the struct's fields or SeaORM.
+Django's `DoesNotExist` and `MultipleObjectsReturned` are `StoreError::DoesNotExist` and
+`StoreError::MultipleObjectsReturned`. A `@shared` member that calls another of a related row
+calls that row's `<Model>Shared`, which its custom file may override.
+
+The refusals of this part, each prefixed with `<file>:<line>: `:
+
+- `QuerySet.<name> is not in the shared interface: <reason>` (`annotate`: use @expression, and
+  every name of the refused table), `F is not in the shared interface: F expressions are not
+  shared; give the value`
+- `<entry> is in the shared interface but not yet translated inside shared members`: the writes
+  (`instance.save()`, `instance.delete()`, `instance.refresh_from_db()`, `qs.update(**fields)`,
+  `qs.delete()`, `Model.shared.create(**fields)`), the geographic lookups and
+  `order_by(Distance(...))`
+- `<app.Model>.<member> reaches <app.Other>, which is not a SharedModel (<what>)` (the check
+  `orm_bridge.E002`)
+- `<app.Model>.<member> uses the database (<what>) but <app.Model> is not a SharedModel` (the text of
+  the check `orm_bridge.W001`, which stays a warning in `manage.py check` so that a project can adopt
+  `SharedModel` model by model; at export it stops)
+- `<call>(<key>=...) across the multi-valued relation <relation> can repeat a row, which the stores
+  give once: add .distinct()`
+- `<key> crosses more than one relation, which the shared interface does not`
+- `the lookup <lookup> (<key>) is not in the shared interface`; `the lookup <lookup> does not apply
+  to the field <field> (<kind>) in the shared interface`
+- `<key> follows the relation back through self.<relation>, whose join Django reuses: filter
+  <Model>.shared instead` (Django reuses the join of a many-to-many manager in the next filter)
+- `<key>: several lookups across the multi-valued relation <relation> in one call, not all joined
+  by &, are not translated: write them in separate calls or in one Q(...)`; `<key>: a lookup on
+  <relation> itself together with other lookups across <relation> in one call is not translated`;
+  `<key>: <relation>__<field>__isnull=True under exclude() or ~ is not translated`; `<key>: None in
+  an __in list across a relation is not translated`
+- `<key>: a value for a <field class> is not translated (only isnull)`; `<key>: a <type> value for
+  a <kind> field`; `<key>=None: None is asked with __isnull=True`
+- `values_list('<f>') of a distinct() queryset is not translated: Django removes duplicate values
+  there, the stores give one value per row`; `a slice of a queryset without an order: add
+  order_by(...) before slicing`; Django's own `Cannot filter a query once a slice has been taken.`
+  (and `reorder`, `reverse`, `create distinct fields`)
+- `self.<relation> reads <app.Model> through its default manager <Manager>, a custom manager whose
+  rows Rust does not know: use <Model>.shared.filter(...)` (a related row: its base manager)
+- `<expr> can be None here; handle None first` (also `self.products.first()`); `self.<member> is an
+  @expression member, read again each time: assign it to a local and narrow the local`
+- a write as a statement (`self.save()`) is refused as the entry it is, as in an expression
+- `self.<relation> is a manager: use self.<relation>.all()`; `<Model>.objects is a custom manager,
+  whose rows Rust does not know (<Class>.<method>): use <Model>.shared`; `list(self.<relation>)`,
+  `list(<Model>.objects)` and a slice of a manager: `... is a manager: use ....all()`
+- `QuerySet.__bool__ is not in the shared interface: use exists()`; `QuerySet[<index>] is not in
+  the shared interface: use [a:b] or first()`; `QuerySet[a:b:step] is not in the shared interface:
+  use [a:b]`; `only values_list(field, flat=True) is in the shared interface`
+- `order_by(<key>): ...` (a relation path, a relation, `'?'`, a key the stores cannot order by)
+- `<x> is assigned twice; a local is assigned once`; `<x> = None: a local needs a value whose type
+  is known`; `<x> is not a local assigned before it is used`
+- `self.<member>: members that call each other are not translated`; `self.<member> is a property:
+  read it without a call`; `self.<member> is a method: call it, self.<member>()`
+- `<x>.<relation>: a relation of a related row is not translated`
+
 The `rust` target can also refuse: `<app.Model>.<member>: no Rust type for the annotation <annotation>`,
-`<app.Model>.<member>: no Rust type for the result type <type>`, `self.<field>: no faithful
+`<app.Model>.<member>: no Rust type for the result type <type>`,
+`<app.Model>.<member> reaches <app.Other>, which is not exported`, `<app.Model>.<member> follows
+<app.Other>.<relation>, which the export leaves out (ORM_BRIDGE['EXCLUDE_FIELDS'])`, `self.<field>: no faithful
 conversion of <rust type> to a Python <type>` (a field mapped by `TYPES` to another Rust type) and
 `integer literal <value> does not fit i64`.
 
@@ -986,6 +1199,234 @@ An expression that does not compile stops the export:
 exposes the free function `<name>_expr()`, so callers use one spelling either way. Every type
 that implements `<Model>Shared` writes the native members in its own impl (see
 [generated-crate.md](generated-crate.md#the-interface-of-a-model-its-metadata-and-field-handles)). A native expression whose SQL does not compile is accepted.
+
+====================================================================================================
+docs/shared-model.md
+====================================================================================================
+
+# SharedModel
+
+`SharedModel` and its `shared` interface: the ORM calls a model's members may make so that they
+mean the same in Python and in Rust, the system checks, and the table of the interface.
+
+A `@shared` member is translated to Rust ([decorators.md](decorators.md)); in Rust it runs on a
+store ([stores.md](stores.md)), whose querysets have Django's interface but not all of it
+([django-interface.md](django-interface.md)). `SharedModel` draws that line in Python: its
+`Model.shared` offers exactly the calls the Rust support crate has, and refuses the rest at once,
+so a member written against it computes in Django what its translation computes in Rust.
+
+```python
+from django.db import models
+from django_orm_bridge import shared
+from django_orm_bridge.models import SharedModel
+
+
+class Shop(SharedModel):
+    name = models.CharField(max_length=64)
+
+
+class Product(SharedModel):
+    shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name="products")
+    price_cents = models.IntegerField(default=0)
+
+    @property
+    @shared
+    def tier(self) -> str:
+        return "premium" if self.price_cents >= 10000 else "standard"
+
+
+Product.shared.filter(price_cents__gt=1).count()     # the same count as Product.objects...
+Product.shared.annotate                               # NotSharedError
+```
+
+## Adopting it
+
+`SharedModel` is an abstract model without fields: changing a model's base from `models.Model` to
+`SharedModel` needs no migration (`makemigrations --check` stays clean). It adds `shared`, a
+descriptor and not a Django manager, so Django's managers do not change: `objects` stays the
+default manager and `_base_manager` stays Django's, on a model that declares no manager as on one
+with a custom `objects`; the admin, `dumpdata` and every other part of Django read through them
+as before. The export marks such a model `"shared": true` in the description (an older
+description, without the key, reads as `false`); `explain --format json` says `"shared"` too.
+
+`Model.shared` holds every row of the model, as the Rust `Model::objects(&store)` does: a custom
+default manager that leaves rows out is not followed (that filter does not exist in Rust).
+
+## `Model.shared`
+
+`Model.shared` and everything it returns lazily is a `SharedQuerySet`: a wrapper around a Django
+queryset, not a subclass, so no other method leaks through. Any name outside the interface
+raises `NotSharedError` with the reason, when there is one:
+
+```text
+QuerySet.annotate is not in the shared interface (django_orm_bridge): use @expression
+```
+
+The same error comes for a lookup outside the table (`title__regex`), a lookup on a field of
+another kind (`price_cents__icontains`: text lookups apply to text fields, as `Op::applies_to`
+says in Rust), a lookup path across more than one relation (`shop__categories__slug`), a relation
+to a model that is not a `SharedModel`, a value that is an expression (`F("x")`, a queryset, any
+other expression: give the value), `None` in an `__in` list, `Q(...) ^ Q(...)`, an index
+(`qs[0]`: use `qs[a:b]` or `first()`), `bool(qs)` (use `exists()`), `values_list` other than
+`values_list(field, flat=True)`, and an ordering by a relation path or `"?"`. An `@expression`
+member is a value of the row: `filter(product_count__gt=0)` and `order_by("product_count")`
+compute it as the export compiles it (a subquery on the row, so other joins do not change it), as
+the Rust `Cond::Member` and `Order::Member` do. Ordering by distance is
+`order_by(Distance("location", point))` (or its `.desc()`), as Django writes it.
+
+`create` on a related queryset (`shop.products`) does not set the key, in Rust and here: pass it.
+
+`Model.shared` is every row of the model: Django's own `QuerySet`, neither the default manager nor
+a base manager the model names (`Meta.base_manager_name`). A lookup on an `@expression` member
+applies to the member's kind, as its annotation says (`product_count__icontains` is refused on an
+`int`); a transform (`opened__date__gt`) is not in the interface; a `Q` holds `Q` objects and
+`field__lookup=value` pairs only (`Q(Exists(...))` is refused). Two attributes are deliberate
+escapes, for code outside the members: `SharedQuerySet.model` (the Django model class) and
+`SharedView.instance` (the model instance); a member that uses them leaves the interface.
+
+## The rows: `shared_view`
+
+The rows a `SharedQuerySet` gives are ordinary model instances: Django code keeps working with
+them. `shared_view(instance)` wraps one in the interface: its fields read and write as on the
+instance; `save()`, `delete()` and `refresh_from_db()` work; a forward or one-to-one relation gives
+a view of the related row and a reverse or many-to-many relation a `SharedQuerySet`; anything
+else raises `NotSharedError`. A view, and a view of a related row, are values like the instance
+they wrap (`Product.shared.filter(shop=self)`, `create(shop=self.shop)`). A `@shared` member read on
+the view runs with the view as `self`, so a test can run a member against exactly what Rust has:
+
+```python
+from django_orm_bridge.models import shared_view
+
+view = shared_view(Shop.objects.get(name="Corner"))
+assert view.products.filter(price_cents__gt=300).count() == 1
+```
+
+The view is Django's queryset API, not another one: a member answers on it what it answers on the
+plain instance (a many-to-many manager's queryset is the manager's own, so the next filter reuses
+its join as in Django), which a test checks for every member of the proof. The proof itself
+(`orm_bridge parity`) runs the members on the plain instance.
+
+The limit: the view protects what the member reaches through `self`. A member that imports a
+model and calls `Model.objects` itself, or reaches Django another way, is not seen by the view; the
+system checks below read the source for that, and the translator refuses what it cannot carry.
+
+## The system checks
+
+`manage.py check` (and every `runserver` reload) runs three checks on the generated `@shared`
+members, by translating them (the translator reads the source and the models, not the database):
+
+| Id | When |
+|---|---|
+| `orm_bridge.E001` | a member of a `SharedModel` cannot be translated; the message is the translator's, with its file and line |
+| `orm_bridge.E002` | a member of a `SharedModel` reaches a model that is not a `SharedModel`: a relation it follows, a manager it names, a lookup across a relation, a member of a related row |
+| `orm_bridge.E003` | a `SharedModel` has a field, a relation or an attribute named `shared`, which replaces the interface |
+| `orm_bridge.W001` | a member that uses the database (a relation, a manager, an `@expression` member read...) on a model that is not a `SharedModel` |
+
+E002 and W001 are what the translator finds as it follows each call ([decorators.md](decorators.md#shared-on-a-sharedmodel-members-that-use-the-database));
+the export refuses the same member with the same text. W001 stays a warning so that a project can
+adopt `SharedModel` model by model: such a member keeps working in Django, and the export says what
+to do. A member the translator refuses for another reason gets E001 on a `SharedModel`; on another
+model, W001 then comes from reading its source. Members with `rust="native"` are written in Rust by
+hand and are not checked. Silence a check with Django's `SILENCED_SYSTEM_CHECKS`.
+
+## The interface
+
+The table is generated from `django_orm_bridge/interface.py`, the only place the list exists in
+Python; `manage.py orm_bridge interface` prints it (`--format json` for tools). Each entry names
+its counterpart in the Rust support crate, which a test checks against the crate's source. (Not
+to be confused with the generated Rust trait `<Model>Like`, "the interface of a model", in
+[generated-crate.md](generated-crate.md#the-interface-of-a-model-its-metadata-and-field-handles).)
+
+<!-- interface: the output of `manage.py orm_bridge interface` -->
+| Kind | Django | Rust (support crate) | Note |
+| --- | --- | --- | --- |
+| Queryset, lazy | `qs.all()` | `QuerySet::all` |  |
+| Queryset, lazy | `qs.filter(...)` | `QuerySet::filter` | the lookups below, at most one relation deep |
+| Queryset, lazy | `qs.exclude(...)` | `QuerySet::exclude` | as filter |
+| Queryset, lazy | `qs.order_by(...)` | `QuerySet::order_by` | own fields, @expression members, Distance(field, point); no relation path, no '?' |
+| Queryset, lazy | `qs.reverse()` | `QuerySet::reverse` |  |
+| Queryset, lazy | `qs.distinct()` | `QuerySet::distinct` | without fields |
+| Queryset, lazy | `qs[a:b]` | `QuerySet::slice` | a slice without a step; not an index |
+| Queryset, lazy | `qs.none()` | `QuerySet::none` |  |
+| Queryset, evaluating | `qs.get(...)` | `QuerySet::get` |  |
+| Queryset, evaluating | `qs.first()` | `QuerySet::first` |  |
+| Queryset, evaluating | `qs.last()` | `QuerySet::last` |  |
+| Queryset, evaluating | `qs.count()` | `QuerySet::count` |  |
+| Queryset, evaluating | `qs.exists()` | `QuerySet::exists` |  |
+| Queryset, evaluating | `list(qs)` | `QuerySet::to_vec` | the rows; a for loop over a queryset is not translated |
+| Queryset, evaluating | `qs.values_list(field, flat=True)` | `QuerySet::values_list` | one own field, flat=True |
+| Queryset writes | `Model.shared.create(**fields)` | `QuerySet::create` | values, not expressions; not yet translated inside shared members |
+| Queryset writes | `qs.update(**fields)` | `QuerySet::update` | own fields; values, not F expressions; not yet translated inside shared members |
+| Queryset writes | `qs.delete()` | `QuerySet::delete` | not yet translated inside shared members |
+| Instance | `instance.save()` | `Store::save` | generated as `model.save(&store)`; not yet translated inside shared members |
+| Instance | `instance.delete()` | `Store::delete` | generated as `model.delete(&store)`; not yet translated inside shared members |
+| Instance | `instance.refresh_from_db()` | `Store::get` | generated as `model.refresh_from_db(&store)`; not yet translated inside shared members |
+| Instance | `self.<member>, other.<member>` | generated | another @shared member of a shared model, as a value: a method of `<Model>Shared` |
+| Instance | `self.<member>; filter(<member>__gt=v), order_by('<member>')` | `Cond::Member` | an @expression member of a shared model, as a value, in a filter and in an ordering |
+| Lookups | `f=v, f__exact=v` | `Op::Exact` | the default lookup |
+| Lookups | `f__iexact=v` | `Op::Iexact` | text |
+| Lookups | `f__contains=v` | `Op::Contains` | text |
+| Lookups | `f__icontains=v` | `Op::Icontains` | text |
+| Lookups | `f__startswith=v` | `Op::Startswith` | text |
+| Lookups | `f__istartswith=v` | `Op::Istartswith` | text |
+| Lookups | `f__endswith=v` | `Op::Endswith` | text |
+| Lookups | `f__iendswith=v` | `Op::Iendswith` | text |
+| Lookups | `f__gt=v` | `Op::Gt` |  |
+| Lookups | `f__gte=v` | `Op::Gte` |  |
+| Lookups | `f__lt=v` | `Op::Lt` |  |
+| Lookups | `f__lte=v` | `Op::Lte` |  |
+| Lookups | `f__in=[...]` | `Op::In` | None in the list as the Django that runs the export treats it (docs/queries.md) |
+| Lookups | `f__isnull=True` | `Op::Isnull` |  |
+| Lookups | `f__range=(a, b)` | `Op::Range` |  |
+| Lookups | `Q(...) & Q(...)` | `Cond::And` |  |
+| Lookups | `Q(...) \| Q(...)` | `Cond::Or` |  |
+| Lookups | `~Q(...)` | `Cond::Not` |  |
+| Relations | `self.<foreign key>` | `RelationKind::ForeignKey` | the related row |
+| Relations | `self.<one-to-one field>` | `RelationKind::OneToOne` | the related row |
+| Relations | `self.<related name>.<queryset method>` | `RelationKind::Reverse` | a queryset |
+| Relations | `self.<related name>` | `RelationKind::ReverseOneToOne` | the related row |
+| Relations | `self.<many-to-many field>.<queryset method>` | `RelationKind::ManyToMany` | a queryset |
+| Relations | `filter(<relation>__<field>__<lookup>=v)` | `Cond::Via` | one relation deep |
+| Geographic | `f__dwithin=(point, D(m=...))` | `Op::Dwithin` | a geography field (Django refuses a distance in metres on a geometry field); not yet translated inside shared members |
+| Geographic | `f__distance_lte=(point, D(m=...))` | `Op::DistanceLte` | not yet translated inside shared members |
+| Geographic | `order_by(Distance('f', point))` | `Order::Distance` | ordering by the distance to a point; not yet translated inside shared members |
+
+| Refused | Instead |
+| --- | --- |
+| `F` | F expressions are not shared; give the value |
+| `RawSQL` | raw SQL is not shared |
+| `add` | related managers are read through a queryset; create or save the row instead |
+| `aggregate` | use @expression |
+| `alias` | use @expression |
+| `annotate` | use @expression |
+| `atomic` | transactions are not in the shared interface |
+| `bulk_create` | use create() for each row |
+| `bulk_update` | use save() or update() |
+| `clear` | related managers are read through a queryset; delete or save the rows instead |
+| `dates` | use values_list(field, flat=True) |
+| `datetimes` | use values_list(field, flat=True) |
+| `defer` | rows are read whole |
+| `difference` | combined querysets are not shared; use Q objects |
+| `earliest` | use order_by(...).first() |
+| `extra` | raw SQL is not shared |
+| `get_or_create` | use get() and create() |
+| `in_bulk` | use filter(pk__in=...) |
+| `intersection` | combined querysets are not shared; use Q objects |
+| `iterator` | iterate the queryset |
+| `latest` | use order_by(...).last() |
+| `only` | rows are read whole |
+| `prefetch_related` | a store reads related rows when they are asked for; follow the relation |
+| `raw` | raw SQL is not shared |
+| `remove` | related managers are read through a queryset; delete or save the row instead |
+| `select_for_update` | transactions are not in the shared interface |
+| `select_related` | a store reads related rows when they are asked for; follow the relation |
+| `set` | related managers are read through a queryset; create, save or delete the rows instead |
+| `signals` | signals are not sent by the stores |
+| `union` | combined querysets are not shared; use Q objects |
+| `update_or_create` | use get() and save(), or create() |
+| `using` | the store decides the database |
+| `values` | use values_list(field, flat=True) |
+<!-- /interface -->
 
 ====================================================================================================
 docs/queries.md
@@ -1098,6 +1539,25 @@ text follow the store's collation (the database's, or code point order in memory
 differ**. A store calls `query.check()` before it runs a typed query: a value no builder should
 give (a non-finite float, a point in another SRID, a NUL character in text) is refused there.
 
+## A secret field in a query
+
+A store still filters by a secret field ([types-and-settings.md](types-and-settings.md#secret-fields)):
+a token is looked up by its hash, `Token::objects(&store).get(token::fields::HASH.exact(hash))`. The
+handle of a secret field builds a `Cond::Secret`, so the value stays in the process:
+
+- `Debug` of the condition, the `Q`, the `Query`, the `RawQuery` and the `QuerySet` prints
+  `<secret>` for it, at every level (inside a `via` too), and an error of such a query (a value
+  that does not fit, a store's refusal) names the field and never the value;
+- it has no JSON form: serialising the query fails, and `Query::canonical()` is
+  `QueryError::Secret` (it is no cache key);
+- a query read from JSON never names a secret field: `RawQuery::validate` (and deserialising a
+  `Query<M>`) refuses a lookup on one, across a relation too, and a `"secret"` key is no part of
+  the JSON form.
+
+The line is drawn at the typed query: only the handles build a condition on a secret field, and a
+store checks such a query with `Query::check`, which accepts them, while everything that reads a
+query from data goes through `validate`, which does not.
+
 ## Limits
 
 The same for every store (`QueryError::TooLarge`): at most 1 000 condition nodes
@@ -1133,8 +1593,9 @@ versions differ the table says so: translate for the Django version the project 
 
 A Django queryset across a multi-valued relation repeats a row per matching related row unless it
 is `distinct()`; the stores answer as its `distinct()` form, so code translated from Django should
-be `.distinct()` there. (`@shared` does not translate querysets: a member that follows a relation
-is refused, [decorators.md](decorators.md#shared-python-translated-to-rust).)
+be `.distinct()` there. A `@shared` member that filters across a multi-valued relation is
+translated with this table, and refused unless its queryset is `.distinct()` where Django can
+repeat a row ([decorators.md](decorators.md#shared-on-a-sharedmodel-members-that-use-the-database)).
 
 ## `Meta.ordering`
 
@@ -1210,6 +1671,14 @@ refused on a slice, with Django's messages; `update` sets no `auto_now` field (D
 `QuerySet.update()` does not; `model.save()` does), and `delete` collects every row in one
 collector, as Django's `QuerySet.delete()` (a `RESTRICT` is lifted when the restricting row goes
 in the same delete). `count()` across a multi-valued relation counts each row once.
+The values of an `@expression` member, typed by its handle:
+`queryset.expression_values(shop::expressions::PRODUCT_COUNT)` gives `Vec<(Pk, i64)>` for the
+queryset's rows in its order, and `shop::expressions::PRODUCT_COUNT.values(&store, pks)` the same
+for given keys (the store's `Store::expression_values`, which stays, returns JSON values). Only a
+member annotated `int`, `float`, `bool` or `str` (or one of them `| None`) has a typed handle, and so
+typed values (a `Sum` of a decimal field or a `Max` of a datetime has none: read its JSON values).
+`values(&store, pks)` gives one value per key, in the order of `pks`: a key given twice comes once,
+so it can be shorter than the `to_vec()` of a queryset that repeats a row.
 `get` fails with `StoreError::DoesNotExist` or `MultipleObjectsReturned { at_least: 2 }` (it asks
 for two rows). `first()` and `last()` follow Django: the queryset's order (its own or
 `Meta.ordering`), else the key; `last()` reverses an ordered queryset.
@@ -1251,7 +1720,8 @@ the model, leaving out what is not given.
 
 ## Errors
 
-`StoreError`: `DoesNotExist`, `MultipleObjectsReturned`, `Backend`, `Conflict` (a unique
+`StoreError`: `DoesNotExist`, `MultipleObjectsReturned`, `Backend` (the store's own failure;
+what it carries is in [stores.md](stores.md#what-storeerrorbackend-carries)), `Conflict` (a unique
 constraint, the key included: a conflict, not a failure), `ForeignKey` (a key pointing to no
 row; with Django's deferred keys, at commit), `Refused` (a protected row, a write the store
 cannot apply, a key change), `NotCached` (an `@expression` value, or every row of a model, that
@@ -1273,6 +1743,10 @@ docs/stores.md
 
 Where the rows are: the `Store` trait a queryset runs on, the contract a store implements, and the
 two stores, `MemoryStore` (plain Rust, WebAssembly) and `SeaOrmStore` (PostgreSQL, feature `seaorm`).
+
+A store reads one database, the connection it was given; Django's `using()`, `db_manager()` and
+database routers are not carried, so a project that routes models to several databases gives each
+store the right connection ([differences-from-django.md](differences-from-django.md)).
 
 ## Choosing a store
 
@@ -1300,7 +1774,11 @@ the defaults, `auto_now_add` and `auto_now`); `save` is `save()` (`auto_now` set
 changes)` is `save(update_fields=...)` (`auto_now` set; no changes, nothing written);
 `update_where` is `QuerySet.update` (no `auto_now`, no defaults; no changes: 0, nothing touched);
 `delete`/`delete_where` are `delete()` and return `Deleted { total, by_model }`, Django's `(total,
-{label: n})`. `update_where` and `delete_where` refuse a sliced query with Django's messages.
+{label: n})`. A secret field ([types-and-settings.md](types-and-settings.md#secret-fields)) is `Option<T>` in
+Rust, `None` meaning "not read": every store writes a secret the caller sets (`Some`), keeps the
+stored one for `None` (`save` of a row read from JSON), and refuses to insert a new row with `None`
+(`StoreError::Refused`). A store of your own follows the same rule (the end-to-end proof
+`python/tests/e2e/secrets.rs` runs one function against both stores here). `update_where` and `delete_where` refuse a sliced query with Django's messages.
 `MemoryStore` has no clock and no defaults: it applies none of them (a cache in front of a server
 gets those values from the server's answer). They return
 futures that are `Send` except on `wasm32` (`MaybeSend`), so code generic over `S: Store` can be
@@ -1387,6 +1865,32 @@ generated model implements `SeaOrmModel` (its entity, `New`/`Changes` as active 
 write-time values, its members' SQL, its delete), which `BridgeModel::SEA_ORM` makes reachable from
 code that knows only `M: BridgeModel`.
 
+## What `StoreError::Backend` carries
+
+`Backend` is the store's own failure, as text for a log. **For the store's own statements it never
+carries a SQL parameter, a row value or a secret** (a value a log would leak): each store writes it
+so. `db_error`, which turns any SeaORM error into a `StoreError`, is public; on a statement of your
+own it promises less, since PostgreSQL quotes a parameter in some errors outside SQLSTATE class 22
+(`to_tsquery($1)`: `42601 syntax error in tsquery: "<param>"`, `$1::regclass`: `42P01 relation
+"<param>" does not exist`). A refusal (`Refused`) of a value that does not fit its field may name
+the value, except a value compared with a secret field ([queries.md](queries.md#a-secret-field-in-a-query)),
+which no error names.
+
+- **`SeaOrmStore`**: `database error <SQLSTATE>: <the database's message>` (PostgreSQL's primary
+  message names tables, columns and constraints, not values; its detail, which quotes the row, is
+  never read) and ` (constraint <name>)` when there is one. A data error (SQLSTATE class 22,
+  `invalid input syntax for type integer: "..."`) quotes the value it refused, so only its code
+  goes in. A column that did not decode gives its position, a JSON value that did not read
+  nothing of the value. Connection and pool failures keep SeaORM's text (no values in it). SQL text
+  is never part of it. A unique violation is `Conflict` and a foreign key `ForeignKey`, each with
+  the database's primary message.
+- **`MemoryStore`**: a poisoned lock, or a JSON value of its rows that does not read as the model:
+  `<label>: invalid type: string, expected i64` (the kind of value found, never the value; a
+  type's own message, which may echo its input, is replaced). A refused load (`Refused`) names the
+  row's index and field, and writes `<secret>` for a secret field's value.
+- **The typed helpers** (`values_list`, `Expression::values`) name the model and the field or
+  member, never the value.
+
 ## Known limits
 
 For later versions: `MemoryStore` checks no foreign key on a write (the SQL
@@ -1431,6 +1935,11 @@ the database does neither. Each generated model file has:
   The rows of one call may set different columns: a column some row sets is inserted for every
   row, as NULL where a row leaves it `NotSet` and no write default fills it.
 - **`update_many()`**: `Entity::update_many()` with the `auto_now` columns already set to now.
+- **Secret fields** ([types-and-settings.md](types-and-settings.md#secret-fields)) are `Option<T>`
+  on the entity too, `None` meaning "not read". The stores' `save` leaves such a column out of its
+  `UPDATE` (the stored secret stays) and refuses a new row with it; a secret set to `Some(value)`
+  is written like any column. SeaORM's own `ActiveModel` writes what you give it: `Set(None)` on a
+  secret column is a NOT NULL violation, not "keep".
 - **`delete_cascade(db, pk)`**: deletes the row as Django's `Model.delete()` does, in one
   transaction, and returns what it deleted as `Deleted { total, by_model }`, Django's `(total,
   {label: n})` (nothing when there is no row `pk`; 0.2 returned the total alone, now `.total`).
@@ -1504,13 +2013,24 @@ django_orm_bridge::Geometry holds 2D geometries only`), as reading it would drop
 Field names that are Rust keywords become raw identifiers (`r#type`). An unmapped class stops:
 `<app.Model>.<field>: no rust type for <class>; add it to ORM_BRIDGE['TYPES']['rust']`.
 
-The `ORM_BRIDGE` setting:
+The `ORM_BRIDGE` setting (a key not listed here stops the export: `ORM_BRIDGE has the key 'X', which
+is not one of: ...`):
 
 ```python
 ORM_BRIDGE = {
     # app labels or app.Model labels (any case); without INCLUDE every model is exported
     "INCLUDE": ["shop", "auth.User"],
     "EXCLUDE": ["shop.Tagged"],
+    # relations left out, as app.Model.field (a forward key keeps its column): see below
+    "EXCLUDE_FIELDS": ["auth.User.groups", "auth.User.user_permissions"],
+    # secret fields of models that are not yours, and fields un-marked (see below)
+    "SECRET_FIELDS": ["accounts.AuthToken.token_hash"],
+    "NOT_SECRET_FIELDS": [],
+    # the generated smoke test: a field's sample value, and models it leaves out (generated-tests.md)
+    "SAMPLES": {"accounts.AuthToken.ttl_seconds": 3600},
+    "SMOKE_SKIP": ["accounts.Session"],
+    # manager classes the project declares plain: their querysets return every row (decorators.md)
+    "PLAIN_MANAGERS": ["accounts.managers.WithHelpers"],
     # per target, a field class (dotted path) -> its Rust type (one that builds without SeaORM),
     # SeaORM column attributes and a sample value, and optionally "serde_with", a module for
     # #[serde(with = ...)]. The key "seaorm" (0.1's) is read until 0.4: use "rust"
@@ -1521,9 +2041,115 @@ ORM_BRIDGE = {
 ```
 
 An entry that is no installed app or model stops (`ORM_BRIDGE['INCLUDE'] names '<entry>', which
-is not an installed app or model`), and so does a relation to an excluded model (`<app.Model>.<field>
-points to <app.Model>, which is excluded`). Proxy models are not exported (a relation to a proxy
+is not an installed app or model`), and so do the relations of a model to models that are not
+exported, all of them in one message with the setting ready to paste (`<app.Model> has relations to
+models that are not exported: groups -> auth.Group, user_permissions -> auth.Permission; export
+them, or leave the relations out: ORM_BRIDGE['EXCLUDE_FIELDS'] = ['auth.User.groups',
+'auth.User.user_permissions']`): a relation is left out only when it is listed, never by itself.
+
+**Leaving a relation out.** `ORM_BRIDGE["EXCLUDE_FIELDS"]` names relations (`app.Model.field`: a
+foreign key or one-to-one field, a many-to-many field, or a reverse relation by its accessor
+name) the crate leaves out, so a model does not drag in the models it points to. `auth.User` alone:
+
+```python
+ORM_BRIDGE = {
+    "INCLUDE": ["auth.User", "accounts"],
+    "EXCLUDE_FIELDS": ["auth.User.groups", "auth.User.user_permissions"],   # no Group, Permission, ContentType
+}
+```
+
+What a left-out relation is: a **forward key stays a plain key column** (`content_type_id: i32`)
+without a relation accessor, handle, `RelationMeta` or SeaORM relation (the database still has its
+foreign key); a **many-to-many or reverse relation is left out**, on both sides (leaving out a
+forward key leaves out its reverse on the other model too). The description lists them under the
+model's `"left_out"` (`{"name", "kind", "to", "column"}`); `explain` prints `(left out: ...)` on
+the relation's line, and also names reverse relations from models that are not exported, which
+are always left out. The automatic through table of a many-to-many goes with it: when the
+many-to-many is left out or one of its two models is not exported, the table is not exported
+either (with `EXCLUDE = ["auth.Group", "auth.Permission"]` there is no `auth.Group_permissions`). The schema the crate checks (`ensure_schema`) lists the migrations of the
+exported apps only, so it does not depend on the left-out models' apps. The smoke test sets a
+left-out nullable key to NULL and does not insert a model whose left-out key is required (a
+comment says so). An entry that is not a relation stops (`ORM_BRIDGE['EXCLUDE_FIELDS'] names
+'<entry>', which is not a relation of an installed model`). Proxy models are not exported (a relation to a proxy
 points to its concrete model); unmanaged ones are.
+
+**Plain managers.** A `@shared` member reads a related model through its default (or base)
+manager, as Django does, and the stores have every row: the generator accepts only managers known
+to return every row ([decorators.md](decorators.md#shared-on-a-sharedmodel-members-that-use-the-database)).
+`ORM_BRIDGE["PLAIN_MANAGERS"]` lists manager classes by dotted path that the project declares plain;
+an entry that does not import, or is not a manager class, stops (`ORM_BRIDGE['PLAIN_MANAGERS'] names
+'<entry>', which does not import: ...` / `which is not a manager class`). `explain <app.Model>` shows
+a model's manager and its verdict.
+
+> **Warning.** A manager declared plain that leaves rows out (by site, by tenant, by a `deleted`
+> flag) makes the Rust members answer differently from Django: they count, list and filter every
+> row. Declare only a manager whose querysets return every row.
+
+## Secret fields
+
+A secret field (a password hash, a token's hash) is never serialised and never printed in Rust.
+Mark your own models' with the class attribute `ORM_BRIDGE_SECRET_FIELDS`, others' with
+`ORM_BRIDGE["SECRET_FIELDS"]`:
+
+```python
+class AuthToken(models.Model):
+    token_hash = models.CharField(max_length=64, unique=True)
+    password_fingerprint = models.CharField(max_length=64, default="")
+
+    ORM_BRIDGE_SECRET_FIELDS = ["token_hash", "password_fingerprint"]
+```
+
+The attribute follows Django's own per-model settings (`USERNAME_FIELD`, `REQUIRED_FIELDS`): a
+class attribute in capitals, inherited, read by no migration, where `Meta` refuses options it does
+not know. The `password` of every model of `AbstractBaseUser` (`auth.User`, a custom user model)
+is secret by default; a model's attribute **adds** to that default, and the lists of a model and of
+every class it inherits from add up (a child's own list keeps its abstract base's) (a custom user model that lists
+`["api_key_hash"]` keeps its `password` secret too, and `[]` un-marks nothing). Un-marking is
+explicit and only one spelling: `ORM_BRIDGE["NOT_SECRET_FIELDS"]` (`"auth.User.password"`, or a
+field of your own model).
+
+> **Warning.** A field listed in `NOT_SECRET_FIELDS` goes into the JSON form of its model, the
+> `parity --rows` file and `Debug` output, and a client of a remote store can read it. Un-mark a
+> password hash only for a crate that never leaves the server.
+
+An entry that names no field stops, as does a field in both lists, and an attribute that is not a
+list of field names (a string would be read letter by letter).
+
+What a secret field is:
+
+- **In a query**: the stores filter by it, and the query keeps the value in the process (`Debug`
+  prints `<secret>`, no JSON or canonical form, never read from JSON): [queries.md](queries.md#a-secret-field-in-a-query).
+- **In the description**: `"secret": true` on the field (a description without the key: not
+  secret). `explain` prints `(text, secret)`.
+- **In Rust** a secret is `Option<T>` (`user.password: Option<String>`; the column stays NOT
+  NULL, `FieldMeta::nullable` false): `None` means **not read**, never a value. `New` has it plain
+  (`String`: a row is inserted with its secret; its JSON form must hold it, as a missing secret
+never reads as an empty value), `Changes` as `Option<T>` (None: unchanged).
+  A nullable secret stops generation (`<app.Model>.<field>: a secret field cannot be nullable`):
+  `None` could not tell NULL from "not read".
+- **In the JSON form**: left out, both ways the rows travel: `parity --rows` (Django's side) and
+  the generated model's serde (`#[serde(skip_serializing_if = ..., default)]`), so the serde test
+  and `parity --rows` agree; a JSON form without the field reads as `None`.
+- **`Debug`** prints `<secret>` in place of the value, on `Model`, `New` and `Changes` (written out
+  instead of derived; `Some(<secret>)` for a given value in `New` and `Changes`). SeaORM's
+  `ActiveModel` derives its own `Debug`, which this does not reach: do not print active models.
+- **In the metadata**: `FieldMeta::secret` is true and the handle says so
+  (`user::fields::PASSWORD.is_secret()`), so a store that sends rows elsewhere refuses the field
+  by default.
+- **In the stores** of this process, a secret is a column like any other: `MemoryStore` and
+  `SeaOrmStore` read it, write it and filter by it (a token is looked up by its hash). Both follow
+  one rule ([stores.md](stores.md#the-store-trait)): **a secret the caller sets (`Some(value)`) is
+  written** (by `save`, `create`, `update` with `Changes`, a queryset's `update`); **a secret not
+  read (`None`) keeps the stored value** (`save` of a row read from JSON); **a new row with a
+  secret not read is refused** (`StoreError::Refused`), never inserted without it.
+  `MemoryStore::rows_json` leaves secrets out; a store that keeps rows as JSON in this process
+  serialises them inside `django_orm_bridge::secret::with_secrets`.
+
+A marking applies to the column wherever it lives: a field of an abstract base is marked on each
+concrete child (each has the column), a multi-table child naming its parent's field marks the
+parent's column, a proxy stands for its concrete model, and the user-model default follows the
+concrete user model (an attribute on a proxy does not un-mark it: use `NOT_SECRET_FIELDS`). An
+entry naming an abstract model, a relation or no field stops.
 
 ====================================================================================================
 docs/generated-tests.md
@@ -1569,10 +2195,28 @@ would not catch a lossy parse, nor tell `-0.0` from `0.0`.
   advance). Unmanaged models are not inserted.
   A model that needs a row of itself, or a cycle of non-nullable relations, stops generation:
   `smoke test: cycle of required relations through <models>`.
+  The invented samples (`1`, `"1"`, a date in 2000, ...) know nothing of a model's
+  `CheckConstraint`s: a model with check constraints and no sample given carries a comment saying
+  so (the description lists them as `"check_constraints"`). Give a field its sample with
+  `ORM_BRIDGE["SAMPLES"] = {"app.Model.field": value}` (an `int`, `float`, `bool`, `str`,
+  `Decimal` or decimal text, `date`, aware `datetime`, `time`, `UUID`, a JSON value, or `None` for
+  a nullable field), checked against the field's Rust type at generation
+  (`<app.Model>.<field>: the sample 'x' is not an int`, `... does not fit i32`, `... does not fit
+  max_length 64`, `... has more than 2 decimal places`); a field with a given sample is not the
+  column the test updates. `SAMPLES` is a dict, and a relation has none (its value is the row the
+  test makes: `ORM_BRIDGE['SAMPLES'] names '<entry>', a relation: ...`). Leave a model out with `ORM_BRIDGE["SMOKE_SKIP"] = ["app.Model"]`: the
+  test says so in a comment and prints `smoke: skipped <models> (...)`, the models that need a row
+  of it included.
 - **`tests/parity.rs`** checks that the generated bodies compute what Python computes. Write the
   Python values with `manage.py orm_bridge parity --out parity.json` on a database with rows, then
   run `BRIDGE_PARITY_FILE=parity.json BRIDGE_MEDIA_URL=<MEDIA_URL> DATABASE_URL=<same database>
-  cargo test --features seaorm --test parity`. Two integers compare as integers; any other two
+  cargo test --features seaorm --test parity`. A member that uses the database is answered twice,
+  by `SeaOrmStore` on that database and by a `MemoryStore` the test fills with every row of every
+  model and the values of their `@expression` members, read from it (run it on a database nothing
+  else writes to meanwhile, as a member may read every row of a model); a row is compared as its
+  key, a queryset as its keys (as a set when the Python queryset has no order), and Django's
+  `DoesNotExist` and `MultipleObjectsReturned` as `{"error": ...}` (`parity` runs those members on
+  the plain instance, as Django runs them). The test prints how many values used the database. Two integers compare as integers; any other two
   numbers compare as `f64` with `==`, so a float compares exactly (the file holds the shortest
   text of each double, read back exactly), `-0.0` equals `0.0`, and an int equals a float of the
   same value (an int beyond 2^53 is rounded to `f64` first). Infinities and NaN are written
@@ -1592,7 +2236,21 @@ docs/differences-from-django.md
 Where Rust does not do what Django does, or refuses what Django accepts. Everything not listed
 here is meant to give Django's answer; a difference not listed is a bug.
 
+**Known limits.** A foreign key to the parent of a multi-table inheritance stops `generate`
+(`<app.Child>: no field id to point a relation at`): the child inherits the reverse relation, whose
+target field is the parent's key.
+
+A store reads one database, the connection it was given. Django's multi-database features
+(`using()`, `db_manager()`, database routers) are not carried: a project that routes models to
+several databases must give each store the right connection, and members are translated as if every
+model were in the store's database. `using()` is outside the shared interface (`QuerySet.using is
+not in the shared interface: the store decides the database`), and a manager bound by
+`db_manager()` to a database or to router hints is not plain (`Manager()._db = "<alias>"`).
+
 - Signals and model validation (`clean`, `full_clean`, validators) do not run for writes from Rust.
+- A secret field is `Option<T>` in Rust, `None` meaning "not read": `save()` of a row whose secret
+  is `None` keeps the stored value (Django's `save()` writes every field, and has no "not read"),
+  and refuses a new row with `None` ([types-and-settings.md](types-and-settings.md#secret-fields)).
 - SeaORM's own `Entity::insert_many` / `Entity::update_many` skip the write defaults; use the
   generated `insert_many` / `update_many`.
 - The generated `update_many` refreshes `auto_now` columns, where Django's `QuerySet.update` does not
@@ -1622,10 +2280,17 @@ here is meant to give Django's answer; a difference not listed is a bug.
   migration state builds it under the current `DEFAULT_AUTO_FIELD`, which is what a migration
   creates today. A table created before that setting changed keeps its older key type; the export
   cannot see that, and the smoke test (reading the key back) fails on it.
-- Setters and members that follow a relation (`self.shop.name`) are not translated; write them
-  natively. So are members that read a field of a multi-table parent (a child inherits them: override
+- Setters are not translated, nor members that follow a relation on a model that is not a
+  `SharedModel`, nor the writes inside a member (`save`, `create`, `update`, `delete`) in 0.4;
+  write them natively. A member that follows a relation reads the related row from the store each
+  time it names it (Django caches it on the instance). So are members that read a field of a multi-table parent (a child inherits them: override
   them in the child with `@shared(rust="native")`), and `.url` of a file field on a storage other
   than the plain `FileSystemStorage`.
+- In a `@shared` member: `values_list(f, flat=True)` of a `distinct()` queryset is refused (Django
+  removes duplicate values; the stores give one value per row), a slice needs an order (Django's
+  unordered rows are the database's), the stores order by the key last where Django leaves ties to
+  the database (order totally), and a relation to a model whose default manager leaves rows out is
+  refused (the stores have every row; use `<Model>.shared.filter(...)`).
 - Geometry is 2D; columns with a third coordinate stop generation.
 - The SQL of an `@expression` member is compiled by the installed Django, and Django versions
   write it differently (5.2 writes `U0."id"` where 6.1 writes `"U0"."id"`). The generated crate,
@@ -1639,7 +2304,7 @@ docs/cookbook.md
 # Cookbook
 
 Recipes for the common tasks, each as numbered commands with what to expect: share a member,
-query from Rust, use a store, fix a failing check, upgrade.
+query from Rust, save some fields, use a store, fix a failing check, upgrade.
 
 `<project>` is the Django project's directory (where `manage.py` is) and `<crate>` the generated
 crate's. The commands run in `<project>` unless they start with `cargo`, which run in `<crate>`;
@@ -1694,6 +2359,34 @@ directory is absolute (`$PWD/parity.json`). The database is PostgreSQL.
 3. Writes: `objects(&store).create(New {..})`, `.filter(..).update(Changes {..})` (one statement),
    `.filter(..).delete()` (`on_delete` followed), `model.save(&store)`.
 
+## Save some fields of a row
+
+Django's `instance.save(update_fields=["title", "note"])` is `Store::update` with `Changes`: only
+the fields `Changes` gives are written (`auto_now` set by a SQL store, as Django does), and the row
+as stored comes back.
+
+1. `let changes = product::Changes { title: Some("Tea".into()), note: Some(None), ..Default::default() };`
+   (`Some(None)` sets a nullable field NULL; `None` leaves a field as it is.)
+2. `let row = store.update::<product::Model>(product.id, changes).await?;` (`use django_orm_bridge::Store;`)
+3. For every row of a queryset at once (Django's `QuerySet.update`, no `auto_now`):
+   `product::Model::objects(&store).filter(..).update(changes).await?` returns how many matched.
+
+`model.save(&store)` writes the whole row instead; a secret field it holds as `None` (not read)
+keeps its stored value ([types-and-settings.md](types-and-settings.md#secret-fields)).
+
+## Share a member through `SharedModel`
+
+1. Make the model a `SharedModel` (`from django_orm_bridge.models import SharedModel`); no
+   migration. Make the models it reaches `SharedModel`s too (`orm_bridge.E002` names them).
+2. Write the member with `@shared` against the model's relations, `Model.shared` and its other
+   members, and test it on `shared_view(instance)`: a call outside the shared interface raises
+   `NotSharedError` at once ([shared-model.md](shared-model.md)).
+3. `python manage.py check` reports what the translator cannot carry (`orm_bridge.E001`, with the
+   refusal of [decorators.md](decorators.md#shared-on-a-sharedmodel-members-that-use-the-database)).
+4. Regenerate: the member is a method of `<Model>Shared` that takes the store
+   (`shop.leaf_categories(&store).await?`), on `MemoryStore` and `SeaOrmStore` alike; the
+   generated `tests/parity.rs` compares it with Django on both.
+
 ## Use the crate in a service with SeaORM
 
 1. Depend on the crate with `features = ["seaorm"]`.
@@ -1725,10 +2418,63 @@ docs/upgrading.md
 
 # Upgrading
 
-Step-by-step upgrades from 0.2 to 0.3 and from 0.1 to 0.2: what to change in the created-once
+Step-by-step upgrades from 0.3 to 0.4, from 0.2 to 0.3 and from 0.1 to 0.2: what to change in the created-once
 files, what the tool refuses until you do, and the exact fix of each compiler error.
 
 The list of changes of each release is in [CHANGELOG.md](../CHANGELOG.md).
+
+## Upgrading from 0.3
+
+1. **Install 0.4** (`pip install -U django-orm-bridge`) and move the crate's dependency to
+   `django_orm_bridge = "0.4"` in its `Cargo.toml` (created once: the generator does not edit it).
+   The code 0.4 generates uses the support crate's 0.4 items (`Expression::values`, the stores'
+   secrets): `generate` stops on a `Cargo.toml` that asks for an older one
+   (`Cargo.toml depends on django_orm_bridge "0.3"; the code 0.4 generates needs "0.4": ...`).
+   Generated crates of 0.3 regenerate in place; the created-once files (custom files, `AGENTS.md`)
+   are not touched, and custom files written for 0.3 compile unchanged: pure members keep their
+   signature.
+2. **Secret fields** ([types-and-settings.md](types-and-settings.md#secret-fields)). The `password`
+   of every user model (`auth.User`, a custom `AbstractBaseUser` model) is now secret by default:
+   - In Rust it is `Option<String>` (was `String`): `None` means "not read". Read it as
+     `user.password.as_deref()`; set it as `Some(hash)`. `New` keeps it as `String`, and its JSON
+     form must hold it (a missing one is an error, never an empty value).
+   - It is no longer in the JSON form (`serde_json`, `parity --rows`, `MemoryStore::rows_json`), and
+     `Debug` prints `<secret>`. Code that sent a user row as JSON and expected the hash in it no
+     longer gets it; rows a program saved with `rows_json` and loads again with `load_json` hold it
+     as `None`, and such a row cannot be inserted as a new row (a new row needs its secret).
+   - A query that filters by it keeps working on a store, but has no JSON form and prints
+     `<secret>` ([queries.md](queries.md#a-secret-field-in-a-query)): code that serialised such a
+     query (to send it, or as a cache key) gets an error. `Cond` has the new variant `Secret`; a
+     `match` on `Cond` outside the crate already needs `_` (it is `#[non_exhaustive]`).
+   - `ORM_BRIDGE_SECRET_FIELDS` on a model adds to the default; un-marking is
+     `ORM_BRIDGE["NOT_SECRET_FIELDS"]` only. To keep 0.3's behaviour for a field:
+     `ORM_BRIDGE["NOT_SECRET_FIELDS"] = ["auth.User.password"]`.
+   - A nullable field you mark secret stops generation; mark only NOT NULL fields.
+3. **The `ORM_BRIDGE` setting**: an unknown key now stops `export` and `generate` (0.3 ignored it).
+   Fix the key the message names. `SAMPLES` must be a dict and names no relation.
+4. **Models dragged in by a relation** (`auth.User` and `Group`, `Permission`, `ContentType`) can
+   now be left out: `ORM_BRIDGE["EXCLUDE_FIELDS"] = ["auth.User.groups", "auth.User.user_permissions"]`
+   ([types-and-settings.md](types-and-settings.md)); the refusal lists every such relation of a
+   model at once, ready to paste.
+5. **Members that use the database** ([decorators.md](decorators.md#shared-on-a-sharedmodel-members-that-use-the-database)).
+   What 0.3 refused (a member that follows a relation, uses a queryset, reads another member)
+   is translated on a `SharedModel` (`from django_orm_bridge.models import SharedModel`, no
+   migration). Regenerating changes the generated code:
+   - such a member becomes a method of `<Model>Shared` that takes the store: call it
+     `shop.leaf_categories(&store).await?` (or without `.await?` for one that only builds a
+     queryset). A native member you wrote for 0.3 keeps its signature; to override a translated
+     one in the custom file, write the generated signature (`orm_bridge explain` prints it);
+   - `<Model>Like` gets an accessor per typed `@expression` member (`shop.product_count(&store)`):
+     a method of that name of your own type that implements `<Model>Like` now shadows it;
+   - on a model that is not a `SharedModel`, such a member is refused with W001's text
+     (`... uses the database (...) but <app.Model> is not a SharedModel`) where 0.3 said "is a
+     relation"; `manage.py check` warns (W001) and E002 names a reached model that is not a
+     `SharedModel`. A field named `shared` on a `SharedModel` is `orm_bridge.E003`.
+6. **The parity test** runs members that use the database on `SeaOrmStore` and on a `MemoryStore`
+   it fills from the database: run it on a database nothing else writes to meanwhile. Its file
+   (`orm_bridge parity --out`) may hold `"ordered": false` and `{"error": "DoesNotExist"}`.
+7. **Verify**: `generate --check`, then in the crate `cargo test`, `cargo test --features seaorm`,
+   `cargo check --target wasm32-unknown-unknown`.
 
 ## Upgrading from 0.2
 
@@ -1817,15 +2563,15 @@ docs/commands.md
 
 # Commands
 
-The management command `orm_bridge` and its four actions, `export`, `generate`, `parity` and
-`explain`: every option, the exit status, and the output of each, taken from real runs.
+The management command `orm_bridge` and its actions, `export`, `generate`, `parity`, `explain` and
+`interface`: every option, the exit status, and the output of each, taken from real runs.
 
 **The database must be PostgreSQL** (with PostGIS when the models use geometry fields). Every
-action refuses another vendor before it does anything, with
+action but `interface` refuses another vendor before it does anything, with
 `django_orm_bridge needs a PostgreSQL database (the connection '<alias>' is <vendor>)`.
 
-Add `"django_orm_bridge"` to `INSTALLED_APPS`. The management command `orm_bridge` has four
-actions; each takes `--database` (default `default`), the connection used to compile
+Add `"django_orm_bridge"` to `INSTALLED_APPS`. The management command `orm_bridge` has five
+actions; the first four take `--database` (default `default`), the connection used to compile
 `@expression` members and, for `parity`, the rows read. They need a database Django migrated;
 use a local or throw-away one. `python manage.py orm_bridge --version` prints the package's
 version (also `django_orm_bridge.__version__`).
@@ -1846,6 +2592,10 @@ python manage.py orm_bridge parity --out parity.json --rows rows.json
 # what the tool makes of a model or a member, without generating a crate (exit 1 on a refusal)
 python manage.py orm_bridge explain shop.Product.tier
 python manage.py orm_bridge explain shop.Product --format json
+
+# the shared interface: what a member of a SharedModel may call (needs no database)
+python manage.py orm_bridge interface
+python manage.py orm_bridge interface --format json
 ```
 
 `python manage.py orm_bridge <action> --help` lists the options of an action. The outputs below
@@ -1894,9 +2644,9 @@ A native `@shared` member prints `written in the custom file (rust="native")` un
 refused member (here two members added to `Book` for the purpose, not in the example):
 
 ```sh
-$ python manage.py orm_bridge explain library.Book.author_name          # return self.author.name
-library.Book.author_name: shared
-refused: library/models.py:37: self.author is a relation; members that follow a relation are not translated
+$ python manage.py orm_bridge explain library.Book.retag      # return self.tags.update(name="sf")
+library.Book.retag: shared
+refused: library/models.py:37: qs.update(**fields) is in the shared interface but not yet translated inside shared members
 
 $ python manage.py orm_bridge explain library.Book.loud_subtitle --format json   # return self.subtitle.upper()
 {
@@ -1916,11 +2666,12 @@ A model as JSON (`explain library.Author --format json`, abridged to one field):
 {
   "exported": true,
   "fields": [
-    {"column": "born", "json_kind": "date", "name": "born", "null": true, "rust": "Option<django_orm_bridge::types::Date>"}
+    {"column": "born", "json_kind": "date", "name": "born", "null": true, "rust": "Option<django_orm_bridge::types::Date>", "secret": false}
   ],
   "members": [{"kind": "expression", "name": "book_count", "refused": null}],
   "model": "library.Author",
-  "relations": [{"kind": "reverse_foreign_key", "name": "books", "target": "library.Book"}],
+  "relations": [{"kind": "reverse_foreign_key", "left_out": null, "name": "books", "target": "library.Book"}],
+  "shared": false,
   "table": "library_author"
 }
 ```
@@ -1929,6 +2680,30 @@ A name that is not `<app.Model>` or `<app.Model>.<member>` stops with
 `<name>: expected <app.Model> or <app.Model>.<member>`; an unknown model with
 `<label>: no such model (...)`; a method that is not marked with
 `<label>.<name>: not a @shared or @expression member of the model`.
+
+`"shared"` says whether the model adopts `SharedModel` ([shared-model.md](shared-model.md)).
+
+## `interface`
+
+```
+orm_bridge interface [--format {text,json}]
+```
+
+Prints the shared interface ([shared-model.md](shared-model.md)): every call a member of a
+`SharedModel` may make, its kind, how Django writes it and its counterpart in the Rust support
+crate, then the names refused with what to do instead. The text form is the Markdown table of
+[shared-model.md](shared-model.md#the-interface); `--format json` is
+`{"entries": {<kind>: [{"name", "kind", "python", "rust", "note"}, ...]}, "refused": {<name>: <reason>}}`,
+the kinds being `lazy`, `evaluating`, `write`, `instance`, `lookup`, `relation` and `geographic`.
+It needs no database.
+
+```sh
+$ python manage.py orm_bridge interface | head -4
+| Kind | Django | Rust (support crate) | Note |
+| --- | --- | --- | --- |
+| Queryset, lazy | `qs.all()` | `QuerySet::all` |  |
+| Queryset, lazy | `qs.filter(...)` | `QuerySet::filter` | the lookups below, at most one relation deep |
+```
 
 ## `generate`
 
@@ -1943,14 +2718,14 @@ subset, a field class with no Rust type, ...) stops it before anything is writte
 
 ```sh
 $ python manage.py orm_bridge generate --target rust --out models_rs
-CommandError: library/models.py:37: self.author is a relation; members that follow a relation are not translated
+CommandError: library/models.py:37: qs.update(**fields) is in the shared interface but not yet translated inside shared members
 ```
 
 `generate` also takes `--crate-name` (the package name; by default the name in
 `<out>/Cargo.toml`, or `django_models` for a new crate, so `--check` compares the generated tests,
 which name the crate, with the name it was created with; a `Cargo.toml` that names no package
 stops: `<out>/Cargo.toml names no package; pass --crate-name`) and `--bridge-crate` (the Cargo
-dependency on the support crate, default `"0.3"`, the release on crates.io; pass a `path` or a
+dependency on the support crate, default `"0.4"`, the release on crates.io; pass a `path` or a
 `git` table to use another copy, as the example does with `'{ path = "../../../rust" }'`; it is
 written as given, and must be one line holding a TOML inline table or a version string; one that
 enables the support crate's `seaorm` feature itself gets a warning on stderr, as the crate's
@@ -2174,7 +2949,10 @@ CommandError: library/models.py:42: self.subtitle can be None here; handle None 
 |---|---|
 | `self.<field> can be None here; handle None first` | narrow it: `if self.<field> is not None:` or `if self.<field>:` |
 | `unsupported construct: <construct>` | rewrite with the constructs of the subset table, or `@shared(rust="native")` |
-| `self.<field> is a relation; members that follow a relation are not translated` | `@shared(rust="native")`, or `@expression(...)` for a value over related rows |
+| `<app.Model>.<member> uses the database (...) but <app.Model> is not a SharedModel` | make the model a `SharedModel` (no migration), and the models it reaches (`orm_bridge.E002`) |
+| `QuerySet.<name> is not in the shared interface: <reason>` | do what the reason says (`annotate`: an `@expression` member) |
+| `... across the multi-valued relation <rel> can repeat a row, which the stores give once: add .distinct()` | add `.distinct()` to the queryset |
+| `<entry> is in the shared interface but not yet translated inside shared members` | a write: `@shared(rust="native")`, or do the write outside the member |
 | `<qualname>: a return type annotation is required` (a `TypeError` when the model is defined) | add `-> int`, `-> str`, `-> float`, `-> bool`, or `X \| None` |
 | `<app.Model>.<field>: no rust type for <class>; add it to ORM_BRIDGE['TYPES']['rust']` | map the class in the settings ([types-and-settings.md](types-and-settings.md)) |
 | `<file> exists and is not a generated file; move it away or delete it` | move your file under `src/custom/` or rename it |
@@ -2258,7 +3036,7 @@ true, on a fresh database of its own (`library_example_<random>`): `makemigratio
 crate was generated with, whose `@expression` SQL differs); the committed `rows.json` rebuilt
 byte for byte; the output of `app/`'s two programs compared with the example's README, and of
 the quick start's `offline/` and `postgres/` with `docs/quickstart.md` and the README (built with
-`--config 'patch.crates-io.django_orm_bridge.path=...'`, so `"0.3"` resolves to this repository's
+`--config 'patch.crates-io.django_orm_bridge.path=...'`, so `"0.4"` resolves to this repository's
 crate); the generated crate's own tests, and the WebAssembly builds. `tests/test_docs.py` checks
 that every block marked `<!-- file: <path> -->` in the README and `docs/` is that file. After
 changing the example's models, regenerate as its README says.
@@ -2269,9 +3047,10 @@ The CI runs the tests on the newest releases (`python`, `end_to_end`, `rust`) an
 
 **What generated code may use.** Generated code calls the support crate's public API and its
 hidden module `__private` (the Python semantics of translated members, write-time values, the
-bookkeeping of a delete). Within a minor version (0.3.x), the support crate keeps everything that
-code generated by that minor version uses, `__private` included: a crate generated by 0.3.0 builds
-against every 0.3.y.
+bookkeeping of a delete). Within a minor version (0.4.x), the support crate keeps everything that
+code generated by that minor version uses, `__private` included: a crate generated by 0.4.0 builds
+against every 0.4.y. The generator refuses a crate whose `Cargo.toml` asks crates.io for an older
+minor version (`targets/rust/upgrade.py`, `SUPPORT_MINOR`).
 
 ## Documentation
 

@@ -286,7 +286,12 @@ impl fmt::Display for Op {
 }
 
 /// A condition on the rows of a model, as Django's `Q` objects compose them.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+///
+/// A condition on a secret field ([`FieldMeta::secret`], a token's hash) is [`Cond::Secret`]: the
+/// field's handle builds it so. `Debug` prints `<secret>` for its value at every level, it has no
+/// JSON form (serialising it fails), and no query read from JSON names a secret field
+/// ([`RawQuery::validate`] refuses it): it is run by a store in this process and never leaves it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
 pub enum Cond {
@@ -328,6 +333,68 @@ pub enum Cond {
     Or(Vec<Cond>),
     /// The condition does not hold (two-valued on fields, as Django's `exclude`).
     Not(Box<Cond>),
+    /// A [`Cond::Lookup`] on a secret field: run as the lookup it holds, printed without its
+    /// value, never serialised nor deserialised.
+    #[serde(serialize_with = "no_json_form", skip_deserializing)]
+    Secret(Box<Cond>),
+}
+
+/// The field a condition on a secret field names (for an error that must not hold its value).
+pub(crate) fn secret_field_of(cond: &Cond) -> &str {
+    secret_field(cond)
+}
+
+fn secret_field(cond: &Cond) -> &str {
+    match cond {
+        Cond::Lookup { field, .. } => field,
+        Cond::Secret(inner) => secret_field(inner),
+        _ => "?",
+    }
+}
+
+#[allow(clippy::borrowed_box)] // serde's `serialize_with` passes the variant's field as it is
+fn no_json_form<S: serde::Serializer>(inner: &Box<Cond>, _: S) -> Result<S::Ok, S::Error> {
+    Err(serde::ser::Error::custom(format!(
+        "the condition on the secret field {} has no JSON form: a query on a secret field does not leave the process",
+        secret_field(inner)
+    )))
+}
+
+impl fmt::Debug for Cond {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Cond::Lookup { field, op, value } => f
+                .debug_struct("Lookup")
+                .field("field", field)
+                .field("op", op)
+                .field("value", value)
+                .finish(),
+            Cond::Member { name, op, value } => f
+                .debug_struct("Member")
+                .field("name", name)
+                .field("op", op)
+                .field("value", value)
+                .finish(),
+            Cond::Via { relation, cond } => f
+                .debug_struct("Via")
+                .field("relation", relation)
+                .field("cond", cond)
+                .finish(),
+            Cond::All => f.write_str("All"),
+            Cond::And(parts) => f.debug_tuple("And").field(parts).finish(),
+            Cond::Or(parts) => f.debug_tuple("Or").field(parts).finish(),
+            Cond::Not(inner) => f.debug_tuple("Not").field(inner).finish(),
+            Cond::Secret(inner) => match inner.as_ref() {
+                Cond::Lookup { field, op, .. } => f
+                    .debug_struct("Lookup")
+                    .field("field", field)
+                    .field("op", op)
+                    .field("value", &crate::secret::SecretDebug)
+                    .finish(),
+                _ => f.write_str("<secret>"),
+            },
+        }
+    }
 }
 
 fn joined(a: Cond, b: Cond, and: bool) -> Cond {
@@ -417,6 +484,17 @@ const DISTINCT_SLICED: &str = "Cannot create distinct fields once a slice has be
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum QueryError {
+    #[error(
+        "{model}.{field} is a secret field: a query on it has no JSON form and is not read from one (it does not leave the process)"
+    )]
+    /// A query read from data (JSON, a `RawQuery` built by hand) names a secret field, or a query
+    /// on a secret field is asked for its JSON or canonical form.
+    Secret {
+        /// The model's label.
+        model: String,
+        /// The secret field.
+        field: String,
+    },
     /// What Django refuses on a sliced queryset, with Django's message.
     #[error("{0}")]
     Sliced(&'static str),
@@ -591,7 +669,7 @@ fn check_size(raw: &RawQuery) -> Result<(), QueryError> {
             Cond::And(parts) | Cond::Or(parts) => {
                 stack.extend(parts.iter().map(|p| (p, depth + 1)))
             }
-            Cond::Not(inner) => stack.push((inner, depth + 1)),
+            Cond::Not(inner) | Cond::Secret(inner) => stack.push((inner, depth + 1)),
             Cond::Via { cond, .. } => stack.push((cond, depth + 1)),
             Cond::Lookup {
                 op: Op::In, value, ..
@@ -715,6 +793,7 @@ fn canonical_cond(cond: Cond) -> Cond {
             relation,
             cond: Box::new(canonical_cond(*cond)),
         },
+        Cond::Secret(inner) => Cond::Secret(Box::new(canonical_cond(*inner))),
         lookup => lookup,
     }
 }
@@ -850,12 +929,23 @@ impl RawQuery {
     /// query on success, in canonical form, values included: a datetime at UTC in the model's
     /// text, a decimal at the field's scale, a float as a float, a UUID and an address as Python
     /// writes them.
+    ///
+    /// A condition on a secret field is refused ([`QueryError::Secret`]): a query read from data
+    /// never names one. A store checks its own typed queries with [`Query::check`], which accepts
+    /// the conditions the handles built.
     pub fn validate<M: BridgeModel>(self) -> Result<Query<M>, QueryError> {
+        self.validate_with::<M>(false)
+    }
+
+    /// `validate`, accepting conditions on secret fields when `secrets` (a store's own check of a
+    /// typed query, in this process), each then a [`Cond::Secret`].
+    fn validate_with<M: BridgeModel>(self, secrets: bool) -> Result<Query<M>, QueryError> {
         let model = Model {
             label: M::LABEL,
             fields: M::FIELDS,
             relations: M::RELATIONS,
             expressions: M::EXPRESSIONS,
+            secrets,
         };
         check_size(&self)?;
         let mut raw = self.canonical();
@@ -878,6 +968,8 @@ struct Model<'a> {
     fields: &'static [FieldMeta],
     relations: &'static [RelationMeta],
     expressions: &'static [ExpressionMeta],
+    /// Whether conditions on secret fields are accepted (a store's own typed query).
+    secrets: bool,
 }
 
 impl Model<'_> {
@@ -907,8 +999,48 @@ impl Model<'_> {
         Ok(match cond {
             Cond::Lookup { field, op, value } => {
                 let meta = self.field(&field)?;
+                if meta.secret {
+                    if !self.secrets {
+                        return Err(QueryError::Secret {
+                            model: self.label.to_owned(),
+                            field,
+                        });
+                    }
+                    // an error names the field and the lookup, never the value
+                    let value = check_lookup(self.label, &field, meta.kind, op, value).map_err(
+                        |e| match e {
+                            QueryError::BadValue {
+                                model,
+                                name,
+                                op,
+                                expected,
+                                ..
+                            } => QueryError::BadValue {
+                                model,
+                                name,
+                                op,
+                                value: "<secret>".to_owned(),
+                                expected,
+                            },
+                            other => other,
+                        },
+                    )?;
+                    return Ok(Cond::Secret(Box::new(Cond::Lookup { field, op, value })));
+                }
                 let value = check_lookup(self.label, &field, meta.kind, op, value)?;
                 Cond::Lookup { field, op, value }
+            }
+            Cond::Secret(inner) => {
+                if !self.secrets {
+                    return Err(QueryError::Secret {
+                        model: self.label.to_owned(),
+                        field: secret_field(&inner).to_owned(),
+                    });
+                }
+                match self.check(*inner, across)? {
+                    checked @ Cond::Secret(_) => checked,
+                    other => Cond::Secret(Box::new(other)),
+                }
             }
             Cond::Member { name, op, value } => {
                 if let Some(relation) = across {
@@ -942,6 +1074,7 @@ impl Model<'_> {
                     fields: meta.target_fields,
                     relations: &[],
                     expressions: &[],
+                    secrets: self.secrets,
                 };
                 let cond = target.check(*cond, Some(&relation)).map_err(|e| match e {
                     // name the relation from this model's side
@@ -1321,13 +1454,20 @@ impl<M: BridgeModel> Query<M> {
     /// another SRID, a distance on a projected field): every store calls this before it runs a
     /// query.
     pub fn check(&self) -> Result<(), QueryError> {
-        self.raw.clone().validate::<M>().map(|_| ())
+        self.raw.clone().validate_with::<M>(true).map(|_| ())
     }
 
     /// The canonical form (see the module documentation), values included: what a cache key is
-    /// made from.
+    /// made from. A query on a secret field has none ([`QueryError::Secret`]): it is no cache key.
     pub fn canonical(self) -> Result<Query<M>, QueryError> {
         self.raw.validate::<M>()
+    }
+
+    /// The canonical form a store in this process runs, conditions on secret fields included
+    /// (as [`Query::check`] accepts them): never a JSON form nor a cache key.
+    #[cfg(feature = "seaorm")]
+    pub(crate) fn local_canonical(self) -> Result<Query<M>, QueryError> {
+        self.raw.validate_with::<M>(true)
     }
 
     /// The model's `Meta.ordering` as ordering keys; an error when the generator could not carry it.
@@ -1731,10 +1871,15 @@ impl<M: BridgeModel, T> Handle for Field<M, T> {
     }
 
     fn cond(&self, op: Op, value: Value) -> Cond {
-        Cond::Lookup {
+        let lookup = Cond::Lookup {
             field: self.name.to_owned(),
             op,
             value,
+        };
+        if self.meta().secret {
+            Cond::Secret(Box::new(lookup))
+        } else {
+            lookup
         }
     }
 

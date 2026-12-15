@@ -17,7 +17,8 @@ from django.db.models.fields import NOT_PROVIDED
 
 from .decorators import members_of
 from .fields import class_path
-from .translate import TranslationError, returns_of, translate
+from .models import is_shared_model
+from .translate import database, declared_plain, TranslationError, returns_of, translate
 
 # The version of the description's shape; a generator refuses a description of another one.
 # 2 (0.3): many-to-many entries name their through model's relations (`through_fields`).
@@ -41,12 +42,26 @@ def describe(using: str = "default") -> dict:
     connection = connections[using]
     exported = _exported_models()
     labels = {m._meta.label for m in exported}
+    # checked even when no exported model has one
+    _samples()
+    model_entries("SMOKE_SKIP")
+    try:
+        declared_plain()
+    except ValueError as error:
+        raise ExportError(str(error)) from error
+    both = {_column_of(_model_named(label), name) for label, name in field_entries("SECRET_FIELDS")} & \
+        {_column_of(_model_named(label), name) for label, name in field_entries("NOT_SECRET_FIELDS")}
+    for label, name in sorted(both):
+        raise ExportError(f"{_model_named(label)._meta.label}.{name} is in both ORM_BRIDGE['SECRET_FIELDS'] and "
+                          "ORM_BRIDGE['NOT_SECRET_FIELDS']")
+    secrets = secret_columns()
+    excluded_fields()
     loader = MigrationLoader(None)
     migrated = loader.project_state().apps
     return {
         "format": FORMAT,
         "schema": _schema(loader, [m._meta.app_label for m in exported]),
-        "models": [_model(m, connection, labels, migrated) for m in exported],
+        "models": [_model(m, connection, labels, migrated, secrets) for m in exported],
     }
 
 
@@ -71,16 +86,173 @@ def _entries(config, key) -> set:
     return entries
 
 
+# The keys of the `ORM_BRIDGE` setting; another one stops, so a misspelt key is not ignored.
+SETTING_KEYS = ("INCLUDE", "EXCLUDE", "EXCLUDE_FIELDS", "SECRET_FIELDS", "NOT_SECRET_FIELDS", "TYPES", "SAMPLES",
+                "SMOKE_SKIP", "PLAIN_MANAGERS")
+
+
+def config() -> dict:
+    """The `ORM_BRIDGE` setting, its keys checked."""
+    found = getattr(settings, "ORM_BRIDGE", {})
+    for key in found:
+        if key not in SETTING_KEYS:
+            raise ExportError(f"ORM_BRIDGE has the key {key!r}, which is not one of: {', '.join(SETTING_KEYS)}")
+    return found
+
+
+def _model_named(label: str):
+    """The model of a label, in any case (`SHOP.product`); None when there is none."""
+    app, _, name = label.partition(".")
+    config_ = next((c for c in apps.get_app_configs() if c.label.lower() == app.lower()), None)
+    try:
+        return config_.get_model(name) if config_ is not None and name else None
+    except LookupError:
+        return None
+
+
+def _relation_named(model, name: str):
+    """The relation `name` of `model`: a forward key, a many-to-many field or a reverse relation by
+    its accessor name; None when there is none."""
+    meta = model._meta
+    rel = next((r for r in meta.related_objects if r.get_accessor_name() == name), None)
+    if rel is not None:
+        return rel
+    field = next((f for f in meta.get_fields() if getattr(f, "name", None) == name and f.is_relation
+                  and not f.auto_created), None)
+    return field if field is not None and (field.many_to_many or field.remote_field) else None
+
+
+def field_entries(key: str, relations: bool = False) -> dict[tuple[str, str], str]:
+    """The `<app>.<Model>.<field>` entries of a setting by (model label in lower case, field name):
+    a concrete field, or with `relations` a relation (forward, many-to-many or reverse accessor);
+    an entry that names none stops."""
+    found = {}
+    for entry in config().get(key, []):
+        parts = entry.split(".") if isinstance(entry, str) else []
+        if len(parts) != 3:
+            raise ExportError(f"ORM_BRIDGE['{key}'] names '{entry}', which is not <app>.<Model>.<field>")
+        model = _model_named(f"{parts[0]}.{parts[1]}")
+        what = "relation" if relations else "field"
+        if model is not None and relations:
+            known = _relation_named(model, parts[2]) is not None
+        else:
+            known = model is not None and any(f.name == parts[2] for f in model._meta.concrete_fields)
+        if not known:
+            raise ExportError(f"ORM_BRIDGE['{key}'] names '{entry}', which is not a {what} of an installed model")
+        found[(model._meta.label_lower, parts[2])] = entry
+    return found
+
+
+def model_entries(key: str) -> set[str]:
+    """The `<app>.<Model>` entries of a setting, as model labels in lower case."""
+    found = set()
+    for entry in config().get(key, []):
+        model = _model_named(entry) if isinstance(entry, str) and entry.count(".") == 1 else None
+        if model is None:
+            raise ExportError(f"ORM_BRIDGE['{key}'] names '{entry}', which is not an installed model")
+        found.add(model._meta.label_lower)
+    return found
+
+
+def _samples() -> dict[tuple[str, str], object]:
+    """`ORM_BRIDGE['SAMPLES']` by (model label in lower case, field name). A relation has none:
+    its value in the smoke test is the row the test makes."""
+    given = config().get("SAMPLES", {})
+    if not isinstance(given, dict):
+        raise ExportError(f"ORM_BRIDGE['SAMPLES'] must be a dict of '<app>.<Model>.<field>': value, not "
+                          f"{type(given).__name__}")
+    found = {key: given[entry] for key, entry in field_entries("SAMPLES").items()}
+    for (label, name), _ in found.items():
+        field = apps.get_model(label)._meta.get_field(name)
+        if field.is_relation:
+            entry = next(e for (lab, n), e in field_entries("SAMPLES").items() if (lab, n) == (label, name))
+            raise ExportError(f"ORM_BRIDGE['SAMPLES'] names '{entry}', a relation: its value in the smoke test is "
+                              "the row the test makes")
+    return found
+
+
+SECRET_ATTRIBUTE = "ORM_BRIDGE_SECRET_FIELDS"
+
+
+def _column_of(model, name: str):
+    """The model that owns the column of `model`'s concrete field `name` (the concrete model a
+    proxy stands for, the multi-table parent that declared it, the child an abstract base's field
+    was copied into) and the field's name; None when `model` has no such concrete field."""
+    field = next((f for f in model._meta.concrete_fields if f.name == name), None)
+    if field is None:
+        return None
+    return field.model._meta.concrete_model._meta.label_lower, field.name
+
+
+def secret_columns() -> set[tuple[str, str]]:
+    """Every secret column, as (owning model's label in lower case, field name): each installed
+    model's `ORM_BRIDGE_SECRET_FIELDS` (by default `password` on a model of `AbstractBaseUser`),
+    plus `ORM_BRIDGE['SECRET_FIELDS']`, minus `ORM_BRIDGE['NOT_SECRET_FIELDS']`, each resolved to
+    the model whose table holds the column. A marking that resolves to no column stops."""
+    from django.contrib.auth.base_user import AbstractBaseUser
+
+    found = set()
+    for model in apps.get_models(include_auto_created=True):
+        # the markings of the model and of every class it inherits from: a child's own list adds
+        # to its bases', it does not replace them
+        own = []
+        for klass in model.__mro__:
+            listed = vars(klass).get(SECRET_ATTRIBUTE)
+            if listed is None:
+                continue
+            if isinstance(listed, (str, bytes)) or not isinstance(listed, (list, tuple, set, frozenset)):
+                raise ExportError(f"{model._meta.label}.{SECRET_ATTRIBUTE} must be a list of field names, not "
+                                  f"{type(listed).__name__}")
+            own += [name for name in listed if name not in own]
+        # the attribute adds to the default: un-marking is ORM_BRIDGE['NOT_SECRET_FIELDS'] only
+        default = {"password"} if issubclass(model, AbstractBaseUser) else set()
+        for name in sorted(default | set(own)):
+            column = _column_of(model, name)
+            if column is None:
+                if name not in own:
+                    continue   # a user model without a password column: nothing to mark
+                raise ExportError(f"{model._meta.label}.{SECRET_ATTRIBUTE} names '{name}', which is not a field of "
+                                  "the model")
+            found.add(column)
+
+    def resolved(key):
+        return {_column_of(_model_named(label), name) for label, name in field_entries(key)}
+
+    return (found | resolved("SECRET_FIELDS")) - resolved("NOT_SECRET_FIELDS")
+
+
+def secret_fields(model) -> set[str]:
+    """The names of the model's secret fields (of its own table)."""
+    label = model._meta.concrete_model._meta.label_lower
+    return {name for owner, name in secret_columns() if owner == label}
+
+
 def _exported_models() -> list:
-    config = getattr(settings, "ORM_BRIDGE", {})
-    include = _entries(config, "INCLUDE")
-    exclude = _entries(config, "EXCLUDE")
+    config_ = config()
+    include = _entries(config_, "INCLUDE")
+    exclude = _entries(config_, "EXCLUDE")
     found = [
         m
         for m in apps.get_models(include_auto_created=True)
         if not m._meta.proxy and (not include or _matches(m, include)) and not _matches(m, exclude)
     ]
-    return sorted(found, key=lambda m: (m._meta.app_label, m._meta.model_name))
+    # an automatic through table goes with its many-to-many: when that is left out
+    # (EXCLUDE_FIELDS) or one of its two models is not exported, so is the table
+    labels = {m._meta.label_lower for m in found}
+    excluded = excluded_fields() if config().get("EXCLUDE_FIELDS") else set()
+
+    def through_kept(m) -> bool:
+        owner = m._meta.auto_created
+        if not owner:
+            return True
+        field = next((f for f in owner._meta.local_many_to_many if f.remote_field.through is m), None)
+        if field is None:
+            return True
+        target = field.remote_field.model._meta.concrete_model._meta.label_lower
+        here = owner._meta.concrete_model._meta.label_lower
+        return here in labels and target in labels and (here, field.name) not in excluded
+
+    return sorted((m for m in found if through_kept(m)), key=lambda m: (m._meta.app_label, m._meta.model_name))
 
 
 def _schema(loader, app_labels) -> dict:
@@ -166,7 +338,7 @@ def _default(field, where: str) -> dict:
     return {"kind": "constant", "value": value}
 
 
-def _field(field, connection, where: str) -> dict:
+def _field(field, connection, where: str, secret: bool = False) -> dict:
     return {
         "name": field.attname,
         "column": field.column,
@@ -180,6 +352,8 @@ def _field(field, connection, where: str) -> dict:
         "auto_now": getattr(field, "auto_now", False),
         "auto_now_add": getattr(field, "auto_now_add", False),
         "default": _default(field, where),
+        # left out of the JSON form, never printed (a description without the key: False)
+        "secret": secret,
     }
 
 
@@ -213,7 +387,9 @@ def _target(model, field, labels, to=None) -> str:
     """The label of the model a relation points to; a proxy's rows are those of its concrete model."""
     target = (to or field.remote_field.model)._meta.concrete_model._meta.label
     if target not in labels:
-        raise ExportError(f"{model._meta.label}.{field.name} points to {target}, which is excluded")
+        entry = f"{model._meta.label}.{field.name}"
+        raise ExportError(f"{entry} points to {target}, which is excluded; export {target}, or leave the relation "
+                          f"out: ORM_BRIDGE['EXCLUDE_FIELDS'] = ['{entry}']")
     return target
 
 
@@ -232,7 +408,9 @@ def _relation(model, field, labels) -> dict:
     }
 
 
-def _many_to_many(model, field, labels) -> dict:
+def _many_to_many(model, field, labels, excluded=frozenset()) -> dict:
+    target = field.remote_field.model._meta.concrete_model._meta.label_lower
+    related_name = _accessor(field.remote_field)
     return {
         "name": field.name,
         "to": _target(model, field, labels),
@@ -241,11 +419,15 @@ def _many_to_many(model, field, labels) -> dict:
         "through_fields": [field.m2m_field_name(), field.m2m_reverse_field_name()],
         # a symmetrical relation to itself stores both directions
         "symmetrical": bool(field.remote_field.symmetrical),
-        "related_name": _accessor(field.remote_field),
+        # the other side's relation, unless ORM_BRIDGE['EXCLUDE_FIELDS'] leaves it out
+        "related_name": None if (target, related_name) in excluded else related_name,
     }
 
 
-def _reverse(model, labels) -> list:
+def _reverse(model, labels, excluded=frozenset()) -> list:
+    """The reverse relations from exported models, but those left out (by their accessor here, or
+    their forward side there, in ORM_BRIDGE['EXCLUDE_FIELDS'])."""
+    here = model._meta.label_lower
     found = [
         {
             "name": rel.get_accessor_name(),
@@ -255,6 +437,8 @@ def _reverse(model, labels) -> list:
         }
         for rel in model._meta.related_objects
         if (rel.one_to_many or rel.one_to_one) and rel.related_model._meta.label in labels
+        and (here, rel.get_accessor_name()) not in excluded
+        and (rel.related_model._meta.label_lower, rel.field.name) not in excluded
     ]
     return sorted(found, key=lambda r: r["name"])
 
@@ -288,20 +472,101 @@ def _migrated_pk(model, migrated):
         return None
 
 
-def _model(model, connection, labels, migrated) -> dict:
+def _check_constraints(model) -> list[dict]:
+    """The model's `CheckConstraint`s: name, and the fields its condition names (sorted; every
+    field of the model when the condition is not a `Q`)."""
+    found = []
+    for constraint in model._meta.constraints:
+        if not isinstance(constraint, models.CheckConstraint):
+            continue
+        condition = getattr(constraint, "condition", None) or getattr(constraint, "check", None)
+        if isinstance(condition, models.Q):
+            fields = sorted(condition.referenced_base_fields)
+        else:
+            fields = sorted(f.name for f in model._meta.concrete_fields)
+        found.append({"name": constraint.name, "fields": fields})
+    return found
+
+
+def _sample(field, value, where: str) -> dict:
+    """A sample of `ORM_BRIDGE['SAMPLES']`, as a constant (the target checks it against the type)."""
+    typed = _typed(field, value)
+    if typed is not None:
+        return typed
+    try:
+        json.dumps(value)
+    except (TypeError, ValueError):
+        raise ExportError(f"{where}: the sample {value!r} of ORM_BRIDGE['SAMPLES'] has no JSON form") from None
+    return {"kind": "constant", "value": value}
+
+
+def _left_out(model, own, excluded) -> list[dict]:
     meta = model._meta
+    found = []
+    for f in [*own, *meta.local_many_to_many]:
+        if f.is_relation and f.remote_field and (meta.label_lower, f.name) in excluded:
+            kind = "many_to_many" if f.many_to_many else "one_to_one" if f.one_to_one else "foreign_key"
+            found.append({"name": f.name, "kind": kind, "to": f.remote_field.model._meta.concrete_model._meta.label,
+                          "column": None if f.many_to_many else f.column})
+    for rel in meta.related_objects:
+        if (meta.label_lower, rel.get_accessor_name()) in excluded:
+            found.append({"name": rel.get_accessor_name(), "kind": "reverse", "to": rel.related_model._meta.label,
+                          "column": None})
+    return found
+
+
+def excluded_fields() -> set[tuple[str, str]]:
+    """`ORM_BRIDGE['EXCLUDE_FIELDS']` as (model label in lower case, relation name)."""
+    return {(_model_named(label)._meta.concrete_model._meta.label_lower, name)
+            for label, name in field_entries("EXCLUDE_FIELDS", relations=True)}
+
+
+def _not_exported(model, own, labels, excluded):
+    """Stop when relations of the model point to models that are not exported and are not left
+    out (EXCLUDE_FIELDS): all of them in one message, the setting ready to paste."""
+    meta = model._meta
+    here = meta.concrete_model._meta.label_lower
+    found = [(f.name, f.remote_field.model._meta.concrete_model._meta.label)
+             for f in [*own, *meta.local_many_to_many]
+             if f.is_relation and f.remote_field and (here, f.name) not in excluded
+             and f.remote_field.model._meta.concrete_model._meta.label not in labels]
+    if found:
+        listed = ", ".join(f"{name} -> {target}" for name, target in found)
+        entries = ", ".join(f"'{meta.label}.{name}'" for name, _ in found)
+        raise ExportError(f"{meta.label} has relations to models that are not exported: {listed}; export them, or "
+                          f"leave the relations out: ORM_BRIDGE['EXCLUDE_FIELDS'] = [{entries}]")
+
+
+def _model(model, connection, labels, migrated, secret_columns_) -> dict:
+    meta = model._meta
+    excluded = excluded_fields()
     pk = _migrated_pk(model, migrated)
     own = [pk if pk is not None and f.primary_key else f for f in meta.local_fields]
+    _not_exported(model, own, labels, excluded)
+    secrets = {name for owner, name in secret_columns_ if owner == meta.label_lower}
+    samples = {name: value for (label, name), value in _samples().items() if label == meta.label_lower}
     return {
         "app": meta.app_label,
         "name": meta.object_name,
+        # adopts django_orm_bridge.models.SharedModel; a description without the key: False
+        "shared": is_shared_model(model),
         "table": meta.db_table,
         "managed": meta.managed,
         "pk": meta.pk.attname,
-        "fields": [_field(f, connection, f"{meta.label}.{f.name}") for f in own],
-        "relations": [_relation(model, f, labels) for f in own if f.is_relation and f.remote_field],
-        "many_to_many": [_many_to_many(model, f, labels) for f in meta.local_many_to_many],
-        "reverse": _reverse(model, labels),
+        "fields": [{**_field(f, connection, f"{meta.label}.{f.name}", f.name in secrets),
+                    # the smoke test's sample of ORM_BRIDGE['SAMPLES'], None for the invented one
+                    "sample": _sample(f, samples[f.name], f"{meta.label}.{f.name}") if f.name in samples else None}
+                   for f in own],
+        # the smoke test leaves the model out (ORM_BRIDGE['SMOKE_SKIP'])
+        "smoke_skip": meta.label_lower in model_entries("SMOKE_SKIP"),
+        "check_constraints": _check_constraints(model),
+        "relations": [_relation(model, f, labels) for f in own
+                      if f.is_relation and f.remote_field and (meta.label_lower, f.name) not in excluded],
+        "many_to_many": [_many_to_many(model, f, labels, excluded) for f in meta.local_many_to_many
+                         if (meta.label_lower, f.name) not in excluded],
+        "reverse": _reverse(model, labels, excluded),
+        # the relations ORM_BRIDGE['EXCLUDE_FIELDS'] leaves out (a forward key keeps its column)
+        "left_out": _left_out(model, own, excluded),
         "members": [_member(model, m, connection) for m in members_of(model)],
         "ordering": _ordering(model, own),
     }
@@ -350,6 +615,8 @@ def _member(model, member, connection) -> dict:
             found["tree"] = translate(member, model)
         except TranslationError as error:
             raise ExportError(str(error)) from error
+        # how it uses the store: "none" (pure), "queryset" (builds one), "async" (awaits it)
+        found["database"] = database(found["tree"])
     if member.kind == "expression":
         try:
             found["sql"] = _expression_sql(model, member, connection)

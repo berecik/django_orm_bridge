@@ -59,21 +59,30 @@ from django.db import models
 from django.db.models import Count
 
 from django_orm_bridge import expression, shared
+from django_orm_bridge.models import SharedModel
 
 
-class Author(models.Model):
+class Author(SharedModel):
     name = models.CharField(max_length=100)
     born = models.DateField(null=True)
 
     @expression(Count("books"))
     def book_count(self) -> int: ...
 
+    @property
+    @shared
+    def latest_title(self) -> str | None:
+        book = self.books.filter(published__isnull=False).order_by("-published").first()
+        if book is None:
+            return None
+        return book.display_title
+
 
 class Tag(models.Model):
     name = models.SlugField(unique=True)
 
 
-class Book(models.Model):
+class Book(SharedModel):
     author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="books")
     title = models.CharField(max_length=200)
     subtitle = models.CharField(max_length=200, null=True)
@@ -165,7 +174,7 @@ edition = "2024"
 
 [dependencies]
 library_models = { path = "../models_rs" }
-django_orm_bridge = "0.3"
+django_orm_bridge = "0.4"
 pollster = "0.4"
 serde_json = "1"
 ```
@@ -253,7 +262,7 @@ edition = "2024"
 
 [dependencies]
 library_models = { path = "../models_rs", features = ["seaorm"] }
-django_orm_bridge = { version = "0.3", features = ["seaorm"] }
+django_orm_bridge = { version = "0.4", features = ["seaorm"] }
 sea-orm = { version = "1.1", default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```

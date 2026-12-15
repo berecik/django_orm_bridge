@@ -42,6 +42,12 @@ The reference is in [`docs/`](docs/README.md), one page per topic; the rules bel
 - A refusal names the file, line and construct. Rewrite the member inside the accepted subset
   ([docs/decorators.md](docs/decorators.md)), or mark it `rust="native"` and write it in the custom file. Do not
   approximate.
+- A member that uses the database (querysets, relations, other members) goes on a `SharedModel`
+  (`django_orm_bridge.models`, no migration) and is written against its shared interface
+  ([docs/shared-model.md](docs/shared-model.md)); test it on `shared_view(instance)`, which answers as the plain instance. In Rust it
+  takes the store (`shop.leaf_categories(&store).await?`). A filter across a multi-valued relation
+  needs `.distinct()`; writes inside a member are refused in 0.4. `manage.py check` reports
+  E001/E002/E003/W001.
 - Use the models like Django on a store: `Model::objects(&store).filter(..).order_by(..).to_vec()`,
   relation accessors, `create`/`update`/`delete`, `model.save(&store)`; `SeaOrmStore` (feature
   `seaorm`) on the database, `MemoryStore` without one. The generated crate's own `AGENTS.md`

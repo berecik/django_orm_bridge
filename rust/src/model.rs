@@ -258,6 +258,9 @@ pub struct FieldMeta {
     pub kind: FieldKind,
     /// Whether it may be `null`.
     pub nullable: bool,
+    /// A secret field (a password hash): never serialised, never printed; a store that sends rows
+    /// elsewhere leaves it out ([`crate::secret`]).
+    pub secret: bool,
 }
 
 /// How a relation reaches the other model.
@@ -332,7 +335,7 @@ pub struct Through {
 // code and hand-written models build them with these constructors.
 
 impl FieldMeta {
-    /// A many-to-many through table: its label, table and the field and column of each side.
+    /// A column: its field name, its column, its kind and whether it may be NULL; not secret.
     pub const fn new(
         name: &'static str,
         column: &'static str,
@@ -344,7 +347,14 @@ impl FieldMeta {
             column,
             kind,
             nullable,
+            secret: false,
         }
+    }
+
+    /// The same column, secret ([`crate::secret`]).
+    pub const fn secret(mut self) -> FieldMeta {
+        self.secret = true;
+        self
     }
 }
 
@@ -462,6 +472,12 @@ impl<M: BridgeModel, T> Field<M, T> {
     pub fn meta(&self) -> &'static FieldMeta {
         M::field_meta(self.name)
             .unwrap_or_else(|| panic!("{} has no field {}", M::LABEL, self.name))
+    }
+
+    /// Whether the field is secret ([`crate::secret`]): a store that sends rows or conditions
+    /// elsewhere refuses it.
+    pub fn is_secret(&self) -> bool {
+        self.meta().secret
     }
 }
 

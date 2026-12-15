@@ -14,7 +14,7 @@ postgres = ["library_models/seaorm", "django_orm_bridge/seaorm", "dep:sea-orm", 
 [dependencies]
 # The crate generated from the Django models (`../models_rs`).
 library_models = { path = "../models_rs" }
-# The support crate from this repository; a project of its own writes `django_orm_bridge = "0.3"`.
+# The support crate from this repository; a project of its own writes `django_orm_bridge = "0.4"`.
 django_orm_bridge = { path = "../../../rust" }
 serde_json = "1"
 # Runs the in-memory queries to completion without a runtime.

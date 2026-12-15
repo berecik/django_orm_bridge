@@ -28,6 +28,15 @@ pub trait AuthorLike {
         let key = self.id();
         crate::generated::library::book::Model::objects(store).filter(crate::generated::library::book::fields::AUTHOR_ID.exact(key))
     }
+
+    /// The value of the `@expression` member `book_count`, from the store (Django's `self.book_count`).
+    fn book_count<S: django_orm_bridge::Store>(&self, store: &S) -> impl std::future::Future<Output = Result<i64, django_orm_bridge::StoreError>> + django_orm_bridge::MaybeSend {
+        let key = self.id();
+        async move {
+            let mut found = crate::generated::library::author::expressions::BOOK_COUNT.values(store, vec![key]).await?;
+            found.pop().map(|(_, value)| value).ok_or_else(|| django_orm_bridge::StoreError::DoesNotExist { model: "library.Author".to_owned() })
+        }
+    }
 }
 
 impl AuthorLike for Model {
@@ -47,7 +56,56 @@ impl AuthorLike for Model {
 /// The shared members of library.Author: generated from the Python source as default methods written
 /// against [`AuthorLike`], or written natively. `impl AuthorShared for <type> {}` gives them to an
 /// implementation of the interface, which may override any of them (`Model`'s is in the custom file).
-pub trait AuthorShared: AuthorLike {}
+pub trait AuthorShared: AuthorLike {
+    #[allow(clippy::unnecessary_unwrap)]
+    fn latest_title<S: django_orm_bridge::Store>(&self, store: &S) -> impl std::future::Future<Output = Result<Option<String>, django_orm_bridge::StoreError>> + django_orm_bridge::MaybeSend
+    where
+        Self: django_orm_bridge::MaybeSync,
+    {
+        async move {
+            let book = self.books(store).filter(crate::generated::library::book::fields::PUBLISHED.isnull(false)).order_by([crate::generated::library::book::fields::PUBLISHED.desc()]).first().await?;
+            Ok(if book.is_none() { None } else { Some(crate::generated::library::book::BookShared::display_title(book.as_ref().unwrap())) })
+        }
+    }
+}
+
+/// The generated bodies of the shared members on an implementation of [`AuthorLike`] (`Model` when
+/// not named), whatever that implementation overrides: `Generated(self).tier()`. Native members are
+/// passed to the wrapped value: do not call a native member from itself through `Generated`.
+pub struct Generated<'a, T = Model>(pub &'a T);
+
+impl<T> std::ops::Deref for Generated<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.0
+    }
+}
+
+impl<T: AuthorLike> AuthorLike for Generated<'_, T> {
+    fn id(&self) -> i64 {
+        self.0.id()
+    }
+
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn born(&self) -> Option<django_orm_bridge::types::Date> {
+        self.0.born()
+    }
+}
+
+impl<T: AuthorShared> AuthorShared for Generated<'_, T> {}
+
+impl<T: AuthorShared> Generated<'_, T> {
+    pub fn latest_title<S: django_orm_bridge::Store>(&self, store: &S) -> impl std::future::Future<Output = Result<Option<String>, django_orm_bridge::StoreError>> + django_orm_bridge::MaybeSend
+    where
+        T: django_orm_bridge::MaybeSync,
+    {
+        <Self as AuthorShared>::latest_title(self, store)
+    }
+}
 
 /// library.Author.book_count: the SQL of the Django expression, a subquery correlated to this model's table
 /// by its own name ("library_author"): select it from that table, not aliased.

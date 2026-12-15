@@ -38,10 +38,28 @@ would not catch a lossy parse, nor tell `-0.0` from `0.0`.
   advance). Unmanaged models are not inserted.
   A model that needs a row of itself, or a cycle of non-nullable relations, stops generation:
   `smoke test: cycle of required relations through <models>`.
+  The invented samples (`1`, `"1"`, a date in 2000, ...) know nothing of a model's
+  `CheckConstraint`s: a model with check constraints and no sample given carries a comment saying
+  so (the description lists them as `"check_constraints"`). Give a field its sample with
+  `ORM_BRIDGE["SAMPLES"] = {"app.Model.field": value}` (an `int`, `float`, `bool`, `str`,
+  `Decimal` or decimal text, `date`, aware `datetime`, `time`, `UUID`, a JSON value, or `None` for
+  a nullable field), checked against the field's Rust type at generation
+  (`<app.Model>.<field>: the sample 'x' is not an int`, `... does not fit i32`, `... does not fit
+  max_length 64`, `... has more than 2 decimal places`); a field with a given sample is not the
+  column the test updates. `SAMPLES` is a dict, and a relation has none (its value is the row the
+  test makes: `ORM_BRIDGE['SAMPLES'] names '<entry>', a relation: ...`). Leave a model out with `ORM_BRIDGE["SMOKE_SKIP"] = ["app.Model"]`: the
+  test says so in a comment and prints `smoke: skipped <models> (...)`, the models that need a row
+  of it included.
 - **`tests/parity.rs`** checks that the generated bodies compute what Python computes. Write the
   Python values with `manage.py orm_bridge parity --out parity.json` on a database with rows, then
   run `BRIDGE_PARITY_FILE=parity.json BRIDGE_MEDIA_URL=<MEDIA_URL> DATABASE_URL=<same database>
-  cargo test --features seaorm --test parity`. Two integers compare as integers; any other two
+  cargo test --features seaorm --test parity`. A member that uses the database is answered twice,
+  by `SeaOrmStore` on that database and by a `MemoryStore` the test fills with every row of every
+  model and the values of their `@expression` members, read from it (run it on a database nothing
+  else writes to meanwhile, as a member may read every row of a model); a row is compared as its
+  key, a queryset as its keys (as a set when the Python queryset has no order), and Django's
+  `DoesNotExist` and `MultipleObjectsReturned` as `{"error": ...}` (`parity` runs those members on
+  the plain instance, as Django runs them). The test prints how many values used the database. Two integers compare as integers; any other two
   numbers compare as `f64` with `==`, so a float compares exactly (the file holds the shortest
   text of each double, read back exactly), `-0.0` equals `0.0`, and an int equals a float of the
   same value (an int beyond 2^53 is rounded to `f64` first). Infinities and NaN are written

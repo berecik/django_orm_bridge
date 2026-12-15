@@ -32,6 +32,8 @@
 //!   limits).
 //! - [`store`]: the [`Store`] trait, what each write means in Django's terms, [`StoreError`] and
 //!   [`Deleted`].
+//! - [`secret`]: what a secret field (a password hash) is kept out of, and [`secret::with_secrets`]
+//!   for a store that holds rows as JSON.
 //! - [`types`], [`settings`] (`MEDIA_URL` for file URLs), [`serde_decimal`], [`serde_ip`].
 //!
 //! Everything a program names is also at the crate root (`django_orm_bridge::Query`).
@@ -174,6 +176,7 @@ mod pyops;
 pub mod query;
 mod queryset;
 mod schema;
+pub mod secret;
 pub mod serde_decimal;
 pub mod serde_ip;
 mod serde_temporal;
@@ -216,6 +219,7 @@ pub use store_seaorm::{SeaOrmModel, SeaOrmOps, SeaOrmStore, db_error};
 pub mod __private {
     pub use crate::pyfmt::py_float;
     pub use crate::pyops::{PyDivMod, py_floordiv, py_mod, py_strip};
+    pub use crate::secret::{SecretDebug, secret_absent, secret_hidden};
     #[cfg(feature = "seaorm")]
     pub use crate::write::{
         CollectFuture, Deletion, WriteFuture, any_of, now, time_now, today, uuid4,

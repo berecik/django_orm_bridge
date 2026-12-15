@@ -36,3 +36,6 @@ for _name, _lib in (("GDAL", "libgdal.dylib"), ("GEOS", "libgeos_c.dylib")):
 
 # The parity test sets the same base in Rust (`BRIDGE_MEDIA_URL`), so file URLs compare equal.
 MEDIA_URL = "https://cdn.example/media/"
+
+# The smoke test's sample of a field whose check constraint the invented value would break.
+ORM_BRIDGE = {"SAMPLES": {"rules.Limited.level": 10}}

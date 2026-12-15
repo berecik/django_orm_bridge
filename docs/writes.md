@@ -24,6 +24,11 @@ the database does neither. Each generated model file has:
   The rows of one call may set different columns: a column some row sets is inserted for every
   row, as NULL where a row leaves it `NotSet` and no write default fills it.
 - **`update_many()`**: `Entity::update_many()` with the `auto_now` columns already set to now.
+- **Secret fields** ([types-and-settings.md](types-and-settings.md#secret-fields)) are `Option<T>`
+  on the entity too, `None` meaning "not read". The stores' `save` leaves such a column out of its
+  `UPDATE` (the stored secret stays) and refuses a new row with it; a secret set to `Some(value)`
+  is written like any column. SeaORM's own `ActiveModel` writes what you give it: `Set(None)` on a
+  secret column is a NOT NULL violation, not "keep".
 - **`delete_cascade(db, pk)`**: deletes the row as Django's `Model.delete()` does, in one
   transaction, and returns what it deleted as `Deleted { total, by_model }`, Django's `(total,
   {label: n})` (nothing when there is no row `pk`; 0.2 returned the total alone, now `.total`).

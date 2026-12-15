@@ -63,7 +63,7 @@ def interface(entity, entities) -> list[str]:
            f"/// row, a test double): with `impl {entity.trait} for <type> {{}}`, the shared members run on it.\n")
     if any(f["name"].startswith(_CONVENTIONS) for f in entity.desc["fields"]):
         doc += "#[allow(clippy::wrong_self_convention)]\n"
-    accessors = relation_accessors(entity, entities)
+    accessors = relation_accessors(entity, entities) + expression_accessors(entity)
     body = "\n".join(declared) + ("\n\n" + "\n\n".join(accessors) if accessors else "")
     return [
         doc + f"pub trait {trait} {{\n" + body + "\n}",
@@ -231,12 +231,7 @@ def expression_kind(returns: str) -> tuple[str, bool]:
 def expression_handles(entity) -> str | None:
     """The module `expressions`: an `Expression<Model, T>` per `@expression` member whose
     annotation is a scalar; None when there is none."""
-    members = []
-    for member in entity.desc["members"]:
-        scalar, nullable = _expression_scalar(member["returns"])
-        if member["kind"] == "expression" and scalar:
-            rust = _EXPRESSION_TYPES[scalar]
-            members.append((member["name"], f"Option<{rust}>" if nullable else rust))
+    members = _expression_members(entity)
     if not members:
         return None
     names = handle_names([name for name, _ in members])
@@ -279,6 +274,19 @@ def column_kind(entity, f: dict, entities) -> str:
     return column_kind(target, writes.target_field(target, relation["to_field"]), entities)
 
 
+def _field_meta(entity, f: dict, entities) -> str:
+    """A field's `FieldMeta`, `.secret()` for a secret field (on a line of its own after a call
+    broken over lines, as rustfmt writes a chain)."""
+    args = [_string(f["name"]), _string(f["column"]), column_kind(entity, f, entities),
+            "true" if types.column_null(f) else "false"]
+    if not types.is_secret(_field_desc(entity, f)):
+        return _call(f"{SUPPORT}::FieldMeta::new", args, "        ")
+    one = _call(f"{SUPPORT}::FieldMeta::new", args, "        ", ".secret(),")
+    if "\n" not in one:
+        return one
+    return _call(f"{SUPPORT}::FieldMeta::new", args, "        ", "") + "\n        .secret(),"
+
+
 def bridge_model(entity, entities) -> str:
     """`impl BridgeModel for Model`."""
     desc = entity.desc
@@ -289,9 +297,7 @@ def bridge_model(entity, entities) -> str:
     pk_value = f"self.{types.rust_name(pk['name'], entity.label)}"
     if pk_type not in types.COPY_TYPES:
         pk_value += ".clone()"
-    fields = [_call(f"{SUPPORT}::FieldMeta::new", [
-        _string(f["name"]), _string(f["column"]), column_kind(entity, f, entities), "true" if f["null"] else "false",
-    ], "        ") for f in desc["fields"]]
+    fields = [_field_meta(entity, f, entities) for f in desc["fields"]]
     return (
         f"impl {SUPPORT}::BridgeModel for Model {{\n"
         f"    type Pk = {pk_type};\n"
@@ -363,6 +369,52 @@ def _rel_handle(entity, entities, name: str) -> str:
     fields = [f["name"] for f in entity.desc["fields"]]
     rels = [r["name"] for r in relations(entity, entities)]
     return f"{entity.path}::fields::{handle_names(fields + rels)[len(fields) + rels.index(name)]}"
+
+
+field_handle = _field_handle
+rel_handle = _rel_handle
+
+
+def _expression_members(entity) -> list[tuple[str, str]]:
+    """The `@expression` members with a typed handle: (name, Rust type)."""
+    found = []
+    for member in entity.desc["members"]:
+        scalar, nullable = _expression_scalar(member["returns"])
+        if member["kind"] == "expression" and scalar:
+            rust = _EXPRESSION_TYPES[scalar]
+            found.append((member["name"], f"Option<{rust}>" if nullable else rust))
+    return found
+
+
+def expression_handle(entity, name: str) -> str | None:
+    """The path of an `@expression` member's typed handle; None when it has none."""
+    members = _expression_members(entity)
+    names = [n for n, _ in members]
+    if name not in names:
+        return None
+    return f"{entity.path}::expressions::{handle_names(names)[names.index(name)]}"
+
+
+def expression_accessors(entity) -> list[str]:
+    """The default methods of `<Model>Like` that read an `@expression` member's value from the
+    store (Django's `self.<member>`, one query), by the row's key: on every implementation."""
+    found = []
+    pk = _field_named(entity, entity.desc["pk"])
+    key = f"self.{types.method_name(pk['name'], entity.label)}()"
+    if types.entry({**pk, "model": entity.label}).rust not in types.COPY_TYPES:
+        key += ".to_owned()"
+    missing = f"{SUPPORT}::StoreError::DoesNotExist {{ model: {_string(entity.label)}.to_owned() }}"
+    for name, rust in _expression_members(entity):
+        handle = expression_handle(entity, name)
+        found.append(
+            f"    /// The value of the `@expression` member `{name}`, from the store (Django's `self.{name}`).\n"
+            f"    fn {types.method_name(name, entity.label)}<S: {_STORE}>(&self, store: &S) -> {_FUTURE.format(rust)} {{\n"
+            f"        let key = {key};\n"
+            f"        async move {{\n"
+            f"            let mut found = {handle}.values(store, vec![key]).await?;\n"
+            f"            found.pop().map(|(_, value)| value).ok_or_else(|| {missing})\n"
+            "        }\n    }")
+    return found
 
 
 def _back_relation(entity, rel: dict, entities) -> str | None:
@@ -467,8 +519,9 @@ def _serde_line(items: list[str]) -> str:
 
 
 def _new_required(entity, f: dict) -> bool:
-    """Whether `New` has the field plain (it has no default, is not null, not set by Django)."""
-    return not (f["null"] or f["default"]["kind"] != "none" or f["auto_now"] or f["auto_now_add"]
+    """Whether `New` has the field plain (it has no default, its column is not null, not set by
+    Django): a secret too, as a row is inserted with its value."""
+    return not (types.column_null(f) or f["default"]["kind"] != "none" or f["auto_now"] or f["auto_now_add"]
                 or types.is_generated_key(_field_desc(entity, f)))
 
 
@@ -478,14 +531,17 @@ def seaorm_model(entity, pk_type: str) -> str:
     new, changes = [], []
     for f in entity.desc["fields"]:
         rust = types.rust_name(f["name"], entity.label)
+        secret = types.is_secret(f)
         if _new_required(entity, f):
-            new.append(f"            {rust}: {set_}(new.{rust}),")
+            new.append(f"            {rust}: {set_}({'Some(' if secret else ''}new.{rust}{')' if secret else ''}),")
         elif f["null"]:
             new.append(f"            {rust}: new.{rust}.map_or({not_set}, |v| {set_}(Some(v))),")
         else:
             new.append(f"            {rust}: new.{rust}.map_or({not_set}, {set_}),")
         if f["name"] == entity.desc["pk"]:   # `Changes` has no key: a key is not changed
             changes.append(f"            {rust}: {not_set},")
+        elif secret:   # `Changes` has `Option<T>`, the entity `Option<T>` (None: not read)
+            changes.append(f"            {rust}: changes.{rust}.map_or({not_set}, |v| {set_}(Some(v))),")
         else:
             changes.append(f"            {rust}: changes.{rust}.map_or({not_set}, {set_}),")
     arms = [f"            {_string(m['name'])} => Some({types.rust_name(m['name'] + '_expr', entity.label)}()),"
@@ -532,6 +588,32 @@ def seaorm_model(entity, pk_type: str) -> str:
     return "\n".join(lines)
 
 
+_SECRET_DEBUG = f"{SUPPORT}::__private::SecretDebug"
+
+
+def has_secrets(entity) -> bool:
+    return any(types.is_secret(_field_desc(entity, f)) for f in entity.desc["fields"])
+
+
+def debug_impl(entity, struct: str) -> str:
+    """`Debug` for `Model`, `New` or `Changes` of a model with a secret field: `<secret>` in place
+    of its value (for `New` and `Changes`, `Some(<secret>)` when given)."""
+    lines = []
+    for f in entity.desc["fields"]:
+        if struct == "Changes" and f["name"] == entity.desc["pk"]:
+            continue
+        place = f"self.{types.rust_name(f['name'], entity.label)}"
+        optional = struct == "Changes" or (struct == "New" and not _new_required(entity, f))
+        if types.is_secret(_field_desc(entity, f)):
+            value = f"&{place}.as_ref().map(|_| {_SECRET_DEBUG})" if optional else f"&{_SECRET_DEBUG}"
+        else:
+            value = f"&{place}"
+        lines.append(f"            .field({_string(f['name'])}, {value})")
+    return (f"impl std::fmt::Debug for {struct} {{\n"
+            "    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n"
+            f"        f.debug_struct({_string(struct)})\n" + "\n".join(lines) + "\n            .finish()\n    }\n}")
+
+
 def write_structs(entity) -> list[str]:
     """`New` and `Changes`, in the JSON form of the model, and the serde helpers of `Changes`'
     nullable fields."""
@@ -540,15 +622,21 @@ def write_structs(entity) -> list[str]:
         fd = _field_desc(entity, f)
         rust = types.rust_name(f["name"], entity.label)
         inner = types.entry(fd).rust
-        optional = types.serde_attrs({**fd, "null": True}, rust)
-        absent = ["default", 'skip_serializing_if = "Option::is_none"']
+        secret = types.is_secret(fd)
+        optional = types.serde_attrs({**fd, "null": True, "secret": False}, rust)
+        # an optional secret is left out of the JSON form when absent and always outside the stores
+        skip = types.SECRET_ABSENT if secret else "Option::is_none"
+        absent = ["default", f"skip_serializing_if = {_string(skip)}"]
         if _new_required(entity, f):
-            new.append(_serde_line(types.serde_attrs(fd, rust)) + f"    pub {rust}: {inner},")
+            # a required secret has no default: a JSON form without it does not read as a `New`
+            # (an empty value would be inserted otherwise)
+            attrs = [a for a in types.serde_attrs({**fd, "null": False}, rust) if not (secret and a == "default")]
+            new.append(_serde_line(attrs) + f"    pub {rust}: {inner},")
         else:
             new.append(_serde_line(absent + optional) + f"    pub {rust}: Option<{inner}>,")
         if f["name"] == entity.desc["pk"]:
             continue   # the key of a row is not changed (insert a new row, delete the old one)
-        if not f["null"]:
+        if not f["null"] or secret:   # a secret is set or left as it is, never NULL
             changes.append(_serde_line(absent + optional) + f"    pub {rust}: Option<{inner}>,")
             continue
         plain = f["name"].lower()
@@ -570,7 +658,9 @@ def write_structs(entity) -> list[str]:
             f"        match value {{\n            Some(inner) => {ser},\n            None => s.serialize_none(),\n        }}\n    }}\n\n"
             f"    pub fn {plain}_de<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<{inner}>>, D::Error> {{\n"
             f"        {de}.map(Some)\n    }}")
-    derive = "#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]"
+    secret = has_secrets(entity)
+    debug = "" if secret else "Debug, "
+    derive = f"#[derive(Clone, {debug}PartialEq, serde::Serialize, serde::Deserialize)]"
     found = [
         f"/// A row of {entity.label} to insert (`Model::objects(&store).create(new)`): the fields without a\n"
         "/// default plain, the others `Option` (None: not given, left out of the JSON form).\n"
@@ -579,10 +669,12 @@ def write_structs(entity) -> list[str]:
         "/// a nullable field is `Option<Option<T>>`, `Some(None)` setting it NULL.\n"
         "/// It has no field for the primary key: a row's key is not changed (an unknown key in JSON is an\n"
         "/// error).\n"
-        f"#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]\n"
+        f"#[derive(Clone, {debug}Default, PartialEq, serde::Serialize, serde::Deserialize)]\n"
         f"#[serde(deny_unknown_fields)]\npub struct Changes {{\n"
         + "\n".join(changes) + "\n}",
     ]
+    if secret:
+        found += [debug_impl(entity, "New"), debug_impl(entity, "Changes")]
     if helpers:
         found.append("/// The JSON form of `Changes`' nullable fields: absent, `null`, or the value.\n"
                      "mod changes_serde {\n" + "\n\n".join(helpers) + "\n}")

@@ -4,6 +4,131 @@ All notable changes. The format follows [Keep a Changelog](https://keepachangelo
 versions follow [Semantic Versioning](https://semver.org/). Before 1.0 a minor version may
 break; every break is listed here and has a section in [docs/upgrading.md](docs/upgrading.md).
 
+## [0.4.0] - 2026-12-15
+
+### Added
+- **Members that use the database** ([docs/decorators.md](docs/decorators.md#shared-on-a-sharedmodel-members-that-use-the-database)):
+  a `@shared` member of a `SharedModel` may use querysets (`self.<relation>`,
+  `Model.shared`/`.objects`, another member that returns one; `filter`, `exclude`, `order_by`,
+  `reverse`, `distinct`, `all`, `none`, slices; `count`, `exists`, `first`, `last`, `get`,
+  `list(...)`, `values_list(f, flat=True)`), keyword lookups and `Q` objects, forward relations
+  and their fields and members, other `@shared` and `@expression` members, and locals assigned
+  once. Every call is checked against the shared interface; the conditions follow the table of
+  docs/queries.md (`None` in `__in` for the running Django, recorded in the tree), and a filter
+  that can repeat a row across a multi-valued relation is refused unless the chain is
+  `.distinct()`. The writes are refused as "in the shared interface but not yet translated".
+- In Rust such a member takes the store: synchronous when it only builds a queryset
+  (`fn name<'s, S: Store>(&self, store: &'s S) -> QuerySet<'s, M, S>`), else
+  `fn name<S: Store>(&self, store: &S) -> impl Future<Output = Result<T, StoreError>> + MaybeSend`
+  (`Send` on a multi-threaded runtime, nothing on wasm32). It uses only `<Model>Like` accessors and
+  the `Store`/`QuerySet` API, so it runs on any implementation of the interface and any store.
+  `<Model>Like` gets an accessor per typed `@expression` member (`shop.product_count(&store)`).
+- The description says how a member uses the store (`"database"`: `none`, `queryset`, `async`).
+- The parity proof covers those members: `manage.py orm_bridge parity` runs them on
+  `shared_view(row)`; the generated `tests/parity.rs` answers each with `SeaOrmStore` and with a
+  `MemoryStore` holding the same rows (rows as keys, querysets as ordered keys, `DoesNotExist` and
+  `MultipleObjectsReturned` as values).
+- `orm_bridge.E002` and `orm_bridge.W001` come from the translator (a relation, a manager, a lookup
+  across a relation, a member read); the export refuses the same members with the same text.
+  New check `orm_bridge.E003`: a field or attribute named `shared` on a `SharedModel`.
+- `interface.py` marks what the translator does not carry yet (`translated`), and `orm_bridge
+  interface` shows it.
+- **A query on a secret field keeps its value in the process**: the handle builds
+  `Cond::Secret`; `Debug` prints `<secret>` for the value at every level, an error names the field
+  only, the query has no JSON or canonical form (`QueryError::Secret`), and `RawQuery::validate`
+  refuses a query read from data that names a secret field; the stores still filter by it.
+- **`SharedModel`** (`django_orm_bridge.models`): an abstract model without fields (adopting it
+  needs no migration) whose `Model.shared` is the model's rows through the **shared interface**,
+  the ORM calls the Rust support crate has too, and nothing else (`NotSharedError` names the call
+  and what to do instead). `shared_view(instance)` gives an instance's relations the same way and
+  runs its `@shared` members against the view. `objects` stays Django's default manager.
+- **The shared interface as data** (`django_orm_bridge.interface`): every call with its kind and
+  its Rust counterpart, checked against the support crate's source; `manage.py orm_bridge
+  interface [--format json]` prints it, [docs/shared-model.md](docs/shared-model.md) carries it.
+- **System checks** (`manage.py check`, no database): `orm_bridge.E001` (a member of a
+  `SharedModel` cannot be translated), `orm_bridge.E002` (it reaches a model that is not a
+  `SharedModel`), `orm_bridge.W001` (a member that uses the database on a model that is not one).
+- **Secret fields** (asked for by family_todo): `ORM_BRIDGE_SECRET_FIELDS` on a model,
+  `ORM_BRIDGE["SECRET_FIELDS"]` / `["NOT_SECRET_FIELDS"]` in the settings, and the `password` of
+  every `AbstractBaseUser` model by default; a marking applies to the column wherever it lives
+  (abstract base, multi-table parent, proxy). `"secret": true` in the description; left out of
+  `parity --rows` and of the generated serde; `Option<T>` in Rust, `None` meaning "not read";
+  `Debug` prints `<secret>` on `Model`, `New` and `Changes`; `FieldMeta::secret` and
+  `Field::is_secret`. Both stores write a secret that is set, keep the stored one for `None` and
+  refuse a new row with `None` (`django_orm_bridge::secret`).
+- **Smoke test samples**: `ORM_BRIDGE["SAMPLES"]` gives a field's sample (checked against its
+  type at generation), `ORM_BRIDGE["SMOKE_SKIP"]` leaves a model out (named in the test's output),
+  and a model with check constraints and no sample carries a comment. The description lists a
+  model's `"check_constraints"`, its `"smoke_skip"` and a field's `"sample"`.
+- **Leaving a relation out**: `ORM_BRIDGE["EXCLUDE_FIELDS"]`. A forward key stays a plain key
+  column without a relation accessor; a many-to-many or reverse relation is left out; `explain`
+  says so, the description lists `"left_out"`, and `ensure_schema` checks only the exported apps.
+  `auth.User` no longer needs `Group`, `Permission` and `ContentType`.
+- **Typed expression values**: `QuerySet::expression_values(handle)` and
+  `Expression::values(&store, pks)` return `Vec<(Pk, T)>`, `T` the handle's Rust type
+  (`Store::expression_values` stays); for members annotated `int`, `float`, `bool` or `str` (or
+  `| None`), one value per key.
+- Cookbook: a partial save is `Store::update` with `Changes`.
+- The description marks a model `"shared": true` (additive: format 2 stays; an older description
+  reads as `false`); `explain --format json` has `"shared"`.
+
+### Fixed
+- Members that use the database (the final review of 0.4): whether a queryset can repeat rows, keeps
+  a many-to-many manager's join, has an order or a slice is carried through locals, conditionals
+  and member calls; `values_list` of a `distinct()` queryset, a slice without an order, what Django
+  refuses after a slice, and a relation whose target's default manager is a custom one are
+  refused; `list(qs)` is translated (`to_vec`), on an ordered queryset, as `values_list`; a manager
+  is plain only when it overrides no method of the interface (nor its QuerySet class); a row is a
+  value only for a relation to its model; a manager is plain only when known (Django's allowlist, or
+  a class that defines nothing a plain manager has, and an instance that holds only what Django
+  sets and is bound to no database by `db_manager()`; `BaseManager.from_queryset(QS)` is refused,
+  `Manager.from_queryset(QS)` is not; a store reads one database, see differences-from-django.md), and
+  `ORM_BRIDGE["PLAIN_MANAGERS"]` declares one; `explain` shows a model's manager; `rel__pk`, `rel=self` and writes as statements are
+  carried or named; locals named `Ok`, `Some`, `super`... are renamed, a returned local inlined.
+- `shared_view` answers as the plain instance (a many-to-many manager's join reused as in Django);
+  `orm_bridge parity` runs members on the plain instance.
+- `ORM_BRIDGE_SECRET_FIELDS` accumulates along a model's classes: a child's own list keeps its
+  abstract base's markings.
+- A shared member that follows a relation to a model the export leaves out names the setting
+  (`EXCLUDE_FIELDS`, or `INCLUDE`/`EXCLUDE`).
+- `shared_view`: a view, and a view of a related row, are values in `filter`, `exclude`, `get`,
+  `create` and `update` (they raised `NotSharedError` on Django's `resolve_expression` probe).
+- `Model.shared` is every row even when the model names a `Meta.base_manager_name` that filters;
+  a lookup on an `@expression` member is checked against its kind; `order_by(Distance(...,
+  spheroid=...))`, a `Q` child that is not a lookup and a transform (`opened__date__gt`) are
+  refused with their own messages.
+- A secret field of `New` is required in its JSON form: a missing one no longer reads as an empty
+  value (which both stores inserted).
+- The relations of a model to models that are not exported are named in one message, the
+  `EXCLUDE_FIELDS` entry ready to paste; the automatic through table of a many-to-many goes with
+  it (excluding `auth.Group` no longer stops on `auth.Group_permissions`). A `SAMPLES` entry for a
+  relation, `SAMPLES` that is not a dict and an `ORM_BRIDGE_SECRET_FIELDS` that is not a list stop.
+- `rust/tests/geometry.rs` no longer fails on a database without PostGIS (its tests created the
+  extension at once).
+- `StoreError::Backend` no longer carries values: `SeaOrmStore` leaves out the message of a data
+  error (SQLSTATE class 22, which quotes the refused parameter) and of a column that did not
+  decode; `MemoryStore` and the typed helpers name the kind of a JSON value that does not read,
+  never the value ([docs/stores.md](docs/stores.md#what-storeerrorbackend-carries)).
+
+### Changed (breaking for 0.3)
+- `auth.User.password` (and every user model's) is secret by default: `Option<String>` in Rust,
+  not in the JSON form ([docs/upgrading.md](docs/upgrading.md)); `MemoryStore::rows_json` leaves it
+  out and `load_json` of such rows reads it as `None` (not read), so rows saved with `rows_json` and
+  loaded again cannot be inserted as new rows. A model's
+  `ORM_BRIDGE_SECRET_FIELDS` adds to that default; only `ORM_BRIDGE["NOT_SECRET_FIELDS"]` un-marks.
+- The code 0.4 generates needs the support crate 0.4: `generate` stops on a crate whose
+  `Cargo.toml` (created once) asks for an older `django_orm_bridge` and says what to change.
+- `Cond` has a new variant, `Secret` (it is `#[non_exhaustive]`), and its `Debug` is written by
+  hand; `QueryError` has `Secret`. A query on a secret field no longer serialises.
+- Members that were refused and are now translated change the generated code (new methods of
+  `<Model>Shared` and `<Model>Like`); pure members keep their 0.3 signature. A member of a model
+  that is not a `SharedModel` that uses the database is refused with W001's text (it was refused
+  as "a relation" before).
+- The parity file: a member that uses the database has `"ordered": false` for an unordered
+  queryset and may hold `{"error": "DoesNotExist"}` as its value.
+- An unknown key of the `ORM_BRIDGE` setting stops the export (`ORM_BRIDGE has the key 'X',
+  which is not one of: ...`) instead of being ignored.
+
 ## [0.3.0] - 2026-12-15
 
 The Django interface in Rust. Built on **SeaORM 1.1.x** (SQLx 0.8): the support crate's public API
@@ -152,6 +277,7 @@ Rust) and `@expression` (a Django expression as SQL); generated and custom files
 Django's write-time defaults and `on_delete` in Rust; `ensure_schema`; generated smoke and
 parity tests.
 
+[0.4.0]: https://github.com/berecik/django_orm_bridge/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/berecik/django_orm_bridge/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/berecik/django_orm_bridge/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/berecik/django_orm_bridge/compare/v0.1.0...v0.2.0

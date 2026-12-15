@@ -11,7 +11,8 @@ client, an offline cache) works with the same models as the Django project witho
 twice. The crate has one plain, serialisable struct per model (serde; it builds for
 `wasm32-unknown-unknown`), and with its feature `seaorm` the same structs are SeaORM entities.
 Model logic marked on the Django model is carried over: `@shared` translates a Python property to
-Rust, `@expression` compiles a Django expression to SQL. Each model has Django's interface in
+Rust (on a `SharedModel`, also one that uses querysets, relations and other members: it takes the
+store in Rust), `@expression` compiles a Django expression to SQL. Each model has Django's interface in
 Rust, `Model::objects(&store).filter(..).order_by(..)`, over a store you choose: `MemoryStore`
 (rows in memory, no database) or `SeaOrmStore` (PostgreSQL). What cannot be carried over exactly
 is refused with a message naming the model and the member or field (for a member, the file and
@@ -30,14 +31,14 @@ pip install django-orm-bridge        # or: uv add django-orm-bridge
 
 The project's database must be PostgreSQL. Add `"django_orm_bridge"` to `INSTALLED_APPS`. The
 generated crate depends on the support crate [`django_orm_bridge`](https://crates.io/crates/django_orm_bridge) from crates.io
-(`django_orm_bridge = "0.3"`). The Python package lives in `python/`, the support crate in `rust/`.
+(`django_orm_bridge = "0.4"`). The Python package lives in `python/`, the support crate in `rust/`.
 
 ## In one page
 
 The example [`examples/library`](examples/library/README.md), whose files these are (the test
 suite compares them and runs the program); [docs/quickstart.md](docs/quickstart.md) has every
 step, from an empty directory, and the PostgreSQL program. The Django models, with one member of
-each kind (`library/models.py`):
+each kind and one `@shared` member that uses the database on a `SharedModel` (`library/models.py`):
 
 <!-- file: examples/library/library/models.py -->
 ```python
@@ -45,21 +46,30 @@ from django.db import models
 from django.db.models import Count
 
 from django_orm_bridge import expression, shared
+from django_orm_bridge.models import SharedModel
 
 
-class Author(models.Model):
+class Author(SharedModel):
     name = models.CharField(max_length=100)
     born = models.DateField(null=True)
 
     @expression(Count("books"))
     def book_count(self) -> int: ...
 
+    @property
+    @shared
+    def latest_title(self) -> str | None:
+        book = self.books.filter(published__isnull=False).order_by("-published").first()
+        if book is None:
+            return None
+        return book.display_title
+
 
 class Tag(models.Model):
     name = models.SlugField(unique=True)
 
 
-class Book(models.Model):
+class Book(SharedModel):
     author = models.ForeignKey(Author, on_delete=models.CASCADE, related_name="books")
     title = models.CharField(max_length=200)
     subtitle = models.CharField(max_length=200, null=True)
@@ -94,7 +104,7 @@ edition = "2024"
 
 [dependencies]
 library_models = { path = "../models_rs" }
-django_orm_bridge = "0.3"
+django_orm_bridge = "0.4"
 pollster = "0.4"
 serde_json = "1"
 ```
@@ -166,7 +176,8 @@ feature `seaorm` ([quickstart, step 8](docs/quickstart.md#8-query-postgresql)).
 - **Django's JSON** for every field kind, so rows Django wrote read and write back unchanged:
   [docs/json-form.md](docs/json-form.md).
 - **Model logic from Django**: `@shared`, `@expression`, `rust="native"`, with the accepted subset
-  and every refusal: [docs/decorators.md](docs/decorators.md).
+  and every refusal: [docs/decorators.md](docs/decorators.md); members that use the database on a
+  `SharedModel`, whose shared interface is the same in Python and Rust: [docs/shared-model.md](docs/shared-model.md).
 - **Django's interface in Rust**: `objects`, lazy querysets, relation accessors, `save`, `delete`,
   `DoesNotExist`: [docs/django-interface.md](docs/django-interface.md).
 - **Queries as data**, typed lookups with Django's rules, a canonical JSON form:

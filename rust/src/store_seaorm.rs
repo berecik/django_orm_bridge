@@ -112,11 +112,27 @@ fn insert_of<M: SeaOrmModel>(db: &DatabaseTransaction, new: M::New) -> Fut<'_, R
     })
 }
 
-/// Django's `save()`: an `UPDATE` of every field, an `INSERT` when it matched no row.
+/// Django's `save()`: an `UPDATE` of every field but a secret not read (`None`: its stored value
+/// stays, [`crate::secret`]), an `INSERT` of every field when it matched no row (a new row with
+/// a secret not read is refused before, by `SeaOrmStore::save`).
 fn save_of<M: SeaOrmModel>(db: &DatabaseTransaction, row: M) -> Fut<'_, Result<M, DbErr>> {
     Box::pin(async move {
+        // a secret not read keeps its stored value: its column is not written
+        let withheld: Vec<&str> = crate::secret::withheld(&row)
+            .map_err(|e| DbErr::Custom(e.to_string()))?
+            .iter()
+            .filter_map(|name| M::FIELDS.iter().find(|f| f.name == *name).map(|f| f.column))
+            .collect();
         let mut active = row.into_active_model().reset_all();
         let inserted = active.clone();
+        if !withheld.is_empty() {
+            use sea_orm::{IdenStatic, Iterable};
+            for column in <<M::Entity as EntityTrait>::Column as Iterable>::iter() {
+                if withheld.contains(&column.as_str()) {
+                    active.not_set(column);
+                }
+            }
+        }
         M::write_defaults(&mut active, false);
         match active.update(db).await {
             Err(DbErr::RecordNotUpdated) => {
@@ -308,7 +324,44 @@ pub fn db_error(error: DbErr) -> StoreError {
     match error.sql_err() {
         Some(SqlErr::UniqueConstraintViolation(message)) => StoreError::Conflict(message),
         Some(SqlErr::ForeignKeyConstraintViolation(message)) => StoreError::ForeignKey(message),
-        _ => StoreError::Backend(error.to_string()),
+        _ => StoreError::Backend(database_message(&error)),
+    }
+}
+
+/// The text of a database failure, without the values the database quoted: a data error
+/// (SQLSTATE class 22, `invalid input syntax for type integer: "..."`) and a column that did not
+/// decode carry their code or position only; any other error keeps the database's message (which
+/// names tables, columns and constraints) with its SQLSTATE. SQL text and parameters are never in
+/// a `DbErr`'s message.
+fn database_message(error: &DbErr) -> String {
+    use sea_orm::{RuntimeErr, sqlx};
+    let sqlx_error = match error {
+        DbErr::Conn(RuntimeErr::SqlxError(e))
+        | DbErr::Exec(RuntimeErr::SqlxError(e))
+        | DbErr::Query(RuntimeErr::SqlxError(e)) => Some(e),
+        DbErr::Json(_) => return "a JSON value did not read (the value is left out)".to_owned(),
+        _ => None,
+    };
+    match sqlx_error {
+        Some(sqlx::Error::Database(db)) => {
+            let code = db.code().map(|c| c.into_owned()).unwrap_or_default();
+            let mut text = if code.starts_with("22") {
+                format!(
+                    "database error {code}: a data error (the database's message, which quotes the value, is left out)"
+                )
+            } else {
+                format!("database error {code}: {}", db.message())
+            };
+            if let Some(constraint) = db.constraint() {
+                text.push_str(&format!(" (constraint {constraint})"));
+            }
+            text
+        }
+        Some(sqlx::Error::ColumnDecode { index, .. }) => {
+            format!("the column {index} did not decode (its value is left out)")
+        }
+        Some(sqlx::Error::Decode(_)) => "a value did not decode (it is left out)".to_owned(),
+        _ => error.to_string(),
     }
 }
 
@@ -672,6 +725,14 @@ impl Writer {
             Cond::Not(inner) => {
                 Expr::cust_with_exprs("(NOT ($1))", [self.cond(scope, inner, !negated)?])
             }
+            // a lookup on a secret field: its error names the field, never the value
+            Cond::Secret(inner) => self.cond(scope, inner, negated).map_err(|_| {
+                bad(format!(
+                    "{}.{}: the value of a condition on a secret field does not fit it",
+                    scope.label,
+                    crate::query::secret_field_of(inner)
+                ))
+            })?,
         })
     }
 
@@ -755,7 +816,7 @@ fn select_statement<M: BridgeModel>(
     query: Query<M>,
     ordered: bool,
 ) -> Result<Option<SelectStatement>, StoreError> {
-    let query = query.canonical()?;
+    let query = query.local_canonical()?;
     let raw = query.raw();
     if raw.empty {
         return Ok(None);
@@ -954,6 +1015,12 @@ where
 
     async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
         let ops = ops::<M>()?;
+        let withheld = crate::secret::withheld(&row).map_err(|e| bad(e.to_string()))?;
+        if let Some(name) = withheld.first()
+            && self.get::<M>(row.pk()).await?.is_none()
+        {
+            return Err(crate::secret::not_read(M::LABEL, name));
+        }
         self.atomic(move |txn| {
             Box::pin(async move { (ops.save)(txn, row).await.map_err(db_error) })
         })
@@ -1011,7 +1078,7 @@ where
             return Ok(0);
         }
         refuse_key_change::<M>(&changes, None)?;
-        let query = query.canonical()?;
+        let query = query.local_canonical()?;
         if query.raw().empty {
             return Ok(0);
         }

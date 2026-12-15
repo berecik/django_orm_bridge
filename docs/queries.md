@@ -105,6 +105,25 @@ text follow the store's collation (the database's, or code point order in memory
 differ**. A store calls `query.check()` before it runs a typed query: a value no builder should
 give (a non-finite float, a point in another SRID, a NUL character in text) is refused there.
 
+## A secret field in a query
+
+A store still filters by a secret field ([types-and-settings.md](types-and-settings.md#secret-fields)):
+a token is looked up by its hash, `Token::objects(&store).get(token::fields::HASH.exact(hash))`. The
+handle of a secret field builds a `Cond::Secret`, so the value stays in the process:
+
+- `Debug` of the condition, the `Q`, the `Query`, the `RawQuery` and the `QuerySet` prints
+  `<secret>` for it, at every level (inside a `via` too), and an error of such a query (a value
+  that does not fit, a store's refusal) names the field and never the value;
+- it has no JSON form: serialising the query fails, and `Query::canonical()` is
+  `QueryError::Secret` (it is no cache key);
+- a query read from JSON never names a secret field: `RawQuery::validate` (and deserialising a
+  `Query<M>`) refuses a lookup on one, across a relation too, and a `"secret"` key is no part of
+  the JSON form.
+
+The line is drawn at the typed query: only the handles build a condition on a secret field, and a
+store checks such a query with `Query::check`, which accepts them, while everything that reads a
+query from data goes through `validate`, which does not.
+
 ## Limits
 
 The same for every store (`QueryError::TooLarge`): at most 1 000 condition nodes
@@ -140,8 +159,9 @@ versions differ the table says so: translate for the Django version the project 
 
 A Django queryset across a multi-valued relation repeats a row per matching related row unless it
 is `distinct()`; the stores answer as its `distinct()` form, so code translated from Django should
-be `.distinct()` there. (`@shared` does not translate querysets: a member that follows a relation
-is refused, [decorators.md](decorators.md#shared-python-translated-to-rust).)
+be `.distinct()` there. A `@shared` member that filters across a multi-valued relation is
+translated with this table, and refused unless its queryset is `.distinct()` where Django can
+repeat a row ([decorators.md](decorators.md#shared-on-a-sharedmodel-members-that-use-the-database)).
 
 ## `Meta.ordering`
 

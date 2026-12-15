@@ -13,9 +13,11 @@ from django.conf import settings
 
 from tests.helpers import PYTHON, REPO, SEAORM, add_to_impl, cargo, write_native_members
 
-E2E = ("writes", "deletes", "members", "values", "interface", "queries", "manager", "queryset")
+E2E = ("writes", "deletes", "members", "values", "interface", "queries", "manager", "queryset", "secrets")
 # the hand-written tests that need SeaORM; the others run in the plain build too
 E2E_SEAORM = ("writes", "deletes", "members", "values", "queryset")
+# the generated members that do not use the database
+PURE = {"lon", "lat", "picture", "label", "tier"}
 WASM = "wasm32-unknown-unknown"
 
 
@@ -81,10 +83,14 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert any("." in r["opened"] for r in by_model["shop.Shop"])
     assert {r["type"] for r in by_model["shapes.Place"]} >= {"city", None}
     assert any(r["last_ip"] == "192.168.0.1" for r in by_model["shop.Shop"])
-    # shops: lon, lat, picture; products: label, tier; shapes: 3 Base rows (two of them under a Child)
-    # shout, 2 Child whisper, 2 Account handle, 2 Token label, 2 Place longitude and latitude
-    # (and the fix round's third account and token)
-    assert len(entries) == 5 * 3 + 8 * 2 + 3 + 2 + 3 + 3 + 5 * 2
+    # shops: lon, lat, picture and 17 members that use the database; products: label, tier and 4 that
+    # use it; categories: 11 that use it; shapes: 3 Base rows (two of them under a Child) shout, 2
+    # Child whisper, 2 Account handle, 2 Token label, 2 Place longitude and latitude (and the fix
+    # round's third account and token); 2 Club fan_count (through the user model's UserManager)
+    n_categories = len(by_model["shop.Category"]) // 2   # the rows are there twice (local, UTC)
+    assert len(entries) == 5 * 20 + 10 * 6 + n_categories * 11 + 3 + 2 + 3 + 3 + 5 * 2 + 2
+    database = [e for e in entries if (e["model"].startswith("shop.") and e["member"] not in PURE)
+                or (e["model"], e["member"]) == ("shapes.Club", "fan_count")]
     # the querysets of tests/e2e/queries.py, run by Django on these rows, for the stores to answer
     queries = tmp_path / "queries.json"
     written = migrated_database.django("shell", "-c", f"from tests.e2e.queries import write; write({str(queries)!r})")
@@ -106,7 +112,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert result.returncode == 0, result.stdout
     assert "warning" not in result.stdout, result.stdout
     ran = ran_tests(result.stdout)
-    assert ran == {"serde": 1, "smoke": 0, "parity": 0, "interface": 6, "queries": 1, "manager": 2,
+    assert ran == {"serde": 1, "smoke": 0, "parity": 0, "interface": 7, "queries": 1, "manager": 2, "secrets": 6,
                    **{name: 0 for name in E2E_SEAORM}}, ran
     found = re.search(r"queries: (\d+) queries answered as Django", result.stdout)
     n_queries = len(json.loads(queries.read_text(encoding="utf-8")))
@@ -114,6 +120,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert f"serde: compared {len(rows)} rows" in result.stdout, result.stdout
     found = re.search(r"interface: compared (\d+) products and (\d+) shops", result.stdout)
     assert found and int(found[1]) > 0 and int(found[2]) > 0, result.stdout
+    assert "interface: database members compared on 10 shops" in result.stdout, result.stdout
     found = re.search(r"query values: compared (\d+) rows", result.stdout)
     assert found and int(found[1]) > 0, result.stdout
     # the library's dependencies: no database crate. (The dev-dependency tokio, which the smoke and
@@ -123,17 +130,32 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     for name in ("sea-orm", "sqlx", "tokio"):
         assert f"{name} v" not in tree.stdout, tree.stdout
 
-    # 2. with SeaORM: first the queries, on the rows Django wrote and nothing else has changed
-    result = cargo(crate, "test", *SEAORM, "--test", "queryset", "--", "--show-output", bridge_path=REPO / "rust",
-                   merged=True, env={"DATABASE_URL": migrated_database.url, "BRIDGE_QUERIES_FILE": str(queries)})
+    # 2. with SeaORM: first the queries and the members, on the rows Django wrote and nothing else
+    # has changed (the other tests add rows, which a member over every row of a model would see)
+    result = cargo(crate, "test", *SEAORM, "--test", "queryset", "--test", "parity", "--", "--show-output",
+                   bridge_path=REPO / "rust", merged=True,
+                   env={"DATABASE_URL": migrated_database.url, "BRIDGE_QUERIES_FILE": str(queries),
+                        "BRIDGE_PARITY_FILE": str(parity), "BRIDGE_MEDIA_URL": settings.MEDIA_URL})
     assert result.returncode == 0, result.stdout
     assert "warning" not in result.stdout, result.stdout
     assert f"queryset: {n_queries} queries answered as Django by SeaOrmStore" in result.stdout, result.stdout
-    assert ran_tests(result.stdout) == {"queryset": 11}, result.stdout
+    assert ran_tests(result.stdout) == {"queryset": 11, "parity": 1}, result.stdout
+    assert f"parity: compared {len(entries)} values, skipped 0 where Python raised" in result.stdout, result.stdout
+    # the proof of the members that use the database: Django, SeaOrmStore and MemoryStore agree
+    assert (f"parity: {len(database)} of them use the database, each answered by SeaOrmStore and by "
+            "MemoryStore") in result.stdout, result.stdout
+    # the hard cases are there: a parent without related rows, with one, with several; NULLs
+    values = {(e["pk"], e["member"]): e.get("value") for e in database}
+    totals = sorted(v for (_, m), v in values.items() if m == "product_total")
+    assert totals == [0, 0, 1, 4, 5], totals
+    assert {"error": "DoesNotExist"} in values.values() and {"error": "MultipleObjectsReturned"} in values.values()
 
-    # then everything, against the database
+    # then everything, against the database (the parity file of the pure members: the others ran above)
+    pure_entries = [e for e in entries if e["member"] in PURE]
+    pure = tmp_path / "parity-pure.json"
+    pure.write_text(json.dumps(pure_entries), encoding="utf-8")
     result = cargo(crate, "test", *SEAORM, "--", "--show-output", bridge_path=REPO / "rust", merged=True,
-                   env={"DATABASE_URL": migrated_database.url, "BRIDGE_PARITY_FILE": str(parity),
+                   env={"DATABASE_URL": migrated_database.url, "BRIDGE_PARITY_FILE": str(pure),
                         "BRIDGE_MEDIA_URL": settings.MEDIA_URL, "BRIDGE_EXPRESSIONS_FILE": str(expressions),
                         "BRIDGE_ROWS_FILE": str(rows_file)})
     assert result.returncode == 0, result.stdout
@@ -142,14 +164,14 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     for name in ("smoke", "parity", *E2E):
         assert ran.get(name, 0) > 0, (name, ran)
     # writes.rs, and deletes.rs (as tests/test_delete_rules.py); members.rs
-    assert (ran["writes"], ran["deletes"], ran["members"], ran["values"]) == (9, 9, 4, 1), ran
+    assert (ran["writes"], ran["deletes"], ran["members"], ran["values"]) == (9, 9, 5, 1), ran
     # rows read through SeaORM equal Django's as values; their datetimes come back at UTC, so the
     # rows written in the example's time zone differ in the offset's text only
     found = re.search(r"values: compared (\d+) rows, (\d+) datetimes differ only in their offset", result.stdout)
     assert found and int(found[1]) > 0 and int(found[2]) > 0, result.stdout
     assert "expressions: compared 5 rows" in result.stdout, result.stdout   # the @expression SQL, SQLx and SeaORM
     assert result.stdout.count("test result: ok. 9 passed") == 2, result.stdout   # writes, deletes
-    assert f"parity: compared {len(entries)} values, skipped 0 where Python raised" in result.stdout, result.stdout
+    assert f"parity: compared {len(pure_entries)} values, skipped 0 where Python raised" in result.stdout, result.stdout
     assert f"serde: compared {len(rows)} rows" in result.stdout, result.stdout
 
     # 3. WebAssembly: the library builds for the browser
@@ -161,6 +183,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert "warning" not in result.stderr, result.stderr
 
     # a row on which the Python member raised is not compared
+    entries = pure_entries   # the database has changed since: the members that use it are proven above
     raised = [*entries[:-1], {**{k: v for k, v in entries[-1].items() if k != "value"}, "error": "ZeroDivisionError"}]
     result = parity_run(crate, migrated_database, raised, tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
