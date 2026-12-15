@@ -618,12 +618,17 @@ def _columns(node):
     from django.db.models.sql.query import Query
     from django.db.models.sql.where import ExtraWhere, WhereNode
 
-    stack, seen = [node], set()
+    # `seen` maps id -> the object and so keeps every visited object alive for the whole walk: a
+    # transient one (a resolved ordering, `clone().resolve_ref(...)`) freed early would let its id
+    # be reused by a later, different node, which would then be skipped as seen (fail-open)
+    stack, seen = [node], {}
     while stack:
         found = stack.pop()
-        if found is None or id(found) in seen or isinstance(found, (str, bytes, int, float, bool)):
+        if found is None or isinstance(found, (str, bytes, int, float, bool)):
             continue
-        seen.add(id(found))
+        if seen.get(id(found)) is found:
+            continue
+        seen[id(found)] = found
         if isinstance(found, Col):
             yield found.target
             continue

@@ -374,3 +374,15 @@ def test_the_sql_net_catches_what_the_walk_misses(monkeypatch):
     monkeypatch.setattr(export, "_columns", lambda node: iter(()))
     text = _refused(monkeypatch, Account, "pw_len", Length("password"), "int")
     assert '"shapes_account"."password"' in text or "password" in text, text
+
+
+def test_orderings_resolved_one_after_another_are_all_checked(monkeypatch):
+    """Each ordering by name is resolved into a transient expression; the walk keeps every one it
+    visited alive, so a later one cannot take a freed one's id and be skipped as seen."""
+    from django.db.models import OuterRef, Subquery
+    from tests.example.shapes.models import AccountProxy
+
+    names = [f"first_name" if n % 2 else "username" for n in range(40)] + ["password"]
+    first = Subquery(AccountProxy.objects.exclude(pk=OuterRef("owner")).order_by(*names).values("id")[:1])
+    text = _refused(monkeypatch, Token, "ordered", first, "int")
+    assert "shapes.Account.password" in text, text
