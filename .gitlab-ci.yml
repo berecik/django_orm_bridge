@@ -152,12 +152,27 @@ publish_pypi:
   image: ghcr.io/astral-sh/uv:0.13.8-python3.15-trixie-slim
   services: []
   interruptible: false
+  # only a protected release tag (v* tags are protected: Maintainers only), in the protected
+  # deployment environment `pypi`, which PyPI's trusted publisher names
   rules:
-    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/ && $CI_COMMIT_REF_PROTECTED == "true"
+  environment:
+    name: pypi
+  variables:
+    # the whole history, to check that the tagged commit is on main
+    GIT_DEPTH: "0"
   id_tokens:
     PYPI_ID_TOKEN:
       aud: pypi
   script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends git ca-certificates
+    - git fetch --quiet origin main
+    - |
+      if ! git merge-base --is-ancestor "$CI_COMMIT_SHA" origin/main; then
+        echo "the tag $CI_COMMIT_TAG points to $CI_COMMIT_SHA, which is not on main: release only from main"
+        exit 1
+      fi
     - cd python
     - |
       version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"

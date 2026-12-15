@@ -1043,6 +1043,9 @@ check --target wasm32-unknown-unknown` (needs `rustup target add wasm32-unknown-
 `.claude-plugin/` and the skill): the tag's pipeline runs every test job and then `publish_pypi`,
 which checks that the tag matches `python/pyproject.toml`, builds with `uv build` and publishes to
 PyPI by Trusted Publishing (an OIDC token exchanged for a short-lived upload token; no stored
-secret). PyPI needs the trusted publisher configured once: GitLab namespace
-`marysia-app/cityexplorer`, project `django_orm_bridge`, pipeline file `.gitlab-ci.yml`. The crate
-is published with `cargo publish` from the tag, in `rust/`.
+secret). The job runs only for a protected tag whose commit is on `main` (it fails otherwise), in
+the deployment environment `pypi`. Set up once: protect the `v*` tags in GitLab (Settings →
+Repository → Protected tags, Maintainers only), protect the environment `pypi` (Settings →
+Deployments → Environments), and configure PyPI's trusted publisher with namespace
+`marysia-app/cityexplorer`, project `django_orm_bridge`, pipeline file `.gitlab-ci.yml` and
+environment `pypi`. The crate is published with `cargo publish` from the tag, in `rust/`.
