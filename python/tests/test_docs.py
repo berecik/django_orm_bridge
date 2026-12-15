@@ -104,6 +104,28 @@ def test_a_block_marked_with_a_file_is_that_file(name):
         assert block == (REPO / path).read_text(encoding="utf-8"), f"{name}: the block of {path} differs from the file"
 
 
+EXCERPT_BLOCK = re.compile(r"<!-- from: (\S+) -->\n```\w*\n(.*?)```", re.DOTALL)
+PAGES_WITH_CODE = ["README.md", "examples/library/README.md",
+                   *sorted(str(p.relative_to(REPO)) for p in (REPO / "docs").glob("*.md"))]
+
+
+@pytest.mark.parametrize("name", PAGES_WITH_CODE)
+def test_a_block_marked_from_a_file_is_a_part_of_that_file(name):
+    """`<!-- from: <path> -->` before a fenced block: the block is whole lines of that file, in one
+    piece (code the docs show is code that is compiled and run: an example's program, a test)."""
+    for path, block in EXCERPT_BLOCK.findall((REPO / name).read_text(encoding="utf-8")):
+        source = (REPO / path).read_text(encoding="utf-8")
+        assert block.endswith("\n") and ("\n" + block in "\n" + source), \
+            f"{name}: the block from {path} is not a part of the file (lines in one piece)"
+
+
+def test_the_excerpt_check_catches_a_changed_line(tmp_path):
+    source = "fn a() {}\nfn b() {}\nfn c() {}\n"
+    assert "\n" + "fn b() {}\nfn c() {}\n" in "\n" + source
+    assert "\n" + "fn b() {}\nfn d() {}\n" not in "\n" + source
+    assert "\n" + "n b() {}\n" not in "\n" + source   # a part of a line is not a line
+
+
 def test_the_quickstart_and_the_readme_show_the_programs_whole():
     quickstart = dict(FILE_BLOCK.findall((REPO / "docs" / "quickstart.md").read_text(encoding="utf-8")))
     assert set(quickstart) == {f"examples/library/{p}" for p in (
