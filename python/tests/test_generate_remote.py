@@ -69,6 +69,7 @@ def test_an_existing_crate_is_told_how_to_get_the_feature(crate, capsys):
     err = capsys.readouterr().err
     assert 'Cargo.toml has no feature "remote"' in err, err
     assert 'remote = ["django_orm_bridge/remote"]' in err and "docs/upgrading.md" in err, err
+    assert 'django_orm_bridge = "0.5"' in err, err
     assert manifest.read_text() == without   # created once: never touched
     # with the feature, nothing is said
     manifest.write_text(text)
@@ -103,3 +104,20 @@ def test_the_crate_builds_with_the_feature_and_for_webassembly(crate):
     # the plain build has no dispatcher, and no warning either
     result = cargo(crate, "check", bridge_path=REPO / "rust", merged=True)
     assert result.returncode == 0 and "warning" not in result.stdout, result.stdout
+
+
+def test_a_crate_of_0_4_regenerated_by_0_5_stops_with_our_message(tmp_path):
+    """Not `cannot find macro remote_module` from rustc later: generate refuses before writing."""
+    from django.core.management import CommandError, call_command
+
+    call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path))
+    manifest = tmp_path / "Cargo.toml"
+    manifest.write_text(manifest.read_text().replace('django_orm_bridge = "0.5"', 'django_orm_bridge = "0.4"')
+                        .replace('remote = ["django_orm_bridge/remote"]\n', ""))
+    lib = (tmp_path / "src/lib.rs").read_text()
+    (tmp_path / "src/lib.rs").write_text(lib.replace("django_orm_bridge::remote_module!();\n", ""))
+    with pytest.raises(CommandError, match=re.escape(
+            'Cargo.toml depends on django_orm_bridge "0.4"; the code 0.5 generates needs "0.5": change it in '
+            "Cargo.toml (see docs/upgrading.md, Upgrading from 0.4)")):
+        call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path))
+    assert "remote_module" not in (tmp_path / "src/lib.rs").read_text()   # nothing written

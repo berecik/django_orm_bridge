@@ -87,8 +87,9 @@ def names_seaorm_ungated(text: str) -> bool:
 
 
 NO_REMOTE = ('Cargo.toml has no feature "remote" (created once, it is never rewritten): to serve the models or '
-             'use them through a RemoteStore, add remote = ["django_orm_bridge/remote"] under [features] '
-             "(see docs/upgrading.md, Upgrading from 0.4)")
+             'use them through a RemoteStore, add remote = ["django_orm_bridge/remote"] under [features], '
+             'with the dependency on the support crate 0.5 (django_orm_bridge = "0.5"), which the generated code '
+             "needs in any case (see docs/upgrading.md, Upgrading from 0.4)")
 
 
 def _no_remote(out: Path) -> list[str]:
