@@ -17,6 +17,7 @@ managers named and the instance writes called.
 """
 
 import ast
+import inspect
 from dataclasses import dataclass
 
 from django.apps import apps
@@ -24,7 +25,7 @@ from django.core import checks
 from django.core.exceptions import FieldDoesNotExist
 
 from .decorators import members_of
-from .models import is_shared_model
+from .models import SharedManager, is_shared_model
 from .translate import TranslationError, _Translator, translate
 
 TAG = "orm_bridge"
@@ -126,6 +127,11 @@ def check_model(model) -> list[checks.CheckMessage]:
     """The checks of one model."""
     found = []
     label = model._meta.label
+    if is_shared_model(model) and not isinstance(inspect.getattr_static(model, "shared", None), SharedManager):
+        found.append(checks.Error(
+            f"{label}.shared is not the shared interface (django_orm_bridge): a field, a relation or an "
+            "attribute of the model replaces it; rename it",
+            hint="`shared` on a SharedModel is the interface (Model.shared)", obj=model, id="orm_bridge.E003"))
     for member in _generated_shared(model):
         where = f"{label}.{member.name}"
         try:

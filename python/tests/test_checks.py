@@ -14,7 +14,7 @@ from django.test.utils import CaptureQueriesContext
 from django_orm_bridge.checks import check_model, database_use
 from tests.helpers import member
 
-IDS = ("orm_bridge.E001", "orm_bridge.E002", "orm_bridge.W001")
+IDS = ("orm_bridge.E001", "orm_bridge.E002", "orm_bridge.E003", "orm_bridge.W001")
 
 
 @pytest.fixture
@@ -64,7 +64,7 @@ def test_w001_a_member_using_the_database_on_a_model_that_is_not_shared(checked)
 
 def test_manage_py_check_reports_them(checked):
     found = ids(m for m in checks.run_checks(tags=["orm_bridge"]) if m.id in IDS)
-    assert found == ["orm_bridge.E001", "orm_bridge.E002", "orm_bridge.E002", "orm_bridge.W001",
+    assert found == ["orm_bridge.E001", "orm_bridge.E002", "orm_bridge.E002", "orm_bridge.E003", "orm_bridge.W001",
                      "orm_bridge.W001"]
     assert ids(checks.run_checks(app_configs=[apps.get_app_config("checked")], tags=["orm_bridge"])) == found
 

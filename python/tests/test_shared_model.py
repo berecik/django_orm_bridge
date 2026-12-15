@@ -480,3 +480,45 @@ def test_django_probing_a_view_gets_attribute_error():
     assert not hasattr(view, "_prepare")
     with pytest.raises(NotSharedError):
         view.annotate   # a name of the interface's kind still says why
+
+
+# --- the review of Task 10, minors ---------------------------------------------------------------
+
+
+def test_shared_reads_every_row_whatever_the_base_manager(monkeypatch):
+    # M2: a Meta.base_manager_name that filters is not followed (Rust has every row)
+    Club.objects.model._base_manager.create(name="")
+    Club.objects.create(name="chess")
+    monkeypatch.setitem(Club._meta.__dict__, "base_manager", Club.objects)
+    assert Club._base_manager.count() == 1
+    assert Club.shared.count() == 2
+
+
+def test_a_field_named_shared_on_a_shared_model_is_a_check_error(settings):
+    # M3: it would replace the interface silently
+    from django_orm_bridge.checks import check_model
+    from django.apps import apps
+
+    settings.INSTALLED_APPS = [*settings.INSTALLED_APPS, "tests.example.checked"]
+    found = check_model(apps.get_model("checked", "Hiding"))
+    assert [m.id for m in found] == ["orm_bridge.E003"]
+    assert found[0].msg == ("checked.Hiding.shared is not the shared interface (django_orm_bridge): a field, a "
+                            "relation or an attribute of the model replaces it; rename it")
+
+
+@pytest.mark.parametrize("call, message", [
+    # M4: a lookup on an @expression member is checked against the member's kind
+    (lambda: Shop.shared.filter(product_count__icontains="2"),
+     "the lookup icontains does not apply to the @expression member product_count \\(int\\)"),
+    # M5: Distance takes a field and a point, nothing else
+    (lambda: Place.shared.order_by(Distance("location", HERE, spheroid=True)),
+     "Distance\\(...\\)\\) takes a geometry field of shapes.Place and a point, and nothing else \\(no spheroid\\)"),
+    # M6: a Q child that is not a lookup
+    (lambda: Shop.shared.filter(Q(Q(name="x") | Q(name="y"), F("name"))), "a condition is a Q object or a lookup"),
+    # M7: a transform names itself
+    (lambda: Shop.shared.filter(opened__date__gt="2020-01-01"), "the transform date \\(opened__date__gt\\) is not in "
+                                                                 "the shared interface"),
+])
+def test_review_minors_refused(call, message):
+    with pytest.raises(NotSharedError, match=message):
+        call()

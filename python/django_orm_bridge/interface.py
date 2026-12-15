@@ -122,7 +122,8 @@ RELATIONS = _table("relation", [
 ])
 
 GEOGRAPHIC = _table("geographic", [
-    ("dwithin", "f__dwithin=(point, D(m=...))", "Op::Dwithin", ""),
+    ("dwithin", "f__dwithin=(point, D(m=...))", "Op::Dwithin",
+     "a geography field (Django refuses a distance in metres on a geometry field)"),
     ("distance_lte", "f__distance_lte=(point, D(m=...))", "Op::DistanceLte", ""),
     ("Distance", "order_by(Distance('f', point))", "Order::Distance", "ordering by the distance to a point"),
 ], translated=False)

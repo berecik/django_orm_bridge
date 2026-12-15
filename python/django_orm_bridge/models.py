@@ -98,6 +98,20 @@ def _check_lookup_on(owner: str, field, lookup: str, key: str):
                              f"({kind}) in the shared interface (django_orm_bridge)")
 
 
+def _check_member_lookup(model, owner: str, name: str, lookup: str):
+    """A lookup on an `@expression` member that applies to the member's kind (its annotation), as
+    the typed handle of the member has it in Rust."""
+    from .translate import _scalar_of, returns_of
+
+    member = next(m for m in members_of(model) if m.name == name)
+    kind = _scalar_of(returns_of(member))
+    base = kind["optional"] if isinstance(kind, dict) else kind
+    if (lookup in _TEXT_LOOKUPS and base != "str") or (lookup in _ORDERING_LOOKUPS and base == "bool") \
+            or (lookup in ("dwithin", "distance_lte")):
+        raise NotSharedError(f"{owner}: the lookup {lookup} does not apply to the @expression member {name} "
+                             f"({base}) in the shared interface (django_orm_bridge)")
+
+
 def _expression_names(model) -> set[str]:
     return {m.name for m in members_of(model) if m.kind == "expression"}
 
@@ -137,6 +151,7 @@ def _check_key(model, owner: str, key: str, value, members: set[str]):
             raise NotSharedError(f"{owner}: {key}: an @expression member takes a lookup, not a path")
         lookup = parts[1] if len(parts) == 2 else "exact"
         _check_lookup_on(owner, None, lookup, key)
+        _check_member_lookup(model, owner, head, lookup)
         return
     field = _target_field(model, head)
     if field is None:
@@ -164,6 +179,9 @@ def _check_key(model, owner: str, key: str, value, members: set[str]):
         _check_lookup_on(owner, inner.target_field if inner.is_relation else inner, lookup, key)
         return
     if len(rest) > 1:
+        if interface.lookup(rest[0]) is None:
+            raise NotSharedError(f"{owner}: the transform {rest[0]} ({key}) is not in the shared interface "
+                                 "(django_orm_bridge)")
         raise NotSharedError(f"{owner}: {key}: {head} is not a relation")
     lookup = rest[0] if rest else "exact"
     _check_lookup_on(owner, field.target_field if field.is_relation else field, lookup, key)
@@ -176,8 +194,11 @@ def _check_q(model, owner: str, q, members: set[str]):
     for child in q.children:
         if isinstance(child, Q):
             _check_q(model, owner, child, members)
-        else:
+        elif isinstance(child, tuple) and len(child) == 2 and isinstance(child[0], str):
             _check_key(model, owner, child[0], child[1], members)
+        else:
+            raise NotSharedError(f"{owner}: {type(child).__name__} in a Q: a condition is a Q object or a lookup "
+                                 "(field__lookup=value) in the shared interface (django_orm_bridge)")
 
 
 def _conditions(model, owner: str, args, kwargs) -> set[str]:
@@ -217,9 +238,10 @@ def _distance(model, owner: str, key):
     name = getattr(source, "name", None)
     field = _target_field(model, name) if name else None
     if field is None or not _is_geometry(field) or not hasattr(getattr(point, "value", None), "geom_type") \
-            or len(inner.get_source_expressions()) != 2:
+            or len(inner.get_source_expressions()) != 2 or getattr(inner, "spheroid", None) is not None \
+            or getattr(inner, "extra", None):
         raise NotSharedError(f"{owner}: order_by(Distance(...)) takes a geometry field of {model._meta.label} "
-                             "and a point, and nothing else, in the shared interface (django_orm_bridge)")
+                             "and a point, and nothing else (no spheroid), in the shared interface (django_orm_bridge)")
 
 
 def _ordering(model, owner: str, keys) -> set[str]:
@@ -396,7 +418,9 @@ class SharedManager:
                                  "use shared_view(instance)")
         if owner._meta.abstract:
             raise AttributeError(f"{owner.__name__} is abstract: it has no rows")
-        return SharedQuerySet(owner._base_manager.all())
+        # every row: Django's own QuerySet, neither the default manager nor a base manager the
+        # model names (Meta.base_manager_name), which may leave rows out
+        return SharedQuerySet(models.QuerySet(owner))
 
 
 class SharedModel(models.Model):

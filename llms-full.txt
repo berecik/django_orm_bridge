@@ -1196,6 +1196,14 @@ the Rust `Cond::Member` and `Order::Member` do. Ordering by distance is
 
 `create` on a related queryset (`shop.products`) does not set the key, in Rust and here: pass it.
 
+`Model.shared` is every row of the model: Django's own `QuerySet`, neither the default manager nor
+a base manager the model names (`Meta.base_manager_name`). A lookup on an `@expression` member
+applies to the member's kind, as its annotation says (`product_count__icontains` is refused on an
+`int`); a transform (`opened__date__gt`) is not in the interface; a `Q` holds `Q` objects and
+`field__lookup=value` pairs only (`Q(Exists(...))` is refused). Two attributes are deliberate
+escapes, for code outside the members: `SharedQuerySet.model` (the Django model class) and
+`SharedView.instance` (the model instance); a member that uses them leaves the interface.
+
 ## The rows: `shared_view`
 
 The rows a `SharedQuerySet` gives are ordinary model instances: Django code keeps working with
@@ -1225,6 +1233,7 @@ members, by translating them (the translator reads the source and the models, no
 |---|---|
 | `orm_bridge.E001` | a member of a `SharedModel` cannot be translated; the message is the translator's, with its file and line |
 | `orm_bridge.E002` | a member of a `SharedModel` reaches a model that is not a `SharedModel`: a relation it follows, a manager it names, a lookup across a relation, a member of a related row |
+| `orm_bridge.E003` | a `SharedModel` has a field, a relation or an attribute named `shared`, which replaces the interface |
 | `orm_bridge.W001` | a member that uses the database (a relation, a manager, an `@expression` member read...) on a model that is not a `SharedModel` |
 
 E002 and W001 are what the translator finds as it follows each call ([decorators.md](decorators.md#shared-on-a-sharedmodel-members-that-use-the-database));
@@ -1292,7 +1301,7 @@ to be confused with the generated Rust trait `<Model>Like`, "the interface of a 
 | Relations | `self.<related name>` | `RelationKind::ReverseOneToOne` | the related row |
 | Relations | `self.<many-to-many field>.<queryset method>` | `RelationKind::ManyToMany` | a queryset |
 | Relations | `filter(<relation>__<field>__<lookup>=v)` | `Cond::Via` | one relation deep |
-| Geographic | `f__dwithin=(point, D(m=...))` | `Op::Dwithin` | not yet translated inside shared members |
+| Geographic | `f__dwithin=(point, D(m=...))` | `Op::Dwithin` | a geography field (Django refuses a distance in metres on a geometry field); not yet translated inside shared members |
 | Geographic | `f__distance_lte=(point, D(m=...))` | `Op::DistanceLte` | not yet translated inside shared members |
 | Geographic | `order_by(Distance('f', point))` | `Order::Distance` | ordering by the distance to a point; not yet translated inside shared members |
 

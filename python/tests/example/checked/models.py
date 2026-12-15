@@ -71,3 +71,8 @@ class Counting(models.Model):
     @shared
     def many(self) -> bool:
         return self.total > 1
+
+
+class Hiding(SharedModel):
+    """orm_bridge.E003: an attribute named `shared` replaces the interface."""
+    shared = models.CharField(max_length=8)
