@@ -220,7 +220,11 @@ async fn under_an_allow_all_policy_the_client_answers_as_the_store() {
 #[tokio::test]
 async fn a_write_that_leaves_the_writers_rows_is_undone() {
     let (remote, store) = mine(own_books(), 1).await;
-    let before = store.rows_json("library.Book").unwrap();
+    let sorted = |mut rows: Vec<Value>| {
+        rows.sort_by_key(|r| r.to_string());
+        rows
+    };
+    let before = sorted(store.rows_json("library.Book").unwrap());
     let refused =
         |e: StoreError| assert_eq!(e, StoreError::Refused("library.Book: not allowed".into()));
     // an update moving my book to another author
@@ -251,7 +255,7 @@ async fn a_write_that_leaves_the_writers_rows_is_undone() {
     let mut book: Book = store.get::<Book>(1).await.unwrap().unwrap();
     book.author_id = 2;
     refused(remote.save(book).await.unwrap_err());
-    assert_eq!(store.rows_json("library.Book").unwrap(), before);
+    assert_eq!(sorted(store.rows_json("library.Book").unwrap()), before);
     // within the narrowing, the same writes go through
     let mine = remote
         .update::<Book>(1, row(json!({"title": "Mine"})))
@@ -782,4 +786,364 @@ async fn over_a_websocket_on_localhost() {
     assert_eq!(driver.await.unwrap(), Ok(()));
     let ended = server.await.unwrap();
     assert!(ended.is_ok(), "{ended:?}");
+}
+
+// --- a peer that stops reading or goes away (review C1) ----------------------------------------
+
+/// A store whose `update` waits after it wrote (a unit busy in its transaction); its units run on
+/// the same delay.
+struct Slow<'a, S> {
+    inner: &'a S,
+}
+
+struct SlowUnit<U>(U);
+
+impl<U: AtomicUnit> AtomicUnit for SlowUnit<U> {
+    type Output = U::Output;
+    async fn run<S: Store>(self, store: &S) -> Result<U::Output, StoreError> {
+        self.0.run(&Slow { inner: store }).await
+    }
+}
+
+impl<S: Store> Store for Slow<'_, S> {
+    async fn get<M: BridgeModel>(&self, pk: M::Pk) -> Result<Option<M>, StoreError> {
+        self.inner.get(pk).await
+    }
+    async fn list<M: BridgeModel>(&self, query: Query<M>) -> Result<Vec<M>, StoreError> {
+        self.inner.list(query).await
+    }
+    async fn count<M: BridgeModel>(&self, query: Query<M>) -> Result<u64, StoreError> {
+        self.inner.count(query).await
+    }
+    async fn insert<M: BridgeModel>(&self, new: M::New) -> Result<M, StoreError> {
+        self.inner.insert(new).await
+    }
+    async fn update<M: BridgeModel>(
+        &self,
+        pk: M::Pk,
+        changes: M::Changes,
+    ) -> Result<M, StoreError> {
+        let done = self.inner.update(pk, changes).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        done
+    }
+    async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
+        self.inner.save(row).await
+    }
+    async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<Deleted, StoreError> {
+        self.inner.delete::<M>(pk).await
+    }
+    async fn expression_values<M: BridgeModel>(
+        &self,
+        name: &str,
+        pks: Vec<M::Pk>,
+    ) -> Result<Vec<(M::Pk, Value)>, StoreError> {
+        self.inner.expression_values::<M>(name, pks).await
+    }
+    async fn update_where<M: BridgeModel>(
+        &self,
+        query: Query<M>,
+        changes: M::Changes,
+    ) -> Result<u64, StoreError> {
+        self.inner.update_where(query, changes).await
+    }
+    async fn delete_where<M: BridgeModel>(&self, query: Query<M>) -> Result<Deleted, StoreError> {
+        self.inner.delete_where(query).await
+    }
+    async fn atomic<U: AtomicUnit>(&self, unit: U) -> Result<U::Output, StoreError> {
+        self.inner.atomic(SlowUnit(unit)).await
+    }
+}
+
+/// A transport whose sends hang after the welcome (a peer that stopped reading, its window full).
+struct Stuck {
+    inner: Loopback,
+    sent: usize,
+}
+
+impl Transport for Stuck {
+    async fn send(
+        &mut self,
+        text: String,
+    ) -> Result<(), django_orm_bridge::remote::transport::TransportError> {
+        self.sent += 1;
+        if self.sent > 1 {
+            std::future::pending::<()>().await;
+        }
+        self.inner.send(text).await
+    }
+    async fn recv(
+        &mut self,
+    ) -> Result<Option<String>, django_orm_bridge::remote::transport::TransportError> {
+        self.inner.recv().await
+    }
+}
+
+fn request(id: u64, op: django_orm_bridge::remote::protocol::Op) -> String {
+    serde_json::to_string(&django_orm_bridge::remote::protocol::Request { id, op }).unwrap()
+}
+
+/// A peer that takes no answer within the send timeout loses the connection; the update still
+/// running in its unit is cancelled and rolled back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_takes_no_answer_is_closed_and_its_units_rolled_back() {
+    use django_orm_bridge::remote::protocol::Op;
+    let memory = Arc::new(library::store());
+    let before = memory.get::<Book>(1).await.unwrap();
+    let (mut peer, far) = loopback();
+    let store = memory.clone();
+    let server = tokio::spawn(async move {
+        let slow = Slow { inner: &*store };
+        let limits = Limits::default().send_timeout(Duration::from_millis(100));
+        serve(
+            Stuck {
+                inner: far,
+                sent: 0,
+            },
+            &slow,
+            &Library,
+            &allow_all(),
+            Reader { author: 1 },
+            limits,
+        )
+        .await
+    });
+    assert!(matches!(
+        greet(&mut peer, SCHEMA, 1).await,
+        Welcome::Accepted { .. }
+    ));
+    // an update (in its unit for 300 ms) and a read answered at once, which the peer never takes
+    peer.send(request(
+        1,
+        Op::Update {
+            model: "library.Book".into(),
+            pk: json!(1),
+            changes: json!({"title": "never"}),
+        },
+    ))
+    .await
+    .unwrap();
+    peer.send(request(
+        2,
+        Op::Count {
+            model: "library.Book".into(),
+            query: Default::default(),
+        },
+    ))
+    .await
+    .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("serve ends")
+        .unwrap();
+    assert!(
+        matches!(ended, Err(ServeError::SendTimeout { .. })),
+        "{ended:?}"
+    );
+    assert_eq!(memory.get::<Book>(1).await.unwrap(), before);
+}
+
+/// A peer that goes away in the middle of a unit: the unit is cancelled and rolled back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disconnect_mid_unit_rolls_it_back() {
+    use django_orm_bridge::remote::protocol::Op;
+    let memory = Arc::new(library::store());
+    let before = memory.get::<Book>(1).await.unwrap();
+    let (mut peer, far) = loopback();
+    let store = memory.clone();
+    let server = tokio::spawn(async move {
+        let slow = Slow { inner: &*store };
+        serve(
+            far,
+            &slow,
+            &Library,
+            &allow_all(),
+            Reader { author: 1 },
+            Limits::default(),
+        )
+        .await
+    });
+    assert!(matches!(
+        greet(&mut peer, SCHEMA, 1).await,
+        Welcome::Accepted { .. }
+    ));
+    peer.send(request(
+        1,
+        Op::Update {
+            model: "library.Book".into(),
+            pk: json!(1),
+            changes: json!({"title": "never"}),
+        },
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(peer);
+    let ended = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("serve ends")
+        .unwrap();
+    assert!(ended.is_ok(), "{ended:?}");
+    assert_eq!(memory.get::<Book>(1).await.unwrap(), before);
+}
+
+/// Review I1: a write rule wider than the read rule does not read past it: the row written is
+/// not answered (`NotCached` on the client: the write was made), a bulk update and a delete count
+/// only the rows the caller may read.
+#[tokio::test]
+async fn a_write_answer_shows_only_what_the_caller_may_read() {
+    // author 1 reads only their own books, but may write any
+    let policy = Policy::deny_all()
+        .read::<Book, _>(|r: &Reader| Some(book::AUTHOR_ID.exact(r.author)))
+        .insert::<Book, _>(|_| Some(Q::all()))
+        .update::<Book, _>(|_| Some(Q::all()))
+        .delete::<Book, _>(|_| Some(Q::all()))
+        .update::<Review, _>(|_| Some(Q::all()))
+        .delete::<Note, _>(|_| Some(Q::all()));
+    let (remote, store) = mine(policy, 1).await;
+    let not_shown = |e: StoreError| {
+        assert!(
+            matches!(e, StoreError::NotCached { ref model, .. } if model == "library.Book"),
+            "{e:?}"
+        )
+    };
+    // an update of another's book: made, not shown
+    not_shown(
+        remote
+            .update::<Book>(3, row(json!({"title": "retitled"})))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(
+        store.get::<Book>(3).await.unwrap().unwrap().title,
+        "retitled"
+    );
+    // an insert of a book of another author: made, not shown
+    not_shown(
+        remote
+            .insert::<Book>(row(
+                json!({"author_id": 2, "title": "theirs", "pages": 1, "price": null}),
+            ))
+            .await
+            .unwrap_err(),
+    );
+    // my own: shown
+    assert_eq!(
+        remote
+            .update::<Book>(1, row(json!({"title": "mine"})))
+            .await
+            .unwrap()
+            .title,
+        "mine"
+    );
+    // every book retitled: the answer counts mine only (2 of 5)
+    assert_eq!(
+        remote
+            .update_where(Query::<Book>::all(), row(json!({"pages": 1})))
+            .await
+            .unwrap(),
+        2
+    );
+    // a delete of another's book counts nothing
+    assert_eq!(remote.delete::<Book>(4).await.unwrap(), Deleted::default());
+    assert_eq!(store.get::<Book>(4).await.unwrap(), None);
+    // my book 1 with its note (deletable, unreadable): the book only
+    assert_eq!(
+        remote.delete::<Book>(1).await.unwrap(),
+        Deleted::from_counts([("library.Book".into(), 1)])
+    );
+}
+
+/// A store whose unit is followed, once it has committed, by another caller's write: the row the
+/// unit wrote moved into the reader's narrowing.
+struct MovedAfter {
+    inner: Arc<MemoryStore>,
+}
+
+impl Store for MovedAfter {
+    async fn get<M: BridgeModel>(&self, pk: M::Pk) -> Result<Option<M>, StoreError> {
+        self.inner.get(pk).await
+    }
+    async fn list<M: BridgeModel>(&self, query: Query<M>) -> Result<Vec<M>, StoreError> {
+        self.inner.list(query).await
+    }
+    async fn count<M: BridgeModel>(&self, query: Query<M>) -> Result<u64, StoreError> {
+        self.inner.count(query).await
+    }
+    async fn insert<M: BridgeModel>(&self, new: M::New) -> Result<M, StoreError> {
+        self.inner.insert(new).await
+    }
+    async fn update<M: BridgeModel>(
+        &self,
+        pk: M::Pk,
+        changes: M::Changes,
+    ) -> Result<M, StoreError> {
+        self.inner.update(pk, changes).await
+    }
+    async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
+        self.inner.save(row).await
+    }
+    async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<Deleted, StoreError> {
+        self.inner.delete::<M>(pk).await
+    }
+    async fn expression_values<M: BridgeModel>(
+        &self,
+        name: &str,
+        pks: Vec<M::Pk>,
+    ) -> Result<Vec<(M::Pk, Value)>, StoreError> {
+        self.inner.expression_values::<M>(name, pks).await
+    }
+    async fn update_where<M: BridgeModel>(
+        &self,
+        query: Query<M>,
+        changes: M::Changes,
+    ) -> Result<u64, StoreError> {
+        self.inner.update_where(query, changes).await
+    }
+    async fn delete_where<M: BridgeModel>(&self, query: Query<M>) -> Result<Deleted, StoreError> {
+        self.inner.delete_where(query).await
+    }
+    async fn atomic<U: AtomicUnit>(&self, unit: U) -> Result<U::Output, StoreError> {
+        let done = self.inner.atomic(unit).await;
+        // another caller, right after the commit
+        self.inner
+            .update::<Book>(3, row(json!({"author_id": 1})))
+            .await
+            .unwrap();
+        done
+    }
+}
+
+/// The read rule is checked in the write's own unit, on the row it wrote: a row moved into the
+/// reader's narrowing after the commit does not make the answer show what was written outside it.
+#[tokio::test]
+async fn the_answer_of_a_write_is_the_row_checked_in_its_unit() {
+    let memory = Arc::new(library::store());
+    let store = Arc::new(MovedAfter {
+        inner: memory.clone(),
+    });
+    let policy = Policy::deny_all()
+        .read::<Book, _>(|r: &Reader| Some(book::AUTHOR_ID.exact(r.author)))
+        .update::<Book, _>(|_| Some(Q::all()));
+    let (remote, _server) = client(store, policy, Reader { author: 1 }, Limits::default()).await;
+    // book 3 is author 2's when it is written: not shown, though it is author 1's a moment later
+    let err = remote
+        .update::<Book>(3, row(json!({"title": "written"})))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::NotCached { .. }), "{err:?}");
+    assert_eq!(memory.get::<Book>(3).await.unwrap().unwrap().author_id, 1);
+}
+
+/// No changes: 0, as Django's `QuerySet.update()` answers, whatever the rows.
+#[tokio::test]
+async fn an_update_where_without_changes_answers_zero() {
+    let (remote, _) = mine(allow_all(), 1).await;
+    assert_eq!(
+        remote
+            .update_where(Query::<Book>::all(), row(json!({})))
+            .await
+            .unwrap(),
+        0
+    );
 }

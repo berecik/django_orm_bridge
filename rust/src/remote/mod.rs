@@ -15,7 +15,7 @@
 //!
 //! Plain Rust: no runtime, no SQL; it builds for `wasm32-unknown-unknown`.
 
-mod client;
+pub(crate) mod client;
 mod dispatch;
 pub mod policy;
 pub mod protocol;

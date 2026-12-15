@@ -2,9 +2,12 @@
 //! concurrently, each planned by the [`Policy`] and carried out on the store through the
 //! generated dispatcher, writes in one atomic unit checked on the stored rows.
 
+use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::task::Poll;
+
+use super::client::Timer;
 
 use serde_json::Value;
 
@@ -22,14 +25,20 @@ use crate::store::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {
-    /// How many requests are carried out at once (default 32). At the limit `serve` reads no more
-    /// messages until one is answered: the transport's own buffer then fills and the client waits
-    /// (back-pressure), nothing is refused.
+    /// How many requests are carried out at once, counting the answers not yet taken by the peer
+    /// (default 32). At the limit `serve` reads no more messages until an answer is taken: the
+    /// transport's buffer then fills and the client waits (back-pressure), nothing is refused.
+    /// The requests already started run to their end meanwhile.
     pub in_flight: usize,
     /// The largest message, in bytes (default 1 MiB). A larger one closes the connection with the
     /// reason ([`Closing`]): a well-behaved client never sends one. A WebSocket transport should
     /// refuse it before reading it whole (see `remote::tokio`).
     pub message_bytes: usize,
+    /// How long an answer may wait for the peer to take it (default 30 s): a peer that stops
+    /// reading loses the connection, and its requests still running are cancelled and rolled
+    /// back. Requests already started run on while an answer waits: no unit ever waits on the
+    /// peer.
+    pub send_timeout: std::time::Duration,
 }
 
 impl Default for Limits {
@@ -37,6 +46,7 @@ impl Default for Limits {
         Limits {
             in_flight: 32,
             message_bytes: 1 << 20,
+            send_timeout: std::time::Duration::from_secs(30),
         }
     }
 }
@@ -45,6 +55,12 @@ impl Limits {
     /// The same limits with `n` requests at once.
     pub fn in_flight(mut self, n: usize) -> Limits {
         self.in_flight = n.max(1);
+        self
+    }
+
+    /// The same limits with an answer waiting at most `timeout` for the peer.
+    pub fn send_timeout(mut self, timeout: std::time::Duration) -> Limits {
+        self.send_timeout = timeout;
         self
     }
 
@@ -74,6 +90,13 @@ pub enum ServeError {
         /// The limit.
         limit: usize,
     },
+    /// The peer did not take an answer within [`Limits::send_timeout`]: the connection is closed,
+    /// its requests still running cancelled and rolled back.
+    #[error("the peer took no answer within {after:?}")]
+    SendTimeout {
+        /// The limit.
+        after: std::time::Duration,
+    },
     /// A message that is not of protocol 1 and has no id to answer: the connection is closed.
     #[error("protocol error: {0}")]
     Protocol(String),
@@ -94,7 +117,11 @@ pub enum ServeError {
 ///   narrowing is answered as a missing one (`DoesNotExist`, nothing deleted), after the same
 ///   store calls as a missing row. A `save` whose key is taken by a row outside the narrowing is
 ///   refused: a key the caller chooses can tell whether it is taken, as a unique constraint does
-///   in Django; narrowing hides rows, not which keys are used.
+///   in Django; narrowing hides rows, not which keys are used. The same holds for an `insert`
+///   with a key of the caller's (a conflict), and for a foreign key the caller sets (a missing
+///   target is a `foreign_key` error, an existing one outside the narrowing "not allowed"): a
+///   policy that must hide which keys exist makes the keys the server's (`set_on_insert`,
+///   `readonly_fields`).
 /// - A model the policy has no rule for, or the dispatcher does not know, is refused alike.
 ///
 /// The store must implement [`Store::atomic`] for writes (both stores of this crate do).
@@ -117,11 +144,17 @@ where
         return Ok(());
     };
     if text.len() > limits.message_bytes {
-        return too_large(&mut transport, text.len(), limits).await;
+        let error = ServeError::MessageTooLarge {
+            bytes: text.len(),
+            limit: limits.message_bytes,
+        };
+        closing(&mut transport, error.to_string(), limits, &mut Vec::new()).await;
+        return Err(error);
     }
     let Ok(hello) = serde_json::from_str::<Hello>(&text) else {
         let reason = format!("the first message is not a hello of protocol {PROTOCOL}");
-        return close(&mut transport, reason).await;
+        closing(&mut transport, reason.clone(), limits, &mut Vec::new()).await;
+        return Err(ServeError::Protocol(reason));
     };
     let reason = if hello.protocol != PROTOCOL {
         Some(format!(
@@ -153,23 +186,57 @@ where
         return Err(ServeError::Handshake(reason));
     }
 
+    // every store call of a request goes through `checked`: once the connection ends, a request
+    // still running fails at its next call, and its unit is rolled back by the store
+    let cancel = Cancel::default();
+    let checked = Checked {
+        inner: store,
+        cancel: &cancel,
+    };
+    let checked = &checked;
     let ctx = &ctx;
     let mut running: Vec<BoxFuture<'_, String>> = Vec::new();
+    let mut outbox: VecDeque<String> = VecDeque::new();
     let mut read_count: u64 = 0;
-    loop {
+    let ended: Result<(), ServeError> = loop {
+        // an answer to send: sent while the requests in flight keep running (a unit never waits on
+        // the peer); a peer that does not take it in time loses the connection
+        if let Some(answer) = outbox.pop_front() {
+            let sent = {
+                let mut send = pin!(transport.send(answer));
+                let mut timer = pin!(Timer::new(limits.send_timeout));
+                poll_fn(|cx| {
+                    drive(&mut running, &mut outbox, cx);
+                    if let Poll::Ready(sent) = send.as_mut().poll(cx) {
+                        return Poll::Ready(Some(sent));
+                    }
+                    if timer.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(None);
+                    }
+                    Poll::Pending
+                })
+                .await
+            };
+            match sent {
+                Some(Ok(())) => continue,
+                Some(Err(error)) => break Err(error.into()),
+                None => {
+                    break Err(ServeError::SendTimeout {
+                        after: limits.send_timeout,
+                    });
+                }
+            }
+        }
         let event = {
             let mut recv = pin!(transport.recv());
             poll_fn(|cx| {
-                let mut i = 0;
-                while i < running.len() {
-                    if let Poll::Ready(answer) = running[i].as_mut().poll(cx) {
-                        drop(running.swap_remove(i));
-                        return Poll::Ready(Event::Answer(answer));
-                    }
-                    i += 1;
+                drive(&mut running, &mut outbox, cx);
+                if !outbox.is_empty() {
+                    return Poll::Ready(Event::Send);
                 }
-                // at the limit nothing more is read: back-pressure
-                if running.len() < limits.in_flight
+                // the requests in flight and the answers not yet taken: at the limit nothing more
+                // is read (back-pressure on the peer)
+                if running.len() + outbox.len() < limits.in_flight
                     && let Poll::Ready(message) = recv.as_mut().poll(cx)
                 {
                     return Poll::Ready(Event::Message(message));
@@ -179,20 +246,22 @@ where
             .await
         };
         let text = match event {
-            Event::Answer(answer) => {
-                transport.send(answer).await?;
-                continue;
-            }
-            Event::Message(Ok(None)) => return Ok(()),
-            Event::Message(Err(error)) => return Err(error.into()),
+            Event::Send => continue,
+            Event::Message(Ok(None)) => break Ok(()),
+            Event::Message(Err(error)) => break Err(error.into()),
             Event::Message(Ok(Some(text))) => text,
         };
         if text.len() > limits.message_bytes {
-            return too_large(&mut transport, text.len(), limits).await;
+            let error = ServeError::MessageTooLarge {
+                bytes: text.len(),
+                limit: limits.message_bytes,
+            };
+            closing(&mut transport, error.to_string(), limits, &mut running).await;
+            break Err(error);
         }
         match serde_json::from_str::<Request>(&text) {
             Ok(Request { id, op }) => {
-                running.push(Box::pin(answer(store, models, policy, ctx, id, op)));
+                running.push(Box::pin(answer(checked, models, policy, ctx, id, op)));
             }
             Err(error) => {
                 let id = serde_json::from_str::<Value>(&text)
@@ -201,14 +270,15 @@ where
                 let Some(id) = id else {
                     let reason =
                         format!("a message that is not a request of protocol {PROTOCOL} (no id)");
-                    return close(&mut transport, reason).await;
+                    closing(&mut transport, reason.clone(), limits, &mut running).await;
+                    break Err(ServeError::Protocol(reason));
                 };
-                // answered at once: the caller's own request is what is wrong
+                // answered in turn: the caller's own request is what is wrong
                 let error = StoreError::Refused(format!(
                     "not a request of protocol {PROTOCOL}: {}",
                     crate::store::json_text(&error)
                 ));
-                transport.send(response(id, Err(error))).await?;
+                outbox.push_back(response(id, Err(error)));
             }
         }
         // a peer that floods: let the executor run other tasks now and then
@@ -216,11 +286,172 @@ where
         if read_count.is_multiple_of(64) {
             yield_now().await;
         }
+    };
+    // the connection is over: the requests still running are cancelled (each fails at its next
+    // store call, and its unit is rolled back by the store) and run to their end here, so no
+    // transaction stays open whatever the peer does
+    cancel.set();
+    poll_fn(|cx| {
+        drive(&mut running, &mut outbox, cx);
+        if running.is_empty() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    ended
+}
+
+/// Polls every request in flight; the answers of those that end go to the outbox.
+fn drive(
+    running: &mut Vec<BoxFuture<'_, String>>,
+    outbox: &mut VecDeque<String>,
+    cx: &mut std::task::Context<'_>,
+) {
+    let mut i = 0;
+    while i < running.len() {
+        if let Poll::Ready(answer) = running[i].as_mut().poll(cx) {
+            drop(running.swap_remove(i));
+            outbox.push_back(answer);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// The closing message, sent within the send timeout while the requests in flight keep running.
+async fn closing<T: Transport>(
+    transport: &mut T,
+    reason: String,
+    limits: Limits,
+    running: &mut Vec<BoxFuture<'_, String>>,
+) {
+    let mut ignored = VecDeque::new();
+    let mut send = pin!(transport.send(json(&Closing { closing: reason })));
+    let mut timer = pin!(Timer::new(limits.send_timeout));
+    poll_fn(|cx| {
+        drive(running, &mut ignored, cx);
+        if send.as_mut().poll(cx).is_ready() || timer.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Set when the connection ends: every store call of its requests fails from then on.
+#[derive(Default)]
+struct Cancel(std::sync::atomic::AtomicBool);
+
+impl Cancel {
+    fn set(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn check(&self) -> Result<(), StoreError> {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(StoreError::Unavailable(
+                "the connection is closed: the request is cancelled".to_owned(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// The store of one connection's requests: each call checks that the connection is still there
+/// first; a unit runs on the same check, so a cancelled unit fails at its next call and is rolled
+/// back by the store.
+struct Checked<'a, S> {
+    inner: &'a S,
+    cancel: &'a Cancel,
+}
+
+struct CheckedUnit<'a, U> {
+    unit: U,
+    cancel: &'a Cancel,
+}
+
+impl<U: AtomicUnit> AtomicUnit for CheckedUnit<'_, U> {
+    type Output = U::Output;
+
+    async fn run<S: Store>(self, store: &S) -> Result<U::Output, StoreError> {
+        self.unit
+            .run(&Checked {
+                inner: store,
+                cancel: self.cancel,
+            })
+            .await
+    }
+}
+
+impl<S: Store> Store for Checked<'_, S> {
+    async fn get<M: BridgeModel>(&self, pk: M::Pk) -> Result<Option<M>, StoreError> {
+        self.cancel.check()?;
+        self.inner.get(pk).await
+    }
+    async fn list<M: BridgeModel>(&self, query: Query<M>) -> Result<Vec<M>, StoreError> {
+        self.cancel.check()?;
+        self.inner.list(query).await
+    }
+    async fn count<M: BridgeModel>(&self, query: Query<M>) -> Result<u64, StoreError> {
+        self.cancel.check()?;
+        self.inner.count(query).await
+    }
+    async fn insert<M: BridgeModel>(&self, new: M::New) -> Result<M, StoreError> {
+        self.cancel.check()?;
+        self.inner.insert(new).await
+    }
+    async fn update<M: BridgeModel>(
+        &self,
+        pk: M::Pk,
+        changes: M::Changes,
+    ) -> Result<M, StoreError> {
+        self.cancel.check()?;
+        self.inner.update(pk, changes).await
+    }
+    async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
+        self.cancel.check()?;
+        self.inner.save(row).await
+    }
+    async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<Deleted, StoreError> {
+        self.cancel.check()?;
+        self.inner.delete::<M>(pk).await
+    }
+    async fn expression_values<M: BridgeModel>(
+        &self,
+        name: &str,
+        pks: Vec<M::Pk>,
+    ) -> Result<Vec<(M::Pk, Value)>, StoreError> {
+        self.cancel.check()?;
+        self.inner.expression_values::<M>(name, pks).await
+    }
+    async fn update_where<M: BridgeModel>(
+        &self,
+        query: Query<M>,
+        changes: M::Changes,
+    ) -> Result<u64, StoreError> {
+        self.cancel.check()?;
+        self.inner.update_where(query, changes).await
+    }
+    async fn delete_where<M: BridgeModel>(&self, query: Query<M>) -> Result<Deleted, StoreError> {
+        self.cancel.check()?;
+        self.inner.delete_where(query).await
+    }
+    async fn atomic<U: AtomicUnit>(&self, unit: U) -> Result<U::Output, StoreError> {
+        self.cancel.check()?;
+        self.inner
+            .atomic(CheckedUnit {
+                unit,
+                cancel: self.cancel,
+            })
+            .await
     }
 }
 
 enum Event {
-    Answer(String),
+    Send,
     Message(Result<Option<String>, TransportError>),
 }
 
@@ -238,32 +469,6 @@ fn response(id: u64, result: Result<Answer, StoreError>) -> String {
             result: Err(WireError::Backend { request: id }),
         }),
     }
-}
-
-async fn close<T: Transport>(transport: &mut T, reason: String) -> Result<(), ServeError> {
-    let _ = transport
-        .send(json(&Closing {
-            closing: reason.clone(),
-        }))
-        .await;
-    Err(ServeError::Protocol(reason))
-}
-
-async fn too_large<T: Transport>(
-    transport: &mut T,
-    bytes: usize,
-    limits: Limits,
-) -> Result<(), ServeError> {
-    let error = ServeError::MessageTooLarge {
-        bytes,
-        limit: limits.message_bytes,
-    };
-    let _ = transport
-        .send(json(&Closing {
-            closing: error.to_string(),
-        }))
-        .await;
-    Err(error)
 }
 
 async fn yield_now() {
@@ -398,18 +603,33 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
             }
             ReadAnswer::Count => Ok(Answer::Count(store.count(typed::<M>(query)?).await?)),
         },
-        Planned::Insert { new, after, .. } => {
+        Planned::Insert {
+            new,
+            after,
+            read: shows,
+            ..
+        } => {
             let new = write_part::<M, M::New>("New", new)?;
-            let stored = store.atomic(InsertUnit::<M> { new, after }).await?;
-            Ok(Answer::Row(Some(row_of(&stored)?)))
+            let unit = Shown {
+                unit: InsertUnit::<M> { new, after },
+                shows,
+            };
+            answered(store.atomic(unit).await?)
         }
         Planned::Update {
-            pk, changes, rule, ..
+            pk,
+            changes,
+            rule,
+            read: shows,
+            ..
         } => {
             let pk = read::<M, M::Pk>("the key", pk)?;
             let changes = write_part::<M, M::Changes>("Changes", changes)?;
-            let stored = store.atomic(UpdateUnit::<M> { pk, changes, rule }).await?;
-            Ok(Answer::Row(Some(row_of(&stored)?)))
+            let unit = Shown {
+                unit: UpdateUnit::<M> { pk, changes, rule },
+                shows,
+            };
+            answered(store.atomic(unit).await?)
         }
         Planned::Save {
             row,
@@ -417,6 +637,7 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
             insert,
             readonly,
             on_insert,
+            read: shows,
             ..
         } => {
             let typed_row = write_part::<M, M>("the row", row.clone())?;
@@ -429,8 +650,7 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
                 on_insert,
                 marker: std::marker::PhantomData,
             };
-            let stored = store.atomic(unit).await?;
-            Ok(Answer::Row(Some(row_of(&stored)?)))
+            answered(store.atomic(Shown { unit, shows }).await?)
         }
         Planned::Delete {
             pk, rule, cascade, ..
@@ -449,6 +669,7 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
             changes,
             rule,
             max,
+            read: shows,
             ..
         } => {
             if query.is_sliced() {
@@ -461,6 +682,7 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
                 changes,
                 rule,
                 max,
+                shows,
             };
             Ok(Answer::Count(store.atomic(unit).await?))
         }
@@ -495,6 +717,32 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
             ))
         }
     }
+}
+
+/// A write's unit, then, in the same unit (so before it commits, on the very row it wrote): whether
+/// the caller may read the row. Only then is the row answered; otherwise `Row(None)`, "written,
+/// but not a row this caller may read" (`RemoteStore` gives `NotCached`). A write rule wider than
+/// the read rule must not read past it.
+struct Shown<U> {
+    unit: U,
+    shows: Option<Cond>,
+}
+
+impl<M: BridgeModel, U: AtomicUnit<Output = M>> AtomicUnit for Shown<U> {
+    type Output = Option<M>;
+
+    async fn run<S: Store>(self, store: &S) -> Result<Option<M>, StoreError> {
+        let stored = self.unit.run(store).await?;
+        let visible = match &self.shows {
+            Some(rule) => holds::<M, S>(store, &stored.pk(), rule).await?,
+            None => false,
+        };
+        Ok(visible.then_some(stored))
+    }
+}
+
+fn answered<M: BridgeModel>(row: Option<M>) -> Result<Answer, StoreError> {
+    Ok(Answer::Row(row.as_ref().map(row_of).transpose()?))
 }
 
 struct InsertUnit<M: BridgeModel> {
@@ -628,21 +876,26 @@ impl<M: BridgeModel, D: Dispatch> AtomicUnit for DeleteUnit<'_, M, D> {
             return Ok(Deleted::default());
         }
         let key = key_of::<M>(&self.pk)?;
-        let set = within_cascade(store, self.models, &self.cascade, M::LABEL, vec![key]).await?;
-        let deleted = store.delete::<M>(self.pk).await?;
-        still_within(store, self.models, M::LABEL, set).await?;
-        Ok(readable(deleted, &self.cascade))
+        let walk = within_cascade(
+            store,
+            self.models,
+            &self.cascade,
+            M::LABEL,
+            vec![key.clone()],
+        )
+        .await?;
+        let answer = shown(
+            store,
+            self.models,
+            &self.cascade,
+            M::LABEL,
+            walk.deleted(M::LABEL, M::PK, vec![key]),
+        )
+        .await?;
+        store.delete::<M>(self.pk).await?;
+        still_within(store, self.models, M::LABEL, walk.set).await?;
+        Ok(answer)
     }
-}
-
-/// What a delete removed, counting only the models the caller may read.
-fn readable(deleted: Deleted, cascade: &Cascade) -> Deleted {
-    Deleted::from_counts(
-        deleted
-            .by_model
-            .into_iter()
-            .filter(|(label, _)| cascade.readable(label)),
-    )
 }
 
 /// Checks, before a delete of the rows `keys` of `root`, every row its `on_delete` rules reach,
@@ -659,7 +912,7 @@ async fn within_cascade<S: Store, D: Dispatch>(
     cascade: &Cascade,
     root: &'static str,
     keys: Vec<Value>,
-) -> Result<Vec<SetRows>, StoreError> {
+) -> Result<Walk, StoreError> {
     use crate::model::{OnDelete, RelationKind};
 
     let refused = || not_allowed(root);
@@ -673,6 +926,7 @@ async fn within_cascade<S: Store, D: Dispatch>(
         .map(|t| t.label)
         .collect();
     let mut set_rows = Vec::new();
+    let mut deleted = Vec::new();
     let mut seen: std::collections::HashSet<(&'static str, String)> = Default::default();
     let mut reached = 0usize;
     let mut work = vec![(root, keys)];
@@ -726,6 +980,12 @@ async fn within_cascade<S: Store, D: Dispatch>(
                 let rule = if deletes {
                     if links.contains(meta.label) && !cascade.named(meta.label) {
                         // the link rows of a many-to-many follow the rows they link
+                        deleted.push(SetRows {
+                            label: meta.label,
+                            pk: meta.pk,
+                            keys: found.clone(),
+                            rule: Cond::All,
+                        });
                         work.push((meta.label, found));
                         continue;
                     }
@@ -759,6 +1019,12 @@ async fn within_cascade<S: Store, D: Dispatch>(
                     return Err(refused());
                 }
                 if deletes {
+                    deleted.push(SetRows {
+                        label: meta.label,
+                        pk: meta.pk,
+                        keys: found.clone(),
+                        rule: rule.clone(),
+                    });
                     work.push((meta.label, found));
                 } else {
                     set_rows.push(SetRows {
@@ -771,7 +1037,62 @@ async fn within_cascade<S: Store, D: Dispatch>(
             }
         }
     }
-    Ok(set_rows)
+    Ok(Walk {
+        set: set_rows,
+        deleted,
+    })
+}
+
+/// What a delete reaches: the rows it sets to NULL or a default, the rows it deletes through
+/// CASCADE.
+struct Walk {
+    set: Vec<SetRows>,
+    deleted: Vec<SetRows>,
+}
+
+/// What a delete removes, as its answer counts it: per model, only the rows the caller may read
+/// (counted before the delete). A delete whose rows the caller may not read says nothing of them.
+async fn shown<S: Store, D: Dispatch>(
+    store: &S,
+    models: &D,
+    cascade: &Cascade,
+    root: &'static str,
+    rows: Vec<(&'static str, &'static str, Vec<Value>)>,
+) -> Result<Deleted, StoreError> {
+    let mut counts = Vec::new();
+    for (label, pk, keys) in rows {
+        let Some(read) = cascade.read(label) else {
+            continue;
+        };
+        if keys.is_empty() {
+            continue;
+        }
+        let these = Cond::Lookup {
+            field: pk.to_owned(),
+            op: Lookup::In,
+            value: Value::Array(keys),
+        };
+        let filter = Cond::And(vec![read.clone(), these]);
+        let n = visited(models, label, Count { store, filter })
+            .ok_or_else(|| not_allowed(root))?
+            .await?;
+        counts.push((label.to_owned(), n));
+    }
+    Ok(Deleted::from_counts(counts))
+}
+
+impl Walk {
+    /// The rows deleted, `root`'s first.
+    fn deleted(
+        &self,
+        root: &'static str,
+        pk: &'static str,
+        keys: Vec<Value>,
+    ) -> Vec<(&'static str, &'static str, Vec<Value>)> {
+        let mut all = vec![(root, pk, keys)];
+        all.extend(self.deleted.iter().map(|d| (d.label, d.pk, d.keys.clone())));
+        all
+    }
 }
 
 /// Rows a delete sets to NULL or to a default, and the update rule they must still satisfy.
@@ -875,6 +1196,7 @@ struct UpdateWhereUnit<M: BridgeModel> {
     changes: M::Changes,
     rule: Cond,
     max: u64,
+    shows: Option<Cond>,
 }
 
 impl<M: BridgeModel> AtomicUnit for UpdateWhereUnit<M> {
@@ -905,12 +1227,20 @@ impl<M: BridgeModel> AtomicUnit for UpdateWhereUnit<M> {
         let changed = store.update_where(these, self.changes).await?;
         // every row changed still within the narrowing
         let kept = store
-            .count(within::<M>(keys_in::<M>(keys), &self.rule)?)
+            .count(within::<M>(keys_in::<M>(keys.clone()), &self.rule)?)
             .await?;
         if kept != n {
             return Err(not_allowed(M::LABEL));
         }
-        Ok(changed)
+        // the answer counts the rows changed that the caller may read (none when the changes
+        // changed nothing, as Django's `update()` answers 0)
+        if changed == 0 {
+            return Ok(0);
+        }
+        match &self.shows {
+            Some(read) => store.count(within::<M>(keys_in::<M>(keys), read)?).await,
+            None => Ok(0),
+        }
     }
 }
 
@@ -938,14 +1268,27 @@ impl<M: BridgeModel, D: Dispatch> AtomicUnit for DeleteWhereUnit<'_, M, D> {
                 .iter()
                 .map(|r| key_of::<M>(&r.pk()))
                 .collect::<Result<Vec<_>, _>>()?;
-            let set = within_cascade(store, self.models, &self.cascade, M::LABEL, keys).await?;
-            let deleted = store.delete_where(self.query).await?;
-            still_within(store, self.models, M::LABEL, set).await?;
-            return Ok(readable(deleted, &self.cascade));
+            let walk =
+                within_cascade(store, self.models, &self.cascade, M::LABEL, keys.clone()).await?;
+            let answer = shown(
+                store,
+                self.models,
+                &self.cascade,
+                M::LABEL,
+                walk.deleted(M::LABEL, M::PK, keys.clone()),
+            )
+            .await?;
+            // the rows listed, not the query once more: a row added since is not deleted unchecked
+            let these = typed::<M>(RawQuery {
+                filter: Some(keys_in::<M>(keys)),
+                default_ordering: false,
+                ..RawQuery::default()
+            })?;
+            store.delete_where(these).await?;
+            still_within(store, self.models, M::LABEL, walk.set).await?;
+            return Ok(answer);
         }
-        // a sliced query: the store refuses it, with Django's message
-        let deleted = store.delete_where(self.query).await?;
-        Ok(readable(deleted, &self.cascade))
+        Err(QueryError::Sliced(crate::store::DELETE_SLICED).into())
     }
 }
 

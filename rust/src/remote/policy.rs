@@ -142,6 +142,8 @@ pub enum Planned {
         new: Value,
         /// The insert rule's condition.
         after: Cond,
+        /// The read rule's condition: the row written is answered only within it.
+        read: Option<Cond>,
     },
     /// An update of the row `pk`; it must satisfy `rule` before (else it is answered as missing)
     /// and after.
@@ -154,6 +156,8 @@ pub enum Planned {
         changes: Value,
         /// The update rule's condition.
         rule: Cond,
+        /// The read rule's condition: the row written is answered only within it.
+        read: Option<Cond>,
     },
     /// A save: an update of a row within `update` (its read-only fields unchanged), else an insert
     /// (if allowed) satisfying `insert`.
@@ -170,6 +174,8 @@ pub enum Planned {
         readonly: Vec<&'static str>,
         /// The server's values of the fields set on insert (for the insert).
         on_insert: Vec<(&'static str, Value)>,
+        /// The read rule's condition: the row written is answered only within it.
+        read: Option<Cond>,
     },
     /// A delete of the row `pk`, if it satisfies `rule` (else answered as missing: nothing deleted),
     /// and what it cascades into within `cascade`.
@@ -196,6 +202,8 @@ pub enum Planned {
         rule: Cond,
         /// [`Policy::max_rows`].
         max: u64,
+        /// The read rule's condition: the rows counted in the answer.
+        read: Option<Cond>,
     },
     /// `delete_where` on `query`, narrowed by the delete rule, and what it cascades into within
     /// `cascade`.
@@ -234,7 +242,7 @@ struct CascadeRules {
     delete: Option<Cond>,
     update: Option<Cond>,
     fixed: Vec<&'static str>,
-    read: bool,
+    read: Option<Cond>,
 }
 
 impl Cascade {
@@ -262,7 +270,12 @@ impl Cascade {
 
     /// Whether the caller may read `label`.
     pub fn readable(&self, label: &str) -> bool {
-        self.models.get(label).is_some_and(|r| r.read)
+        self.read(label).is_some()
+    }
+
+    /// The caller's read rule on `label`: a delete's answer counts only the rows within it.
+    pub fn read(&self, label: &str) -> Option<&Cond> {
+        self.models.get(label).and_then(|r| r.read.as_ref())
     }
 }
 
@@ -321,7 +334,9 @@ impl<C> Policy<C> {
     }
 
     /// Reads of `M`: `None` refuses them to this caller; `Some(q)` narrows every read by `q`
-    /// ([`Q::all`] for every row).
+    /// ([`Q::all`] for every row). A narrowing that crosses a relation (`FAMILY.via(...)`) narrows
+    /// the reads of `M` itself, but a condition of a request across a relation into `M` is then
+    /// refused: a condition crosses one relation only, so `M`'s narrowing cannot go inside it.
     pub fn read<M: BridgeModel, D>(
         mut self,
         rule: impl Fn(&C) -> Option<Q<M, D>> + MaybeSend + MaybeSync + 'static,
@@ -330,7 +345,8 @@ impl<C> Policy<C> {
         self
     }
 
-    /// Inserts of `M`: the stored row must satisfy the condition.
+    /// Inserts of `M`: the stored row must satisfy the condition. The answer shows the row only
+    /// within the read rule (otherwise: written, no row; `RemoteStore` gives `NotCached`).
     pub fn insert<M: BridgeModel, D>(
         mut self,
         rule: impl Fn(&C) -> Option<Q<M, D>> + MaybeSend + MaybeSync + 'static,
@@ -340,7 +356,9 @@ impl<C> Policy<C> {
     }
 
     /// Updates of `M` (`update`, `save` of a stored row, `update_where`): the row must satisfy the
-    /// condition before and after.
+    /// condition before and after. A rule wider than the read rule may write rows the caller may
+    /// not read: the answer then shows no row (an `update_where` counts only the rows it may
+    /// read).
     pub fn update<M: BridgeModel, D>(
         mut self,
         rule: impl Fn(&C) -> Option<Q<M, D>> + MaybeSend + MaybeSync + 'static,
@@ -441,7 +459,8 @@ impl<C> Policy<C> {
     }
 
     /// The most rows a `list` answers (default [`MAX_ROWS`]): a query with more is refused,
-    /// `"more than <n> rows: slice the query"`, never cut.
+    /// `"more than <n> rows: slice the query"`, never cut. It caps one answer, not what a caller
+    /// may read: the next slices answer the next rows.
     pub fn max_rows(mut self, n: u64) -> Policy<C> {
         self.max_rows = n;
         self
@@ -469,12 +488,17 @@ impl<C> Policy<C> {
                     delete: rule(&rules.delete),
                     update: rule(&rules.update),
                     fixed,
-                    read: rule(&rules.read).is_some(),
+                    read: rule(&rules.read),
                 };
                 (*label, found)
             })
             .collect();
         Cascade { models }
+    }
+
+    /// The read rule's condition for this caller, if any: what a write's answer may show.
+    fn readable(&self, rules: &Rules<C>, ctx: &C) -> Option<Cond> {
+        rules.read.as_ref().and_then(|r| r(ctx))
     }
 
     fn model(&self, label: &str) -> Result<&Rules<C>, StoreError> {
@@ -669,6 +693,7 @@ impl<C> Policy<C> {
                     model,
                     new: Value::Object(new),
                     after,
+                    read: self.readable(rules, ctx),
                 }
             }
             Op::Update { pk, changes, .. } => {
@@ -679,6 +704,7 @@ impl<C> Policy<C> {
                     pk,
                     changes: Value::Object(changes),
                     rule,
+                    read: self.readable(rules, ctx),
                 }
             }
             Op::Save { row, .. } => {
@@ -705,6 +731,7 @@ impl<C> Policy<C> {
                     insert,
                     readonly,
                     on_insert: self.on_insert(rules, ctx)?,
+                    read: self.readable(rules, ctx),
                 }
             }
             Op::Delete { pk, .. } => Planned::Delete {
@@ -722,6 +749,7 @@ impl<C> Policy<C> {
                     changes: Value::Object(changes),
                     rule,
                     max: self.max_rows,
+                    read: self.readable(rules, ctx),
                 }
             }
             Op::DeleteWhere { query, .. } => {

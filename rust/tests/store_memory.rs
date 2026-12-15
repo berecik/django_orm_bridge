@@ -238,7 +238,7 @@ async fn expression_members_answer_from_what_was_loaded() {
         s.list(busy).await.unwrap_err(),
         StoreError::NotCached {
             model: "library.Author".into(),
-            what: "the member book_count of the row 3".into()
+            what: "the member book_count of a row it does not hold".into()
         }
     );
     s.load_expression_values::<Author>("book_count", [(3, json!(0))])
@@ -327,6 +327,8 @@ async fn delete_follows_on_delete() {
             .contains("restricted foreign keys: 'library.Note.author'"),
         "{restricted}"
     );
+    // the relation, never the key of the row that restricts (a server's caller may not read it)
+    assert!(!restricted.to_string().contains("row 2"), "{restricted}");
     // but allowed when the same delete removes the note through its book
     s.load_json(
         "library.Note",

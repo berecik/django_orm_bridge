@@ -84,6 +84,19 @@ features that are off by default.
   authenticated on the WebSocket upgrade) and `client` (a `RemoteStore` running the same calls,
   then writes inside and outside the policy), run by the test suite.
 
+### Hardened (review of `serve`)
+- `serve` keeps driving the requests in flight while an answer waits for the peer, reads no more
+  at `Limits::in_flight` (requests running plus answers not taken), and closes a peer that takes
+  no answer within `Limits::send_timeout` (30 s); when a connection ends, its requests still
+  running are cancelled at their next store call and their units rolled back: no transaction
+  stays open because of a peer.
+- A write's answer shows the row only within the caller's read rule, checked in the write's own
+  unit (`{"row":null}` otherwise; `RemoteStore` gives `NotCached`); `update_where` and deletes
+  count only rows the caller may read. `delete_where` deletes the keys it checked.
+- `MemoryStore::atomic` journals its writes (undone on failure, panic or drop); every write takes
+  the units' gate; a nested unit is a savepoint, as on `SeaOrmStore`. Its RESTRICT refusal names
+  no row key.
+
 ### Documented
 - [docs/remote.md](docs/remote.md): the protocol with every message's JSON (checked against the
   code by `rust/tests/remote_docs.rs`), the policy with a worked example, writes and deletes, the
