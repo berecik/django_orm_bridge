@@ -628,7 +628,10 @@ def write_structs(entity) -> list[str]:
         skip = types.SECRET_ABSENT if secret else "Option::is_none"
         absent = ["default", f"skip_serializing_if = {_string(skip)}"]
         if _new_required(entity, f):
-            new.append(_serde_line(types.serde_attrs({**fd, "null": False}, rust)) + f"    pub {rust}: {inner},")
+            # a required secret has no default: a JSON form without it does not read as a `New`
+            # (an empty value would be inserted otherwise)
+            attrs = [a for a in types.serde_attrs({**fd, "null": False}, rust) if not (secret and a == "default")]
+            new.append(_serde_line(attrs) + f"    pub {rust}: {inner},")
         else:
             new.append(_serde_line(absent + optional) + f"    pub {rust}: Option<{inner}>,")
         if f["name"] == entity.desc["pk"]:

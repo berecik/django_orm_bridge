@@ -65,6 +65,18 @@ fn a_json_form_without_the_secret_reads_as_not_read() {
 }
 
 #[test]
+fn a_new_row_without_its_secret_does_not_read() {
+    // never an invented empty value: a New whose JSON form left the secret out is refused
+    let mut row = user_json(0, "ada", None);
+    row.as_object_mut().unwrap().remove("id");
+    let error = serde_json::from_value::<user::New>(row).unwrap_err().to_string();
+    assert!(error.contains("missing field `password`"), "{error}");
+    // nor does a New written out (its secret withheld) and read back
+    let written = serde_json::to_string(&new_user("ada", HASH)).unwrap();
+    assert!(serde_json::from_str::<user::New>(&written).is_err());
+}
+
+#[test]
 fn the_metadata_and_the_handle_say_secret() {
     let meta = user::Model::field_meta("password").unwrap();
     assert!(meta.secret && !meta.nullable);   // the column is NOT NULL; Rust's None is "not read"

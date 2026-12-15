@@ -125,7 +125,8 @@ def test_new_and_changes_leave_a_secret_out_of_their_json_form(desc):
     text = _model_file(render(desc), "shapes/account")
     new = text.split("pub struct New {", 1)[1].split("}", 1)[0]
     changes = text.split("pub struct Changes {", 1)[1].split("}", 1)[0]
-    assert '#[serde(skip_serializing_if = "django_orm_bridge::__private::secret_hidden", default)]\n' \
+    # required in New: a JSON form without it does not read (no invented empty value; review I2)
+    assert '#[serde(skip_serializing_if = "django_orm_bridge::__private::secret_hidden")]\n' \
            "    pub password: String," in new
     assert '#[serde(default, skip_serializing_if = "django_orm_bridge::__private::secret_absent")]\n' \
            "    pub password: Option<String>," in changes
