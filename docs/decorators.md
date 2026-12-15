@@ -148,7 +148,10 @@ somewhere; conditions that cannot repeat a row need none: `rel__isnull=True` and
 (`exclude(...)`, `~Q(...)`), which Django writes as a subquery. Whether a queryset can repeat rows
 belongs to the value: it is carried through locals, through both branches of a conditional
 (`a if c else b` repeats when either does) and through a member that returns a queryset, and is
-checked wherever the rows are read or returned. The rule is strict: `exists()`, `first()` and
+checked wherever the rows are read or returned. So are the other facts the translator keeps of a
+queryset, each with its rule over the branches: `distinct()` taken (on every branch, for the
+row-once rule; on some branch, for `values_list`), a many-to-many manager's join, an order, a
+slice, and a bare manager. The rule is strict: `exists()`, `first()` and
 `last()`, whose answer a repeated row cannot change, need `.distinct()` too. `values_list(f,
 flat=True)` of a `distinct()` queryset is refused: Django removes duplicate **values** there
 (`SELECT DISTINCT` on the column), the stores give one value per row.
@@ -156,7 +159,9 @@ flat=True)` of a `distinct()` queryset is refused: Django removes duplicate **va
 **Orders and slices.** A slice needs an order: Django gives the rows of an unordered queryset in
 the database's order, the stores by key, so `qs[a:b]` is accepted only after `order_by(...)` or on a
 model with `Meta.ordering` (`a slice of a queryset without an order: add order_by(...) before
-slicing`). What Django refuses after a slice is refused with Django's message (`filter`, `exclude`,
+slicing`), and so are `list(qs)` and `values_list(...)`, whose results are sequences
+(`list(...) of a queryset without an order: add order_by(...) before it`). A member may return an
+unordered queryset: the proof compares it as a set of keys. What Django refuses after a slice is refused with Django's message (`filter`, `exclude`,
 `get(...)`, `order_by`, `reverse`, `last`, `distinct`). `first()` and `last()` of an unordered
 queryset order by the key, as Django does. The stores add the key as the last ordering key, Django
 does not: order totally (end with a unique key, `order_by("price", "id")`) wherever ties can occur.
@@ -165,11 +170,16 @@ does not: order totally (end with a unique key, `order_by("price", "id")`) where
 `self.<reverse or many-to-many relation>` reads the target's default manager in Django, a related
 row its base manager; a relation to a model whose manager is a custom one (one that leaves rows
 out) is refused, as `Model.objects` with a custom manager is (`self.<relation> reads <app.Model>
-through its default manager <Manager>, a custom manager whose rows Rust does not know: use
-<Model>.shared.filter(...)`). `<Model>.shared` is always every row.
+through its default manager <Manager>, a custom manager whose rows Rust does not know
+(<Class>.<method>): use <Model>.shared.filter(...)`). A manager is plain when neither its class nor
+the QuerySet class it builds (`from_queryset`, `as_manager`) overrides `get_queryset` or a method
+of the shared interface (`all`, `filter`, `count`...); a method of its own that changes nothing
+the interface reads is fine. `<Model>.shared` is always every row.
 
-**Values.** `filter(shop=self)` compares with the row's key, as Django does; `rel__pk` names the
-related model's key. A local named as Rust reserves (`Ok`, `Some`, `Err`, `super`, `crate`, `Self`,
+**Values.** `filter(shop=self)` and `shop__in=[self]` compare with the row's key, as Django does,
+where the relation leads to the member's model (or a parent of it); elsewhere (`title=self`,
+`pk=self`, `shop__pk=self`, a relation to another model) it is refused as Django refuses it
+(`<key>=self: self is a <app.Model>, and <key> is ...`). `rel__pk` names the related model's key. A local named as Rust reserves (`Ok`, `Some`, `Err`, `super`, `crate`, `Self`,
 `store`, `key`) gets `_` appended in Rust; a local read once as the result is inlined.
 
 **How it is printed.** How a member uses the store is in its description (`"database"`): `none`
@@ -224,7 +234,8 @@ The refusals of this part, each prefixed with `<file>:<line>: `:
   @expression member, read again each time: assign it to a local and narrow the local`
 - a write as a statement (`self.save()`) is refused as the entry it is, as in an expression
 - `self.<relation> is a manager: use self.<relation>.all()`; `<Model>.objects is a custom manager,
-  whose rows Rust does not know: use <Model>.shared`
+  whose rows Rust does not know (<Class>.<method>): use <Model>.shared`; `list(self.<relation>)`,
+  `list(<Model>.objects)` and a slice of a manager: `... is a manager: use ....all()`
 - `QuerySet.__bool__ is not in the shared interface: use exists()`; `QuerySet[<index>] is not in
   the shared interface: use [a:b] or first()`; `QuerySet[a:b:step] is not in the shared interface:
   use [a:b]`; `only values_list(field, flat=True) is in the shared interface`

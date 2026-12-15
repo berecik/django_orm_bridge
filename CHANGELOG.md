@@ -77,7 +77,9 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
   a many-to-many manager's join, has an order or a slice is carried through locals, conditionals
   and member calls; `values_list` of a `distinct()` queryset, a slice without an order, what Django
   refuses after a slice, and a relation whose target's default manager is a custom one are
-  refused; `list(qs)` is translated (`to_vec`); `rel__pk`, `rel=self` and writes as statements are
+  refused; `list(qs)` is translated (`to_vec`), on an ordered queryset, as `values_list`; a manager
+  is plain only when it overrides no method of the interface (nor its QuerySet class); a row is a
+  value only for a relation to its model; `rel__pk`, `rel=self` and writes as statements are
   carried or named; locals named `Ok`, `Some`, `super`... are renamed, a returned local inlined.
 - `shared_view` answers as the plain instance (a many-to-many manager's join reused as in Django);
   `orm_bridge parity` runs members on the plain instance.
