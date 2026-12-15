@@ -1444,6 +1444,25 @@ text follow the store's collation (the database's, or code point order in memory
 differ**. A store calls `query.check()` before it runs a typed query: a value no builder should
 give (a non-finite float, a point in another SRID, a NUL character in text) is refused there.
 
+## A secret field in a query
+
+A store still filters by a secret field ([types-and-settings.md](types-and-settings.md#secret-fields)):
+a token is looked up by its hash, `Token::objects(&store).get(token::fields::HASH.exact(hash))`. The
+handle of a secret field builds a `Cond::Secret`, so the value stays in the process:
+
+- `Debug` of the condition, the `Q`, the `Query`, the `RawQuery` and the `QuerySet` prints
+  `<secret>` for it, at every level (inside a `via` too), and an error of such a query (a value
+  that does not fit, a store's refusal) names the field and never the value;
+- it has no JSON form: serialising the query fails, and `Query::canonical()` is
+  `QueryError::Secret` (it is no cache key);
+- a query read from JSON never names a secret field: `RawQuery::validate` (and deserialising a
+  `Query<M>`) refuses a lookup on one, across a relation too, and a `"secret"` key is no part of
+  the JSON form.
+
+The line is drawn at the typed query: only the handles build a condition on a secret field, and a
+store checks such a query with `Query::check`, which accepts them, while everything that reads a
+query from data goes through `validate`, which does not.
+
 ## Limits
 
 The same for every store (`QueryError::TooLarge`): at most 1 000 condition nodes
@@ -1969,6 +1988,8 @@ list of field names (a string would be read letter by letter).
 
 What a secret field is:
 
+- **In a query**: the stores filter by it, and the query keeps the value in the process (`Debug`
+  prints `<secret>`, no JSON or canonical form, never read from JSON): [queries.md](queries.md#a-secret-field-in-a-query).
 - **In the description**: `"secret": true` on the field (a description without the key: not
   secret). `explain` prints `(text, secret)`.
 - **In Rust** a secret is `Option<T>` (`user.password: Option<String>`; the column stays NOT

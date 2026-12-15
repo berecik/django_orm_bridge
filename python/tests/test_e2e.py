@@ -111,7 +111,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert result.returncode == 0, result.stdout
     assert "warning" not in result.stdout, result.stdout
     ran = ran_tests(result.stdout)
-    assert ran == {"serde": 1, "smoke": 0, "parity": 0, "interface": 7, "queries": 1, "manager": 2, "secrets": 4,
+    assert ran == {"serde": 1, "smoke": 0, "parity": 0, "interface": 7, "queries": 1, "manager": 2, "secrets": 6,
                    **{name: 0 for name in E2E_SEAORM}}, ran
     found = re.search(r"queries: (\d+) queries answered as Django", result.stdout)
     n_queries = len(json.loads(queries.read_text(encoding="utf-8")))

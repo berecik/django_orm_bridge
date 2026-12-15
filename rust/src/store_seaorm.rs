@@ -725,6 +725,14 @@ impl Writer {
             Cond::Not(inner) => {
                 Expr::cust_with_exprs("(NOT ($1))", [self.cond(scope, inner, !negated)?])
             }
+            // a lookup on a secret field: its error names the field, never the value
+            Cond::Secret(inner) => self.cond(scope, inner, negated).map_err(|_| {
+                bad(format!(
+                    "{}.{}: the value of a condition on a secret field does not fit it",
+                    scope.label,
+                    crate::query::secret_field_of(inner)
+                ))
+            })?,
         })
     }
 

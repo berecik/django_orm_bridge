@@ -772,6 +772,14 @@ impl Ctx<'_> {
                 result
             }
             Cond::Not(inner) => self.matches(state, steps, row, inner)?.map(|b| !b),
+            // a lookup on a secret field: its error names the field, never the value
+            Cond::Secret(inner) => self.matches(state, steps, row, inner).map_err(|_| {
+                refused(format!(
+                    "{}.{}: the value of a condition on a secret field does not fit it",
+                    self.label,
+                    crate::query::secret_field_of(inner)
+                ))
+            })?,
         })
     }
 

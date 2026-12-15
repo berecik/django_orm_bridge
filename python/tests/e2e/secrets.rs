@@ -65,6 +65,25 @@ fn a_json_form_without_the_secret_reads_as_not_read() {
 }
 
 #[test]
+fn a_query_on_the_secret_shows_it_nowhere() {
+    // the token looked up by its hash: Debug of the condition and the query, at every level
+    let q = user::fields::PASSWORD.exact(HASH);
+    let query = django_orm_bridge::Query::<user::Model>::all().filter(q.clone()).unwrap();
+    let debug = format!("{q:?} {q:#?} {query:?} {query:#?}");
+    nowhere(&debug);
+    assert!(debug.contains("<secret>"), "{debug}");
+    // no JSON form, no canonical form (no cache key); a query read from JSON cannot name it
+    for error in [serde_json::to_string(&query).unwrap_err().to_string(), query.clone().canonical().unwrap_err().to_string()] {
+        nowhere(&error);
+        assert!(error.contains("password") && error.contains("secret"), "{error}");
+    }
+    let wire = serde_json::json!({"filter": {"lookup": {"field": "password", "op": "exact", "value": HASH}}});
+    let error = serde_json::from_value::<django_orm_bridge::Query<user::Model>>(wire).unwrap_err().to_string();
+    nowhere(&error);
+    query.check().unwrap();   // what a store runs in this process
+}
+
+#[test]
 fn a_new_row_without_its_secret_does_not_read() {
     // never an invented empty value: a New whose JSON form left the secret out is refused
     let mut row = user_json(0, "ada", None);

@@ -116,6 +116,8 @@ list of field names (a string would be read letter by letter).
 
 What a secret field is:
 
+- **In a query**: the stores filter by it, and the query keeps the value in the process (`Debug`
+  prints `<secret>`, no JSON or canonical form, never read from JSON): [queries.md](queries.md#a-secret-field-in-a-query).
 - **In the description**: `"secret": true` on the field (a description without the key: not
   secret). `explain` prints `(text, secret)`.
 - **In Rust** a secret is `Option<T>` (`user.password: Option<String>`; the column stays NOT
