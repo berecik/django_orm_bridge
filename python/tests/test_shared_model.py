@@ -391,6 +391,36 @@ def test_every_rust_counterpart_exists_in_the_support_crate():
         assert name in items.get(owner, set()), f"{entry.kind} {entry.name}: no {entry.rust} in rust/src"
 
 
+# The counterparts whose name is not the Python name, each by meaning (review of Task 10, M13).
+RENAMED = {"__getitem__": "QuerySet::slice", "__iter__": "QuerySet::to_vec", "refresh_from_db": "Store::get",
+           "forward": "RelationKind::ForeignKey", "&": "Cond::And", "|": "Cond::Or", "~": "Cond::Not",
+           "@expression": "Cond::Member", "across": "Cond::Via", "Distance": "Order::Distance",
+           "reverse": "QuerySet::reverse"}
+
+
+def _camel(name: str) -> str:
+    return "".join(part.capitalize() for part in name.split("_"))
+
+
+def test_every_rust_counterpart_means_its_entry():
+    # the names must agree by rule, not only exist: `exists` on `QuerySet::one` would pass the
+    # existence test above; here it fails
+    for entry in interface.entries():
+        if entry.rust is None:
+            continue
+        if entry.name in RENAMED and not (entry.kind == "relation" and entry.name == "reverse"):
+            expected = RENAMED[entry.name]
+        elif entry.kind in ("lazy", "evaluating", "write"):
+            expected = f"QuerySet::{entry.name}"
+        elif entry.kind == "instance":
+            expected = f"Store::{entry.name}"
+        elif entry.kind in ("lookup", "geographic"):
+            expected = f"Op::{_camel(entry.name)}"
+        else:   # relations: the kind of RelationMeta
+            expected = f"RelationKind::{_camel(entry.name)}"
+        assert entry.rust == expected, f"{entry.kind} {entry.name}: {entry.rust}, by its meaning {expected}"
+
+
 def test_every_lookup_of_the_rust_crate_is_in_the_interface():
     ops = {e.rust for e in interface.entries() if e.rust and e.rust.startswith("Op::")}
     text = (REPO / "rust/src/query.rs").read_text(encoding="utf-8")
