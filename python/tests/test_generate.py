@@ -404,9 +404,23 @@ def test_shared_members(crate):
     assert '    fn lon(&self) -> f64 {\n        self.location().x().expect("point")\n    }\n' in src
     assert "    pub fn lon(&self) -> f64 {\n        <Self as ShopShared>::lon(self)\n    }\n" in src
     assert "    fn picture(&self) -> Option<String> {\n" in src
-    category = (crate / "src/generated/shop/category.rs").read_text()
-    assert "pub trait CategoryShared: CategoryLike {}\n" in category
-    assert "struct Generated" not in category
+    # a model without shared members: an empty trait, no `Generated`
+    user = (crate / "src/generated/auth/user.rs").read_text()
+    assert "pub trait UserShared: UserLike {}\n" in user
+    assert "struct Generated" not in user
+    # a member that uses the database (tests/test_translate_orm.py has the bodies): its future, and
+    # the `Generated` method that asks for the generated body
+    assert ("    fn product_total<S: django_orm_bridge::Store>(&self, store: &S) -> impl std::future::Future<"
+            "Output = Result<i64, django_orm_bridge::StoreError>> + django_orm_bridge::MaybeSend\n"
+            "    where\n        Self: django_orm_bridge::MaybeSync,\n    {\n        async move {\n") in src
+    assert ("    pub fn product_total<S: django_orm_bridge::Store>(&self, store: &S) -> impl std::future::Future<"
+            "Output = Result<i64, django_orm_bridge::StoreError>> + django_orm_bridge::MaybeSend\n"
+            "    where\n        T: django_orm_bridge::MaybeSync,\n    {\n"
+            "        <Self as ShopShared>::product_total(self, store)\n    }\n") in src
+    # the value of an @expression member, through the interface, from the store
+    assert ("    fn product_count<S: django_orm_bridge::Store>(&self, store: &S) -> impl std::future::Future<"
+            "Output = Result<i64, django_orm_bridge::StoreError>> + django_orm_bridge::MaybeSend {\n"
+            "        let key = self.id();\n") in src
 
 
 def test_expression_members(crate):
@@ -451,8 +465,8 @@ def test_a_native_expression_is_written_in_the_custom_file():
     src = render(native_expression()).always["src/generated/shop/shop.rs"]
     assert "PRODUCT_COUNT_SQL" not in src and "CHEAP_COUNT_SQL" in src
     trait = src.split("pub trait ShopShared")[1].split("\n}\n")[0]
-    assert trait.endswith("\n    fn score(&self) -> f64;\n\n"
-                          '    #[cfg(feature = "seaorm")]\n    fn product_count_expr() -> sea_orm::sea_query::SimpleExpr;')
+    assert "\n    fn score(&self) -> f64;\n\n" in trait
+    assert trait.endswith('\n\n    #[cfg(feature = "seaorm")]\n    fn product_count_expr() -> sea_orm::sea_query::SimpleExpr;')
     assert ("/// shop.Shop.product_count: written natively in the custom file.\n"
             '#[cfg(feature = "seaorm")]\n'
             "pub fn product_count_expr() -> sea_orm::sea_query::SimpleExpr {\n"

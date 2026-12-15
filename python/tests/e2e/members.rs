@@ -11,8 +11,9 @@
 #![cfg(feature = "seaorm")]
 
 use django_models::shop::product::ProductShared;
+use django_models::shop::shop::ShopShared;
 use django_models::shop::{product, shop};
-use django_orm_bridge::Geometry;
+use django_orm_bridge::{BridgeModel, Geometry, SeaOrmStore};
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::ExprTrait;
 use sea_orm::{ActiveValue::Set, Database, DatabaseConnection, QueryOrder, QuerySelect};
@@ -137,5 +138,25 @@ async fn custom_file_overrides_a_generated_member() -> TestResult {
     assert_eq!(product.tier(), "mine"); // the custom file's body
     assert_eq!(product::Generated(&product).tier(), "standard"); // the generated body is still there
     assert_eq!(product.label(), "Tea (2.5)"); // price_cents 250, the generated body
+    Ok(())
+}
+
+/// A member that uses the database gives a future that is `Send` with `SeaOrmStore`: a
+/// multi-threaded runtime spawns it (an async member, and one awaited then evaluated).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_future_is_spawned_on_a_multi_threaded_runtime() -> TestResult {
+    let db = connect().await?;
+    let s = new_shop(&db).await?;
+    new_product(&db, s, "Tea", 250).await?;
+    let tray = new_product(&db, s, "Tray", 900).await?;
+    let row = shop::Entity::find_by_id(s).one(&db).await?.expect("the shop");
+    let store = SeaOrmStore::new(db);
+    let spawned = tokio::spawn(async move {
+        let total = row.product_total(&store).await?;
+        let last = row.last_product(&store).await?;
+        let leaves = row.leaf_categories(&store).await?.count().await?;
+        Ok::<_, django_orm_bridge::StoreError>((total, last.map(|p| p.pk()), leaves))
+    });
+    assert_eq!(spawned.await??, (2, Some(tray.pk()), 0));
     Ok(())
 }

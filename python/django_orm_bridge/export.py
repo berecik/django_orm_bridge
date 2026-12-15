@@ -18,7 +18,7 @@ from django.db.models.fields import NOT_PROVIDED
 from .decorators import members_of
 from .fields import class_path
 from .models import is_shared_model
-from .translate import TranslationError, returns_of, translate
+from .translate import database, TranslationError, returns_of, translate
 
 # The version of the description's shape; a generator refuses a description of another one.
 # 2 (0.3): many-to-many entries name their through model's relations (`through_fields`).
@@ -556,6 +556,8 @@ def _member(model, member, connection) -> dict:
             found["tree"] = translate(member, model)
         except TranslationError as error:
             raise ExportError(str(error)) from error
+        # how it uses the store: "none" (pure), "queryset" (builds one), "async" (awaits it)
+        found["database"] = database(found["tree"])
     if member.kind == "expression":
         try:
             found["sql"] = _expression_sql(model, member, connection)

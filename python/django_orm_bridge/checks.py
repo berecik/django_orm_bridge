@@ -8,9 +8,12 @@ models, read from their source, without a database.
 - `orm_bridge.W001`: a generated `@shared` member that uses the database, on a model that is not a
   `SharedModel`.
 
-What a member reaches is read from its source by `database_use`: the relations it follows from
-`self`, the managers it names, the instance writes it calls. The translator of 0.4 (which carries
-ORM calls) will report what it reached itself; `reached_models` is the hook it replaces.
+E002 and W001 come from the translator (0.4): it follows every relation, manager, lookup across a
+relation and member read, and refuses the first one that reaches a model that is not a
+`SharedModel` (E002), or that uses the database on a model that is not one (W001). A member the
+translator refuses for another reason is E001 on a `SharedModel`; on another model W001 then falls
+back to reading the source (`database_use`), which sees relations followed from `self`, the
+managers named and the instance writes called.
 """
 
 import ast
@@ -101,14 +104,22 @@ def database_use(member, model) -> list[Use]:
     return sorted(found, key=lambda u: (u.line, u.what))
 
 
-def reached_models(member, model) -> list[Use]:
-    """The models a member reaches, for `orm_bridge.E002`. Today from its source (`database_use`);
-    the 0.4 translator, which follows relations and querysets, will give its own list here."""
-    return database_use(member, model)
-
-
 def _generated_shared(model):
     return [m for m in members_of(model) if m.kind == "shared" and m.rust == "generated"]
+
+
+def _e002(where: str, error: TranslationError, model) -> checks.CheckMessage:
+    return checks.Error(
+        f"{where} reaches {error.target}, which is not a SharedModel ({error.path}:{error.line}: {error.what})",
+        hint=f"make {error.target} a SharedModel (django_orm_bridge.models), or do not reach it from a shared member",
+        obj=model, id="orm_bridge.E002")
+
+
+def _w001(where: str, label: str, path: str, line: int, what: str, model) -> checks.CheckMessage:
+    return checks.Warning(
+        f"{where} uses the database ({path}:{line}: {what}) but {label} is not a SharedModel",
+        hint="adopt django_orm_bridge.models.SharedModel, whose `shared` interface is what Rust has too",
+        obj=model, id="orm_bridge.W001")
 
 
 def check_model(model) -> list[checks.CheckMessage]:
@@ -117,33 +128,25 @@ def check_model(model) -> list[checks.CheckMessage]:
     label = model._meta.label
     for member in _generated_shared(model):
         where = f"{label}.{member.name}"
-        if is_shared_model(model):
-            try:
-                translate(member, model)
-            except TranslationError as error:
-                found.append(checks.Error(
-                    f"{where} cannot be translated: {error}",
-                    hint="rewrite the member inside the shared interface and the translated subset "
-                         '(docs/shared-model.md, docs/decorators.md), or mark it rust="native"',
-                    obj=model, id="orm_bridge.E001"))
-            for use in reached_models(member, model):
-                if not is_shared_model(use.model):
-                    found.append(checks.Error(
-                        f"{where} reaches {use.model._meta.label}, which is not a SharedModel "
-                        f"({use.path}:{use.line}: {use.what})",
-                        hint=f"make {use.model._meta.label} a SharedModel (django_orm_bridge.models), or do not "
-                             "reach it from a shared member",
-                        obj=model, id="orm_bridge.E002"))
-        else:
+        try:
+            translate(member, model)
+            continue
+        except TranslationError as error:
+            refused = error
+        if refused.check == "orm_bridge.E002":
+            found.append(_e002(refused.where, refused, model))
+        elif refused.check == "orm_bridge.W001":
+            found.append(_w001(where, label, refused.path, refused.line, refused.what, model))
+        elif is_shared_model(model):
+            found.append(checks.Error(
+                f"{where} cannot be translated: {refused}",
+                hint="rewrite the member inside the shared interface and the translated subset "
+                     '(docs/shared-model.md, docs/decorators.md), or mark it rust="native"',
+                obj=model, id="orm_bridge.E001"))
+        else:   # untranslatable anyway (the export says why); whether it uses the database, from its source
             uses = database_use(member, model)
             if uses:
-                first = uses[0]
-                found.append(checks.Warning(
-                    f"{where} uses the database ({first.path}:{first.line}: {first.what}) but {label} is "
-                    "not a SharedModel",
-                    hint="adopt django_orm_bridge.models.SharedModel, whose `shared` interface is what Rust "
-                         "has too",
-                    obj=model, id="orm_bridge.W001"))
+                found.append(_w001(where, label, uses[0].path, uses[0].line, uses[0].what, model))
     return found
 
 

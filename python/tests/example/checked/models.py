@@ -3,7 +3,9 @@ tests of the checks (tests/test_checks.py), and has no tables."""
 
 from django.db import models
 
-from django_orm_bridge import shared
+from django.db.models import Count
+
+from django_orm_bridge import expression, shared
 from django_orm_bridge.models import SharedModel
 
 
@@ -25,8 +27,7 @@ class Untranslatable(SharedModel):
 
 
 class Reaching(SharedModel):
-    """orm_bridge.E002 (and E001, as the translator of 0.3 follows no relation): a member that
-    reaches a model that is not a SharedModel."""
+    """orm_bridge.E002: a member that reaches a model that is not a SharedModel."""
     plain = models.ForeignKey(Plain, on_delete=models.CASCADE)
 
     @property
@@ -47,3 +48,26 @@ class UsesDatabase(models.Model):
     @shared(rust="native")
     def native(self) -> int:
         return self.plain.users.count()   # native: written in Rust by hand, not checked
+
+
+class Filtering(SharedModel):
+    """orm_bridge.E002: a lookup across a relation to a model that is not a SharedModel."""
+    plain = models.ForeignKey(Plain, on_delete=models.CASCADE, related_name="+")
+
+    @property
+    @shared
+    def named(self) -> int:
+        return Filtering.shared.filter(plain__name="x").count()
+
+
+class Counting(models.Model):
+    """orm_bridge.W001: an @expression member read (one query) on a model that is not a SharedModel."""
+    plain = models.ForeignKey(Plain, on_delete=models.CASCADE, related_name="counted")
+
+    @expression(Count("plain__counted"))
+    def total(self) -> int: ...
+
+    @property
+    @shared
+    def many(self) -> bool:
+        return self.total > 1

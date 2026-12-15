@@ -110,9 +110,11 @@ def _check_key(model, owner: str, key: str, value, members: set[str]):
     lookup of the interface; a value that is a value."""
     _check_value(owner, value, key)
     parts = key.split(LOOKUP_SEP)
-    if parts[-1] == "in" and isinstance(value, (list, tuple, set, frozenset)) and None in value:
-        raise NotSharedError(f"{owner}: {key}: None in an __in list is not in the shared interface "
-                             "(django_orm_bridge): use Q(...__in=[...]) | Q(...__isnull=True)")
+    # None in an `__in` list of an own field is Django's (the translator carries it as the Django
+    # that runs the export: docs/queries.md); across a relation it is not translated
+    if parts[-1] == "in" and len(parts) > 2 and isinstance(value, (list, tuple, set, frozenset)) and None in value:
+        raise NotSharedError(f"{owner}: {key}: None in an __in list across a relation is not in the shared "
+                             "interface (django_orm_bridge)")
     head = parts[0]
     if head in members:
         if len(parts) > 2:

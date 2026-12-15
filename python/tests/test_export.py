@@ -95,7 +95,10 @@ def test_members(desc):
         "tree": {"op": "attr", "fn": "point_x", "type": "float",
                  "x": {"op": "field", "name": "location", "type": "point",
                        "class": "django.contrib.gis.db.models.PointField"}},
+        "database": "none",   # how it uses the store (0.4): a pure member
     }
+    assert member_desc(desc, "shop.Shop", "leaf_categories")["database"] == "async"
+    assert member_desc(desc, "shop.Shop", "cheap_products")["database"] == "queryset"
     assert member_desc(desc, "shop.Shop", "product_count")["returns"] == "int"
     assert member_desc(desc, "shop.Product", "label")["returns"] == "str"
     assert model(desc, "auth.User")["members"] == []

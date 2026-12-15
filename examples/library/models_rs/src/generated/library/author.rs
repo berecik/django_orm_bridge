@@ -28,6 +28,15 @@ pub trait AuthorLike {
         let key = self.id();
         crate::generated::library::book::Model::objects(store).filter(crate::generated::library::book::fields::AUTHOR_ID.exact(key))
     }
+
+    /// The value of the `@expression` member `book_count`, from the store (Django's `self.book_count`).
+    fn book_count<S: django_orm_bridge::Store>(&self, store: &S) -> impl std::future::Future<Output = Result<i64, django_orm_bridge::StoreError>> + django_orm_bridge::MaybeSend {
+        let key = self.id();
+        async move {
+            let mut found = crate::generated::library::author::expressions::BOOK_COUNT.values(store, vec![key]).await?;
+            found.pop().map(|(_, value)| value).ok_or_else(|| django_orm_bridge::StoreError::DoesNotExist { model: "library.Author".to_owned() })
+        }
+    }
 }
 
 impl AuthorLike for Model {

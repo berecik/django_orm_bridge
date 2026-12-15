@@ -60,7 +60,8 @@ def test_if_else_blocks_that_return():
 @pytest.mark.parametrize("name, message", [
     ("bad_loop",     "unsupported construct: For"),
     ("bad_call",     "unsupported construct: Call"),            # len(self.title)
-    ("bad_relation", "self.shop is a relation; members that follow a relation are not translated"),
+    # 0.4 follows relations, on a SharedModel only (BadProduct is not one)
+    ("bad_relation", "bad.BadProduct.bad_relation uses the database (self.shop) but bad.BadProduct is not a SharedModel"),
     ("bad_none",     "self.note can be None here; handle None first"),   # return self.note.upper()
     ("bad_attr",     "self.nope is not a field of BadProduct"),
     ("bad_return",   "returns str | None on some path but is annotated str"),
@@ -358,8 +359,7 @@ def test_refusals():
     assert refusal(returns_a_point, Shop) == "returns point on some path but is annotated str"
     assert refusal(opaque_annotation) == "unsupported construct: list"
     assert refusal(unnarrowed_file, Shop) == "self.logo can be None here; handle None first"
-    assert refusal(reverse_relation, Shop) == (
-        "self.products is a relation; members that follow a relation are not translated")
+    assert refusal(reverse_relation, Shop) == "self.products is a manager: use self.products.all()"
     assert refusal(str_plus_int) == "unsupported construct: BinOp"
     assert refusal(bool_arithmetic) == "unsupported construct: BinOp"
     assert refusal(format_spec) == "unsupported construct: FormattedValue"
@@ -372,7 +372,8 @@ def test_refusals():
     assert refusal(unreachable) == "unsupported construct: Return"
     assert refusal(falls_off) == "unsupported construct: If"
     assert refusal(mixed_branches) == "unsupported construct: IfExp"
-    assert refusal(assignment) == "unsupported construct: Assign"
+    # 0.4: a local assigned once (tests/test_translate_orm.py)
+    assert tree(assignment)["op"] == "let"
     assert refusal(none_in_fstring) == "self.note can be None here; handle None first"
 
 
@@ -492,7 +493,8 @@ def test_more_refusals():
     assert refusal(keyword_argument) == "unsupported construct: Call"
     assert refusal(str_times_int) == "unsupported construct: BinOp"
     assert refusal(str_modulo) == "unsupported construct: BinOp"
-    assert refusal(primary_key_alias) == "self.pk is not a field of Product"
+    # 0.4: `self.pk` is the primary key's field (a value of filters such as exclude(pk=self.pk))
+    assert tree(primary_key_alias) == {"op": "field", "name": "id", "type": "int", "class": "django.db.models.BigAutoField"}
 
 
 @pytest.mark.parametrize(("storage", "shown"), [

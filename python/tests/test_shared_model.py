@@ -112,11 +112,18 @@ def test_a_shared_queryset_is_a_wrapper():
     (lambda: Product.shared.values_list("title", "note", flat=True), "values_list\\(field, flat=True\\)"),
     (lambda: Product.shared.distinct("title"), "use distinct\\(\\)"),
     (lambda: Product.shared.create(nope=1), "nope is not a field"),
-    (lambda: Product.shared.filter(note__in=[None, "x"]), "None in an __in list"),
+    (lambda: Product.shared.filter(shop__type__in=[None, "x"]), "None in an __in list across a relation"),
 ])
 def test_outside_the_interface_raises(call, message):
     with pytest.raises(NotSharedError, match=message):
         call()
+
+
+def test_none_in_an_in_list_of_an_own_field_is_django_s(rows):
+    # the translator carries it as the Django that runs the export does (docs/queries.md)
+    assert Product.shared.filter(note__in=[None, "strong"]).count() == 1
+    assert Product.shared.exclude(note__in=[None, "strong"]).count() == Product.objects.exclude(
+        note__in=[None, "strong"]).count()
 
 
 # --- every entry, once ----------------------------------------------------------------------------
@@ -416,8 +423,14 @@ def test_the_interface_command():
     found = json.loads(out.getvalue())
     assert found == interface.as_json()
     assert found["refused"]["annotate"] == "use @expression"
-    assert {"name": "count", "kind": "evaluating", "python": "qs.count()", "rust": "QuerySet::count", "note": ""} \
-        in found["entries"]["evaluating"]
+    assert {"name": "count", "kind": "evaluating", "python": "qs.count()", "rust": "QuerySet::count", "note": "",
+            "translated": True} in found["entries"]["evaluating"]
+    # the writes are in the interface, not yet translated inside shared members (0.4): it says so
+    assert {e["name"]: e["translated"] for e in found["entries"]["write"]} == \
+        {"create": False, "update": False, "delete": False}
+    assert [e["translated"] for e in found["entries"]["instance"]] == [False, False, False, True, True]
+    assert "| Instance | `instance.save()` | `Store::save` | generated as `model.save(&store)`; not yet translated " \
+           "inside shared members |" in interface.markdown()
 
 
 def test_the_docs_table_is_the_interface():

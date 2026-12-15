@@ -8,6 +8,7 @@ import pytest
 from django.core.management import call_command
 
 from django_orm_bridge.export import ExportError, describe
+from django_orm_bridge.targets import TargetError
 from tests.helpers import BRIDGE, REPO, SEAORM, add_to_impl, cargo, field, model, render
 
 USER_ALONE = {
@@ -75,6 +76,12 @@ def test_a_left_out_reverse_relation(settings):
         model(desc, "shop.Shop")["left_out"]
     # the forward side stays
     assert [r["name"] for r in model(desc, "shop.Product")["relations"]] == ["shop"]
+    # a shared member that follows the left-out relation stops the generation, naming both
+    with pytest.raises(TargetError, match=r"^shop\.\w+\.\w+ follows shop\.Shop\.products, which the "
+                                          r"export leaves out \(ORM_BRIDGE\['EXCLUDE_FIELDS'\]\)"):
+        render(desc)
+    for m in desc["models"]:
+        m["members"] = [m for m in m["members"] if m.get("database", "none") == "none"]
     assert "fn products<" not in render(desc).always["src/generated/shop/shop.rs"]
 
 

@@ -55,6 +55,10 @@ def test_a_model(capsys):
         "relation shop: foreign_key -> shop.Shop",
         "member label: shared",
         "member tier: shared",
+        "member shop_type: shared",
+        "member shop_lon: shared",
+        "member shop_size: shared",
+        "member siblings: shared",
     ]
 
 

@@ -78,6 +78,7 @@ def load():
         Place.objects.create(title=title, location=Point(x, y, srid=4326), type="city")
     review_rows()
     second_review_rows()
+    member_rows()
 
 
 def review_rows():
@@ -117,3 +118,19 @@ def second_review_rows():
     Token.objects.create(code="c")
     Reading.objects.create(value=0.0, maybe=None)
     Category.objects.create(slug="ᾳ")
+
+
+def member_rows():
+    """For the members that use the database (the parity proof): notes on some products (a NULL, a
+    text and an empty text in the looked-up column), a second product starting with T on the first
+    shop, a third shop with one product, a category
+    under `food` that `shops[2]` has (a leaf with a parent), and `drinks` on the shop without
+    products."""
+    shops = list(Shop.objects.order_by("id"))
+    Product.objects.filter(title="Tea").update(note="green")
+    Product.objects.filter(title="pizza 🍕").update(note="")
+    Product.objects.create(shop=shops[2], title="Tonic", price_cents=150, note="dry")
+    Product.objects.create(shop=shops[0], title="Toast", price_cents=450)   # a second "T" of shops[0]
+    juice = Category.objects.create(slug="juice", parent=Category.objects.get(slug="food"))
+    shops[2].categories.add(juice)
+    shops[3].categories.add(Category.objects.get(slug="drinks"))

@@ -15,7 +15,7 @@ use django_models::shop::category;
 use django_models::shop::product::{self, ProductLike, ProductShared};
 use django_models::shop::shop::{self, ShopLike, ShopShared};
 use django_orm_bridge::types::{DateTime, Decimal, IpNetwork, Json, Uuid};
-use django_orm_bridge::{BridgeModel, Field, FieldKind, Geometry, Rel, RelationKind};
+use django_orm_bridge::{BridgeModel, Field, FieldKind, Geometry, MemoryStore, Rel, RelationKind};
 use serde_json::Value;
 
 #[test]
@@ -228,6 +228,36 @@ fn the_same_members_on_a_different_self() {
     }
     assert!(products > 0 && shops > 0, "no shop.Product or shop.Shop rows to compare");
     println!("interface: compared {products} products and {shops} shops");
+}
+
+/// Members that use the database run on a different `self` too, on any store: the `ShopView`
+/// doubles and `Model` give the same answers from a `MemoryStore` holding the rows Django wrote
+/// (the direction of a remote handle: another `self`, the same interface, another store).
+#[tokio::test]
+async fn members_that_use_the_database_on_a_different_self() {
+    let Ok(path) = std::env::var("BRIDGE_ROWS_FILE") else {
+        println!("interface: skipped (BRIDGE_ROWS_FILE is not set)");
+        return;
+    };
+    let entries: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(path).expect("the rows file")).expect("JSON");
+    let store = MemoryStore::new(django_models::registry());
+    store.load_parity_rows(&entries).expect("the rows");
+    store.mark_all_complete().expect("every row");
+    let keys = |rows: Vec<product::Model>| rows.iter().map(BridgeModel::pk).collect::<Vec<i64>>();
+    let mut shops = 0;
+    for entry in entries.iter().filter(|e| e["model"] == "shop.Shop") {
+        let model: shop::Model = serde_json::from_value(entry["row"].clone()).expect("a shop");
+        let other = ShopView::from_row(&entry["row"]);
+        let total = model.product_total(&store).await.expect("a count");
+        assert_eq!(other.product_total(&store).await.expect("a count"), total);
+        assert_eq!(other.busy(&store).await.expect("a bool"), total > 2);
+        assert_eq!(keys(other.cheap_products(&store).to_vec().await.expect("rows")),
+                   keys(model.cheap_products(&store).to_vec().await.expect("rows")));
+        assert_eq!(other.first_title(&store).await.expect("a title"), model.first_title(&store).await.expect("a title"));
+        shops += 1;
+    }
+    assert!(shops > 0, "no shop.Shop rows");
+    println!("interface: database members compared on {shops} shops");
 }
 
 /// A query's values are the text of the model's own JSON: on every row Django wrote, the value

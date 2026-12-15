@@ -905,6 +905,9 @@ def test_the_django_like_api_is_generated(rendered):
 def test_a_many_to_many_without_a_way_back_is_a_failed_queryset(desc):
     shop = next(m for m in desc["models"] if m["name"] == "Shop")
     shop["many_to_many"][0]["related_name"] = None
+    category = next(m for m in desc["models"] if m["name"] == "Category")
+    # its members follow `shops`, which is gone with the related name
+    category["members"] = [m for m in category["members"] if m.get("database", "none") == "none"]
     text = render(desc).always["src/generated/shop/shop.rs"]
     assert ('django_orm_bridge::QuerySet::failed(store, django_orm_bridge::StoreError::Refused("shop.Shop.categories: '
             'the related model has no relation back through the table, so the rows cannot be asked for".into()))'

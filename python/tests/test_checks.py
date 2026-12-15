@@ -46,8 +46,9 @@ def test_e001_a_member_the_translator_refuses(checked):
 
 
 def test_e002_a_member_reaching_a_model_that_is_not_shared(checked):
+    # from the translator's tree (0.4): the relation it follows, not a refusal of relations (E001)
     found = check_model(checked["Reaching"])
-    assert ids(found) == ["orm_bridge.E001", "orm_bridge.E002"]
+    assert ids(found) == ["orm_bridge.E002"]
     e002 = next(m for m in found if m.id == "orm_bridge.E002")
     assert re.fullmatch(r"checked\.Reaching\.plain_name reaches checked\.Plain, which is not a SharedModel "
                         r"\(.*checked/models\.py:\d+: self\.plain\)", e002.msg), e002.msg
@@ -63,8 +64,21 @@ def test_w001_a_member_using_the_database_on_a_model_that_is_not_shared(checked)
 
 def test_manage_py_check_reports_them(checked):
     found = ids(m for m in checks.run_checks(tags=["orm_bridge"]) if m.id in IDS)
-    assert found == ["orm_bridge.E001", "orm_bridge.E001", "orm_bridge.E002", "orm_bridge.W001"]
+    assert found == ["orm_bridge.E001", "orm_bridge.E002", "orm_bridge.E002", "orm_bridge.W001",
+                     "orm_bridge.W001"]
     assert ids(checks.run_checks(app_configs=[apps.get_app_config("checked")], tags=["orm_bridge"])) == found
+
+
+def test_e002_through_a_filter_and_w001_through_a_member(checked):
+    # a lookup across a relation reaches the model too; an @expression member read is a use
+    found = check_model(checked["Filtering"])
+    assert ids(found) == ["orm_bridge.E002"]
+    assert re.fullmatch(r"checked\.Filtering\.named reaches checked\.Plain, which is not a SharedModel "
+                        r"\(.*checked/models\.py:\d+: plain__name\)", found[0].msg), found[0].msg
+    found = check_model(checked["Counting"])
+    assert ids(found) == ["orm_bridge.W001"]
+    assert re.fullmatch(r"checked\.Counting\.many uses the database \(.*checked/models\.py:\d+: self\.total\) "
+                        r"but checked\.Counting is not a SharedModel", found[0].msg), found[0].msg
 
 
 def test_database_use_reads_the_source(checked):

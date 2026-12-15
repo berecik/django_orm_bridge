@@ -63,7 +63,7 @@ def interface(entity, entities) -> list[str]:
            f"/// row, a test double): with `impl {entity.trait} for <type> {{}}`, the shared members run on it.\n")
     if any(f["name"].startswith(_CONVENTIONS) for f in entity.desc["fields"]):
         doc += "#[allow(clippy::wrong_self_convention)]\n"
-    accessors = relation_accessors(entity, entities)
+    accessors = relation_accessors(entity, entities) + expression_accessors(entity)
     body = "\n".join(declared) + ("\n\n" + "\n\n".join(accessors) if accessors else "")
     return [
         doc + f"pub trait {trait} {{\n" + body + "\n}",
@@ -231,12 +231,7 @@ def expression_kind(returns: str) -> tuple[str, bool]:
 def expression_handles(entity) -> str | None:
     """The module `expressions`: an `Expression<Model, T>` per `@expression` member whose
     annotation is a scalar; None when there is none."""
-    members = []
-    for member in entity.desc["members"]:
-        scalar, nullable = _expression_scalar(member["returns"])
-        if member["kind"] == "expression" and scalar:
-            rust = _EXPRESSION_TYPES[scalar]
-            members.append((member["name"], f"Option<{rust}>" if nullable else rust))
+    members = _expression_members(entity)
     if not members:
         return None
     names = handle_names([name for name, _ in members])
@@ -374,6 +369,52 @@ def _rel_handle(entity, entities, name: str) -> str:
     fields = [f["name"] for f in entity.desc["fields"]]
     rels = [r["name"] for r in relations(entity, entities)]
     return f"{entity.path}::fields::{handle_names(fields + rels)[len(fields) + rels.index(name)]}"
+
+
+field_handle = _field_handle
+rel_handle = _rel_handle
+
+
+def _expression_members(entity) -> list[tuple[str, str]]:
+    """The `@expression` members with a typed handle: (name, Rust type)."""
+    found = []
+    for member in entity.desc["members"]:
+        scalar, nullable = _expression_scalar(member["returns"])
+        if member["kind"] == "expression" and scalar:
+            rust = _EXPRESSION_TYPES[scalar]
+            found.append((member["name"], f"Option<{rust}>" if nullable else rust))
+    return found
+
+
+def expression_handle(entity, name: str) -> str | None:
+    """The path of an `@expression` member's typed handle; None when it has none."""
+    members = _expression_members(entity)
+    names = [n for n, _ in members]
+    if name not in names:
+        return None
+    return f"{entity.path}::expressions::{handle_names(names)[names.index(name)]}"
+
+
+def expression_accessors(entity) -> list[str]:
+    """The default methods of `<Model>Like` that read an `@expression` member's value from the
+    store (Django's `self.<member>`, one query), by the row's key: on every implementation."""
+    found = []
+    pk = _field_named(entity, entity.desc["pk"])
+    key = f"self.{types.method_name(pk['name'], entity.label)}()"
+    if types.entry({**pk, "model": entity.label}).rust not in types.COPY_TYPES:
+        key += ".to_owned()"
+    missing = f"{SUPPORT}::StoreError::DoesNotExist {{ model: {_string(entity.label)}.to_owned() }}"
+    for name, rust in _expression_members(entity):
+        handle = expression_handle(entity, name)
+        found.append(
+            f"    /// The value of the `@expression` member `{name}`, from the store (Django's `self.{name}`).\n"
+            f"    fn {types.method_name(name, entity.label)}<S: {_STORE}>(&self, store: &S) -> {_FUTURE.format(rust)} {{\n"
+            f"        let key = {key};\n"
+            f"        async move {{\n"
+            f"            let mut found = {handle}.values(store, vec![key]).await?;\n"
+            f"            found.pop().map(|(_, value)| value).ok_or_else(|| {missing})\n"
+            "        }\n    }")
+    return found
 
 
 def _back_relation(entity, rel: dict, entities) -> str | None:

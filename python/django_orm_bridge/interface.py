@@ -40,10 +40,16 @@ class Entry:
     python: str          # how Django code writes it
     rust: str | None     # the support crate's counterpart, `Type::name`; None when generated per model
     note: str = ""
+    translated: bool = True   # whether the translator of `@shared` members carries it (0.4: not the writes)
 
 
-def _table(kind: str, rows) -> dict[str, Entry]:
-    return {name: Entry(name, kind, python, rust, note) for name, python, rust, note in rows}
+def _table(kind: str, rows, translated: bool = True) -> dict[str, Entry]:
+    return {name: Entry(name, kind, python, rust, note, translated) for name, python, rust, note in rows}
+
+
+# What the translator of 0.4 does not carry yet: inside a `@shared` member it refuses these with
+# "<entry> is in the shared interface but not yet translated inside shared members".
+NOT_YET = "not yet translated inside shared members"
 
 
 QUERYSET_LAZY = _table("lazy", [
@@ -72,12 +78,13 @@ WRITES = _table("write", [
     ("create", "Model.shared.create(**fields)", "QuerySet::create", "values, not expressions"),
     ("update", "qs.update(**fields)", "QuerySet::update", "own fields; values, not F expressions"),
     ("delete", "qs.delete()", "QuerySet::delete", ""),
-])
+], translated=False)
 
 INSTANCE = _table("instance", [
     ("save", "instance.save()", "Store::save", "generated as `model.save(&store)`"),
     ("delete", "instance.delete()", "Store::delete", "generated as `model.delete(&store)`"),
     ("refresh_from_db", "instance.refresh_from_db()", "Store::get", "generated as `model.refresh_from_db(&store)`"),
+], translated=False) | _table("instance", [
     ("@shared", "self.<member>, other.<member>", None,
      "another @shared member of a shared model, as a value: a method of `<Model>Shared`"),
     ("@expression", "self.<member>; filter(<member>__gt=v), order_by('<member>')", "Cond::Member",
@@ -97,7 +104,7 @@ LOOKUPS = _table("lookup", [
     ("gte", "f__gte=v", "Op::Gte", ""),
     ("lt", "f__lt=v", "Op::Lt", ""),
     ("lte", "f__lte=v", "Op::Lte", ""),
-    ("in", "f__in=[...]", "Op::In", "no None in the list"),
+    ("in", "f__in=[...]", "Op::In", "None in the list as the Django that runs the export treats it (docs/queries.md)"),
     ("isnull", "f__isnull=True", "Op::Isnull", ""),
     ("range", "f__range=(a, b)", "Op::Range", ""),
     ("&", "Q(...) & Q(...)", "Cond::And", ""),
@@ -118,7 +125,7 @@ GEOGRAPHIC = _table("geographic", [
     ("dwithin", "f__dwithin=(point, D(m=...))", "Op::Dwithin", ""),
     ("distance_lte", "f__distance_lte=(point, D(m=...))", "Op::DistanceLte", ""),
     ("Distance", "order_by(Distance('f', point))", "Order::Distance", "ordering by the distance to a point"),
-])
+], translated=False)
 
 _EXPRESSION = "use @expression"
 _RELATED = "a store reads related rows when they are asked for; follow the relation"
@@ -197,11 +204,14 @@ def reason(name: str) -> str:
     return REFUSED.get(name, "")
 
 
-def message(owner: str, name: str) -> str:
+def message(owner: str | None, name: str, package: bool = True) -> str:
     """The refusal of `owner.name`: `QuerySet.annotate is not in the shared interface
-    (django_orm_bridge): use @expression`."""
+    (django_orm_bridge): use @expression` (without the package's name for the translator, whose
+    refusals name the file and line; without an owner for a name such as `F`)."""
     why = reason(name)
-    return f"{owner}.{name} is not in the shared interface (django_orm_bridge)" + (f": {why}" if why else "")
+    where = f"{owner}.{name}" if owner else name
+    return (f"{where} is not in the shared interface" + (" (django_orm_bridge)" if package else "")
+            + (f": {why}" if why else ""))
 
 
 # --- the table, for the command and the docs ------------------------------------------------------
@@ -222,7 +232,8 @@ def markdown() -> str:
     lines = ["| Kind | Django | Rust (support crate) | Note |", "| --- | --- | --- | --- |"]
     for entry in entries():
         rust = f"`{entry.rust}`" if entry.rust else "generated"
-        lines.append(f"| {KIND_TITLES[entry.kind]} | `{_cell(entry.python)}` | {rust} | {_cell(entry.note)} |")
+        note = "; ".join(n for n in (entry.note, "" if entry.translated else NOT_YET) if n)
+        lines.append(f"| {KIND_TITLES[entry.kind]} | `{_cell(entry.python)}` | {rust} | {_cell(note)} |")
     lines += ["", "| Refused | Instead |", "| --- | --- |"]
     lines += [f"| `{name}` | {_cell(why)} |" for name, why in sorted(REFUSED.items())]
     return "\n".join(lines) + "\n"

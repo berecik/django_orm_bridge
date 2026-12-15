@@ -9,8 +9,8 @@ from django.db import connections
 
 from django_orm_bridge import members_of
 from django_orm_bridge.models import is_shared_model
-from django_orm_bridge.export import (ExportError, excluded_fields, require_postgresql, secret_fields, _exported_models, _field,
-                                     _many_to_many, _member, _relation, _reverse)
+from django_orm_bridge.export import (ExportError, describe, excluded_fields, require_postgresql, secret_fields,
+                                     _exported_models, _field, _many_to_many, _member, _relation, _reverse)
 from django_orm_bridge.targets import TargetError
 from django_orm_bridge.targets.rust import crate, types
 
@@ -40,7 +40,9 @@ def member(label: str, name: str, database: str = "default") -> dict:
     try:
         desc = _member(model, found, connections[database])
         if found.kind == "shared" and found.rust != "native":
-            result["rust"] = crate.shared_method(model._meta.label, desc)
+            # a member that uses the database names the generated API of the models it reaches
+            paths = crate.paths(describe(database)) if desc["database"] != "none" else None
+            result["rust"] = crate.shared_method(model._meta.label, desc, paths)
         if found.kind == "expression":
             result["sql"] = desc.get("sql")
     except (ExportError, TargetError) as error:

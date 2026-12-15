@@ -30,7 +30,8 @@ from ...generate import CUSTOM_DIR, GENERATED_DIR, GENERATED_HEADER, TESTS_DIR, 
 from .. import TargetError
 from . import interface, parity, serde, smoke, types, writes
 from .names import snake, upper_camel
-from .printer import print_expr
+from ...translate import database
+from .printer import print_expr, print_member
 
 HEADER_GENERATED = GENERATED_HEADER
 HEADER_ONCE = "// Created once by django_orm_bridge. This file is yours; it is never overwritten."
@@ -375,25 +376,164 @@ def _expression(entity: _Entity, member: dict) -> tuple[str | None, str | None, 
     return None, constant, function
 
 
-def _generated_method(label: str, member: dict) -> tuple[str, str, str]:
-    """A generated `@shared` member's method name, return type and body expression."""
+class Paths:
+    """Where the generated API of each model is, for the members that use the database: the module
+    of a model, its `<Model>Like` and `<Model>Shared`, the handles of its fields, relations and
+    `@expression` members. A member that reaches a model, a relation or a member the export left
+    out stops here, naming it. `label` is the model whose member is being printed."""
+
+    def __init__(self, entities: dict, label: str | None = None, member: str | None = None):
+        self.entities = entities
+        self.label = label
+        self.member = member
+
+    def at(self, label: str, member: str | None = None) -> "Paths":
+        return Paths(self.entities, label, member)
+
+    @property
+    def where(self) -> str:
+        return f"{self.label}.{self.member}" if self.member else str(self.label)
+
+    def entity(self, label: str) -> _Entity:
+        found = self.entities.get(label)
+        if found is None:
+            raise TargetError(f"{self.where} reaches {label}, which is not exported")
+        return found
+
+    def path(self, label: str) -> str:
+        return self.entity(label).path
+
+    def like(self, label: str) -> str:
+        entity = self.entity(label)
+        return f"{entity.path}::{interface.like_trait(entity)}"
+
+    def shared(self, label: str) -> str:
+        entity = self.entity(label)
+        return f"{entity.path}::{entity.trait}"
+
+    def _field(self, label: str, name: str) -> dict:
+        found = next((f for f in self.entity(label).desc["fields"] if f["name"] == name), None)
+        if found is None:
+            raise TargetError(f"{label}.{name} is not a field of the exported model")
+        return found
+
+    def field_handle(self, label: str, name: str) -> str:
+        self._field(label, name)
+        return interface.field_handle(self.entity(label), name)
+
+    def value_type(self, label: str, name: str) -> str:
+        """The Rust type a lookup on the field takes (the field's own, without `Option`)."""
+        return types.entry({**self._field(label, name), "model": label}).rust
+
+    def rel_handle(self, label: str, name: str) -> str:
+        entity = self.entity(label)
+        self.relation(label, name)
+        return interface.rel_handle(entity, self.entities, name)
+
+    def relation(self, label: str, name: str):
+        """Stop when the export left the relation out."""
+        if name not in [r["name"] for r in interface.relations(self.entity(label), self.entities)]:
+            raise TargetError(f"{self.where} follows {label}.{name}, which the export leaves out "
+                              "(ORM_BRIDGE['EXCLUDE_FIELDS'])")
+
+    def expression_handle(self, label: str, name: str) -> str:
+        found = interface.expression_handle(self.entity(label), name)
+        if found is None:
+            raise TargetError(f"{label}.{name}: an @expression member without a typed handle")
+        return found
+
+
+def paths(description: dict) -> Paths:
+    """The `Paths` of the crate of a description."""
+    return Paths(_entities(_withheld(description)))
+
+
+def _optional_annotation(returns: str) -> bool:
+    return "None" in [p.strip() for p in returns.split("|")] or returns.startswith(("Optional[", "typing.Optional["))
+
+
+def _member_type(t, ctx: Paths, where: str) -> str:
+    """The Rust type of a result type of the tree (a member that uses the database)."""
+    if isinstance(t, dict):
+        if "optional" in t:
+            return f"Option<{_member_type(t['optional'], ctx, where)}>"
+        if "queryset" in t:
+            return f"django_orm_bridge::QuerySet<'s, {ctx.path(t['queryset'])}::Model, S>"
+        if "model" in t:
+            return f"{ctx.path(t['model'])}::Model"
+        if "list" in t:
+            return f"Vec<{_member_type(t['list'], ctx, where)}>"
+    return _tree_type(t, where)
+
+
+_STORE = "django_orm_bridge::Store"
+
+
+def _signature(name: str, returns: str, db: str) -> str:
+    """The head of a member's method: without a store, with one, or a future of the result."""
+    if db == "none":
+        return f"fn {name}(&self) -> {returns}"
+    store = f"<'s, S: {_STORE}>(&self, store: &'s S)" if "'s" in returns else f"<S: {_STORE}>(&self, store: &S)"
+    if db == "queryset":
+        return f"fn {name}{store} -> {returns}"
+    return (f"fn {name}{store} -> impl std::future::Future<Output = Result<{returns}, django_orm_bridge::StoreError>>"
+            " + django_orm_bridge::MaybeSend")
+
+
+def _generated_method(label: str, member: dict, paths: Paths | None = None):
+    """A generated `@shared` member's method name, how it uses the store, its return type, and its
+    body (`printer.Body`)."""
     name = types.method_name(member["name"], label)
-    _, optional = _annotation(member, label)
     tree = member["tree"]
-    expr = print_expr(tree)
-    returns = _tree_type(tree["type"], f"{label}.{member['name']}")
-    if optional and not isinstance(tree["type"], dict):
-        expr, returns = f"Some({expr})", f"Option<{returns}>"
-    return name, returns, expr
+    db = database(tree)
+    where = f"{label}.{member['name']}"
+    if db == "none":
+        _, optional = _annotation(member, label)
+        body = print_member(tree, paths.at(label, member["name"]) if paths else None)
+        returns = _tree_type(tree["type"], where)
+    else:
+        if paths is None:
+            raise TargetError(f"{where}: a member that uses the database is printed with the crate's paths")
+        optional = _optional_annotation(member["returns"])
+        ctx = paths.at(label, member["name"])
+        body = print_member(tree, ctx)
+        returns = _member_type(tree["type"], ctx, where)
+    if optional and not (isinstance(tree["type"], dict) and "optional" in tree["type"]):
+        body.expr, body.binds, returns = f"Some({body.expr})", 10, f"Option<{returns}>"
+        body.wrapped = True
+    return name, db, returns, body
 
 
-def shared_method(label: str, member: dict) -> str:
+def shared_method(label: str, member: dict, paths: Paths | None = None) -> str:
     """The default method a generated `@shared` member becomes in `<Model>Shared`."""
-    name, returns, expr = _generated_method(label, member)
-    return f"fn {name}(&self) -> {returns} {{\n    {expr}\n}}"
+    name, db, returns, body = _generated_method(label, member, paths)
+    head = _signature(name, returns, db)
+    # the narrowing of a local by a None test is the Python's structure: Rust unwraps it there
+    allow = "#[allow(clippy::unnecessary_unwrap)]\n" if body.unwraps else ""
+    if db != "async":
+        return f"{allow}{head} {{\n" + "".join(f"    {line}\n" for line in body.lets) + f"    {body.expr}\n}}"
+    # one awaited call is the result as it is (not `Ok(call.await?)`)
+    single = body.binds >= 10 and body.expr.endswith(".await?") and not getattr(body, "wrapped", False)
+    result = body.expr[:-1] if single else f"Ok({body.expr})"
+    return (f"{allow}{head}\nwhere\n    Self: django_orm_bridge::MaybeSync,\n{{\n    async move {{\n"
+            + "".join(f"        {line}\n" for line in body.lets) + f"        {result}\n    }}\n}}")
 
 
-def _shared(entity: _Entity) -> tuple[list[str], list[str]]:
+def _indent(text: str, by: str = "    ") -> str:
+    return "\n".join(by + line if line else line for line in text.split("\n"))
+
+
+def _wrapper_method(label: str, member: dict, trait: str, paths: Paths) -> str:
+    """The method of `Generated` that calls the generated body of a member."""
+    name, db, returns, _ = _generated_method(label, member, paths)
+    head = _signature(name, returns, db)
+    if db == "none":
+        return f"    pub {head} {{\n        <Self as {trait}>::{name}(self)\n    }}"
+    where = "\n    where\n        T: django_orm_bridge::MaybeSync,\n    {" if db == "async" else " {"
+    return f"    pub {head}{where}\n        <Self as {trait}>::{name}(self, store)\n    }}"
+
+
+def _shared(entity: _Entity, paths: Paths) -> tuple[list[str], list[str]]:
     """The trait of the shared members, whose default methods are the generated bodies, written
     against the model's interface; the `Generated` wrapper when there are some; the SQL constants of
     the `@expression` members. And the members' functions, which name SeaORM."""
@@ -410,15 +550,13 @@ def _shared(entity: _Entity) -> tuple[list[str], list[str]]:
             expressions.append(function)
             continue
         name = types.method_name(member["name"], entity.label)
-        declared, optional = _annotation(member, entity.label)
         if member["rust"] == "native":
+            declared, _ = _annotation(member, entity.label)
             methods.append(f"    fn {name}(&self) -> {declared};")
             natives.append(f"    fn {name}(&self) -> {declared} {{\n        self.0.{name}()\n    }}")
             continue
-        _, returns, expr = _generated_method(entity.label, member)
-        methods.append(f"    fn {name}(&self) -> {returns} {{\n        {expr}\n    }}")
-        generated.append(f"    pub fn {name}(&self) -> {returns} {{\n"
-                         f"        <Self as {entity.trait}>::{name}(self)\n    }}")
+        methods.append(_indent(shared_method(entity.label, member, paths)))
+        generated.append(_wrapper_method(entity.label, member, entity.trait, paths))
     like = interface.like_trait(entity)
     doc = (f"/// The shared members of {entity.label}: generated from the Python source as default methods written\n"
            f"/// against [`{like}`], or written natively. `impl {entity.trait} for <type> {{}}` gives them to an\n"
@@ -448,7 +586,7 @@ def _shared(entity: _Entity) -> tuple[list[str], list[str]]:
 
 def _generated_model(entity: _Entity, relations: _Relations, pointing: list, custom: str) -> str:
     relation_enum, comments, impls = _relations(entity, relations)
-    shared, expressions = _shared(entity)
+    shared, expressions = _shared(entity, Paths(relations.entities))
     plain = [*interface.interface(entity, relations.entities), *shared,
              interface.bridge_model(entity, relations.entities), interface.handles(entity, relations.entities),
              interface.manager(entity), *interface.write_structs(entity)]
@@ -622,9 +760,8 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
     rendered.always[f"{TESTS_DIR}/smoke.rs"] = _render("smoke.rs", {
         "header": HEADER_GENERATED, "crate": crate, "comments": comments, "inserts": inserts, "deletes": deletes,
     })
-    table, arms, comments = parity.blocks(entities)
     rendered.always[f"{TESTS_DIR}/parity.rs"] = _render("parity.rs", {
-        "header": HEADER_GENERATED, "crate": crate, "table": table, "arms": arms, "comments": comments,
+        "header": HEADER_GENERATED, "crate": crate, **parity.blocks(entities),
     })
     rendered.always[f"{TESTS_DIR}/serde.rs"] = _render("serde.rs", {
         "header": HEADER_GENERATED, "crate": crate, "arms": serde.arms(entities),

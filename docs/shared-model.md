@@ -93,17 +93,20 @@ system checks below read the source for that, and the translator refuses what it
 ## The system checks
 
 `manage.py check` (and every `runserver` reload) runs three checks on the generated `@shared`
-members, read from their source, without the database:
+members, by translating them (the translator reads the source and the models, not the database):
 
 | Id | When |
 |---|---|
 | `orm_bridge.E001` | a member of a `SharedModel` cannot be translated; the message is the translator's, with its file and line |
-| `orm_bridge.E002` | a member of a `SharedModel` reaches a model that is not a `SharedModel` (a relation it follows from `self`, a manager it names) |
-| `orm_bridge.W001` | a member that uses the database (a relation, a manager, `self.save()`...) on a model that is not a `SharedModel` |
+| `orm_bridge.E002` | a member of a `SharedModel` reaches a model that is not a `SharedModel`: a relation it follows, a manager it names, a lookup across a relation, a member of a related row |
+| `orm_bridge.W001` | a member that uses the database (a relation, a manager, an `@expression` member read...) on a model that is not a `SharedModel` |
 
-Members with `rust="native"` are written in Rust by hand and are not checked. Until the
-translator carries ORM calls, a member of a `SharedModel` that follows a relation gets E001 too
-(the translator refuses relations); silence a check with Django's `SILENCED_SYSTEM_CHECKS`.
+E002 and W001 are what the translator finds as it follows each call ([decorators.md](decorators.md#shared-on-a-sharedmodel-members-that-use-the-database));
+the export refuses the same member with the same text. W001 stays a warning so that a project can
+adopt `SharedModel` model by model: such a member keeps working in Django, and the export says what
+to do. A member the translator refuses for another reason gets E001 on a `SharedModel`; on another
+model, W001 then comes from reading its source. Members with `rust="native"` are written in Rust by
+hand and are not checked. Silence a check with Django's `SILENCED_SYSTEM_CHECKS`.
 
 ## The interface
 
@@ -131,12 +134,12 @@ to be confused with the generated Rust trait `<Model>Like`, "the interface of a 
 | Queryset, evaluating | `qs.exists()` | `QuerySet::exists` |  |
 | Queryset, evaluating | `list(qs), for row in qs` | `QuerySet::to_vec` |  |
 | Queryset, evaluating | `qs.values_list(field, flat=True)` | `QuerySet::values_list` | one own field, flat=True |
-| Queryset writes | `Model.shared.create(**fields)` | `QuerySet::create` | values, not expressions |
-| Queryset writes | `qs.update(**fields)` | `QuerySet::update` | own fields; values, not F expressions |
-| Queryset writes | `qs.delete()` | `QuerySet::delete` |  |
-| Instance | `instance.save()` | `Store::save` | generated as `model.save(&store)` |
-| Instance | `instance.delete()` | `Store::delete` | generated as `model.delete(&store)` |
-| Instance | `instance.refresh_from_db()` | `Store::get` | generated as `model.refresh_from_db(&store)` |
+| Queryset writes | `Model.shared.create(**fields)` | `QuerySet::create` | values, not expressions; not yet translated inside shared members |
+| Queryset writes | `qs.update(**fields)` | `QuerySet::update` | own fields; values, not F expressions; not yet translated inside shared members |
+| Queryset writes | `qs.delete()` | `QuerySet::delete` | not yet translated inside shared members |
+| Instance | `instance.save()` | `Store::save` | generated as `model.save(&store)`; not yet translated inside shared members |
+| Instance | `instance.delete()` | `Store::delete` | generated as `model.delete(&store)`; not yet translated inside shared members |
+| Instance | `instance.refresh_from_db()` | `Store::get` | generated as `model.refresh_from_db(&store)`; not yet translated inside shared members |
 | Instance | `self.<member>, other.<member>` | generated | another @shared member of a shared model, as a value: a method of `<Model>Shared` |
 | Instance | `self.<member>; filter(<member>__gt=v), order_by('<member>')` | `Cond::Member` | an @expression member of a shared model, as a value, in a filter and in an ordering |
 | Lookups | `f=v, f__exact=v` | `Op::Exact` | the default lookup |
@@ -151,7 +154,7 @@ to be confused with the generated Rust trait `<Model>Like`, "the interface of a 
 | Lookups | `f__gte=v` | `Op::Gte` |  |
 | Lookups | `f__lt=v` | `Op::Lt` |  |
 | Lookups | `f__lte=v` | `Op::Lte` |  |
-| Lookups | `f__in=[...]` | `Op::In` | no None in the list |
+| Lookups | `f__in=[...]` | `Op::In` | None in the list as the Django that runs the export treats it (docs/queries.md) |
 | Lookups | `f__isnull=True` | `Op::Isnull` |  |
 | Lookups | `f__range=(a, b)` | `Op::Range` |  |
 | Lookups | `Q(...) & Q(...)` | `Cond::And` |  |
@@ -163,9 +166,9 @@ to be confused with the generated Rust trait `<Model>Like`, "the interface of a 
 | Relations | `self.<related name>` | `RelationKind::ReverseOneToOne` | the related row |
 | Relations | `self.<many-to-many field>.<queryset method>` | `RelationKind::ManyToMany` | a queryset |
 | Relations | `filter(<relation>__<field>__<lookup>=v)` | `Cond::Via` | one relation deep |
-| Geographic | `f__dwithin=(point, D(m=...))` | `Op::Dwithin` |  |
-| Geographic | `f__distance_lte=(point, D(m=...))` | `Op::DistanceLte` |  |
-| Geographic | `order_by(Distance('f', point))` | `Order::Distance` | ordering by the distance to a point |
+| Geographic | `f__dwithin=(point, D(m=...))` | `Op::Dwithin` | not yet translated inside shared members |
+| Geographic | `f__distance_lte=(point, D(m=...))` | `Op::DistanceLte` | not yet translated inside shared members |
+| Geographic | `order_by(Distance('f', point))` | `Order::Distance` | ordering by the distance to a point; not yet translated inside shared members |
 
 | Refused | Instead |
 | --- | --- |
