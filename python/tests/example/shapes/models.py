@@ -47,8 +47,9 @@ class Child(Base):
         return self.name.upper()
 
 
-class Account(AbstractUser):
-    """The field mix of a custom user model; not AUTH_USER_MODEL (there is one per project)."""
+class Account(AbstractUser, SharedModel):
+    """The field mix of a custom user model; not AUTH_USER_MODEL (there is one per project). A
+    SharedModel: its default manager is Django's UserManager, which a member reads through."""
     email = models.EmailField("email address", unique=True)
     groups = models.ManyToManyField(Group, blank=True, related_name="accounts")
     user_permissions = models.ManyToManyField(Permission, blank=True, related_name="accounts")
@@ -101,8 +102,15 @@ class Named(models.Manager):
 
 class Club(SharedModel):
     name = models.CharField(max_length=32)
+    fans = models.ManyToManyField(Account, blank=True, related_name="fan_clubs")
 
     objects = Named()
+
+    @property
+    @shared
+    def fan_count(self) -> int:
+        """A relation to a user model, read through its UserManager."""
+        return self.fans.count()
 
     @expression(Count("membership"))
     def member_count(self) -> int: ...

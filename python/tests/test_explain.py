@@ -69,7 +69,7 @@ def test_the_json_form(capsys):
     assert (found["kind"], found["rust"], found["refused"]) == ("expression", None, None)
     out, _ = explain(capsys, "shop.Shop", "--format", "json")
     found = json.loads(out)
-    assert sorted(found) == ["exported", "fields", "members", "model", "relations", "shared", "table"]
+    assert sorted(found) == ["exported", "fields", "manager", "members", "model", "relations", "shared", "table"]
     assert {"name": "categories", "kind": "many_to_many", "target": "shop.Category", "left_out": None} in found["relations"]
     assert {"name": "products", "kind": "reverse_foreign_key", "target": "shop.Product", "left_out": None} in found["relations"]
     assert {"name": "top_price", "kind": "expression", "refused": None} in found["members"]
@@ -176,3 +176,18 @@ def test_a_model_says_it_is_a_shared_model(capsys):
     assert json.loads(out)["shared"] is True
     out, _ = explain(capsys, "auth.User", "--format", "json")
     assert json.loads(out)["shared"] is False
+
+
+def test_a_models_manager_and_whether_it_is_plain(capsys, settings):
+    # the recheck 2: a manager the tool cannot know is plain is named, and so is one the project
+    # declares plain (ORM_BRIDGE['PLAIN_MANAGERS'])
+    out, _ = explain(capsys, "shapes.Club")
+    assert "manager objects: tests.example.shapes.models.Named (not plain: Named.get_queryset)" in out.splitlines()
+    settings.ORM_BRIDGE = {"PLAIN_MANAGERS": ["tests.example.shapes.models.Named"]}
+    out, _ = explain(capsys, "shapes.Club")
+    assert ("manager objects: tests.example.shapes.models.Named (declared plain: ORM_BRIDGE['PLAIN_MANAGERS'])"
+            in out.splitlines())
+    found = json.loads(explain(capsys, "shapes.Club", "--format", "json")[0])["manager"]
+    assert found == {"name": "objects", "class": "tests.example.shapes.models.Named", "plain": "declared"}
+    # Django's plain manager: no line
+    assert not any(line.startswith("manager ") for line in explain(capsys, "shop.Product")[0].splitlines())

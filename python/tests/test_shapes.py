@@ -154,7 +154,7 @@ def desc():
 
 def test_the_app_is_exported(desc):
     names = {m["name"] for m in desc["models"] if m["app"] == "shapes"}
-    assert names == {"Account", "Account_groups", "Account_user_permissions", "Area", "Base", "Child", "Club",
+    assert names == {"Account", "Account_groups", "Account_user_permissions", "Area", "Base", "Child", "Club", "Club_fans",
                      "Defaults", "Membership", "Mod", "Person", "Person_friends", "Place", "Profile", "Reading",
                      "Token"}
     assert relation(desc, "shapes.Token", "owner")["to"] == "shapes.Account"

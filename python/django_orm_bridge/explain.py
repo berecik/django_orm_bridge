@@ -12,6 +12,7 @@ from django_orm_bridge.models import is_shared_model
 from django_orm_bridge.export import (ExportError, describe, excluded_fields, require_postgresql, secret_fields,
                                      _exported_models, _field, _many_to_many, _member, _relation, _reverse)
 from django_orm_bridge.targets import TargetError
+from django_orm_bridge.translate import declared_plain, plain_reason
 from django_orm_bridge.targets.rust import crate, types
 
 class ExplainError(Exception):
@@ -108,8 +109,17 @@ def model(label: str, database: str = "default") -> dict:
     for m in members_of(cls):
         explained = member(meta.label, m.name, database)
         members.append({"name": m.name, "kind": explained["kind"], "refused": explained["refused"]})
+    manager = cls._default_manager
+    dotted = f"{type(manager).__module__}.{type(manager).__qualname__}"
+    try:
+        reason = plain_reason(manager)
+    except ValueError as error:
+        raise ExplainError(str(error)) from error
+    declared = reason is None and type(manager) in declared_plain()
+    plain = "declared" if declared else ("plain" if reason is None else reason)
     return {"model": meta.label, "table": meta.db_table, "exported": meta.label in labels,
             "shared": is_shared_model(cls),
+            "manager": {"name": manager.name, "class": dotted, "plain": plain},
             "fields": fields, "relations": relations, "members": members}
 
 
@@ -147,4 +157,9 @@ def text(found: dict) -> str:
         lines.append(f"relation {r['name']}: {r['kind']} -> {r['target']}{out}")
     for m in found["members"]:
         lines.append(f"member {m['name']}: {m['kind']}" + (f" (refused: {m['refused']})" if m["refused"] else ""))
+    manager = found.get("manager")
+    if manager and manager["class"] != "django.db.models.manager.Manager":
+        verdict = {"plain": "plain", "declared": "declared plain: ORM_BRIDGE['PLAIN_MANAGERS']"}.get(
+            manager["plain"], f"not plain: {manager['plain']}")
+        lines.append(f"manager {manager['name']}: {manager['class']} ({verdict})")
     return "\n".join(lines)

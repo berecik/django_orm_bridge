@@ -116,14 +116,51 @@ _LAZY = ("all", "filter", "exclude", "order_by", "reverse", "distinct", "none")
 # conditional and the returns of a member ("any": the value has it when some branch has it, "all":
 # only when every branch has it). A fact without a rule here is a test failure.
 FACTS = {
-    "_repeats": "any",        # a filter that can repeat rows, not resolved by distinct()
-    "_distinct": "all",       # distinct() taken (resolves repeats only when every branch took it)
-    "_any_distinct": "any",   # distinct() taken on some branch (values_list then removes duplicates)
-    "_back": "any",           # the many-to-many manager whose join the next filter reuses
-    "_ordered": "all",        # an order: order_by(...) or Meta.ordering
-    "_sliced": "any",         # a slice taken
-    "_manager": "any",        # a bare manager (self.<relation>, Model.objects): its description
+    "repeats": "any",        # a filter that can repeat rows, not resolved by distinct()
+    "distinct": "all",       # distinct() taken (resolves repeats only when every branch took it)
+    "any_distinct": "any",   # distinct() taken on some branch (values_list then removes duplicates)
+    "back": "any",           # the many-to-many manager whose join the next filter reuses
+    "ordered": "all",        # an order: order_by(...) or Meta.ordering
+    "sliced": "any",         # a slice taken
+    "manager": "any",        # a bare manager (self.<relation>, Model.objects): its description
 }
+
+
+class Facts(dict):
+    """The facts of a queryset value, by the names of `FACTS`: a name without a join rule cannot be
+    stored, by any spelling (a fact that the join of branches did not know would be lost)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+        self.update(*args, **kwargs)
+
+    def __setitem__(self, key, value):
+        if key not in FACTS:
+            raise KeyError(f"{key} is not a fact of translate.FACTS (it has no join rule)")
+        super().__setitem__(key, value)
+
+    def update(self, *args, **kwargs):
+        for key, value in dict(*args, **kwargs).items():
+            self[key] = value
+
+    def setdefault(self, key, default=None):
+        if key not in self:
+            self[key] = default
+        return self[key]
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
+
+def F(node, write: bool = False) -> Facts:
+    """The facts of a node (held under its one working key, `_facts`); `write` attaches them."""
+    found = node.get("_facts")
+    if found is None:
+        found = Facts()
+        if write:
+            node["_facts"] = found
+    return found
 # Django's own refusals after a slice (QuerySet._not_support_combined_queries aside).
 _SLICED = {"filter": "Cannot filter a query once a slice has been taken.",
            "exclude": "Cannot filter a query once a slice has been taken.",
@@ -171,10 +208,13 @@ def database(tree) -> str:
 
 
 def _strip(tree):
-    """The tree without the translator's own working keys (`_...`)."""
-    for node in _nodes(tree):
-        for key in [k for k in node if isinstance(k, str) and k.startswith("_")]:
-            del node[key]
+    """The tree without the translator's working key `_facts`; any other `_` key on a node is a fact
+    stored outside `Facts` (without a join rule), which is an error."""
+    nodes = [n for n in _nodes(tree) if not isinstance(n, Facts)]
+    for node in nodes:
+        stray = [k for k in node if isinstance(k, str) and k.startswith("_") and k != "_facts"]
+        assert not stray, f"a fact outside translate.Facts: {stray}"
+        node.pop("_facts", None)
     return tree
 
 
@@ -293,45 +333,97 @@ def _is_relation_name(field, name: str) -> bool:
     return field.many_to_many or field.one_to_many or not field.concrete or field.attname != name
 
 
-# What a manager or its QuerySet class may not override for the stores to have the rows Django has:
-# every method of the shared interface, and the ones Django builds a queryset's rows with.
-_ROW_METHODS = frozenset(interface.QUERYSET) | frozenset(
-    ["get_queryset", "iterator", "_fetch_all", "_filter_or_exclude", "_filter_or_exclude_inplace", "_chain",
-     "_clone", "__len__"])
+# A manager is plain (the rows of its querysets are every row, as the stores have them) only when
+# that is positively known. Django's own classes count only from this allowlist, read in Django's
+# source (6.1 and 5.2): `Manager`, the class it is built from, `BaseManager`, `QuerySet`, and the
+# auth managers, which add methods of their own only (`get_by_natural_key` reads through `get`).
+# Any other class of the manager's, or of its QuerySet class's, may define nothing a plain one has
+# (every name of Django's Manager and QuerySet, `__init__`, `__new__`, `__getattr__`, the
+# iterable class...): only methods and attributes of its own, and `use_in_migrations`.
+_PYTHON_ADDS = frozenset(["__module__", "__qualname__", "__doc__", "__dict__", "__weakref__", "__slots__",
+                          "__annotations__", "__annotate__", "__firstlineno__", "__static_attributes__",
+                          "__orig_bases__", "__classcell__", "__type_params__", "__parameters__",
+                          "__slotnames__"])   # copyreg's cache, as Django copies managers
+_OWN_ALLOWED = frozenset(["use_in_migrations", "_queryset_class"])   # the QuerySet class is judged itself
 
 
-def overridden(manager) -> str | None:
-    """`<Class>.<method>` when the manager's class, or the QuerySet class it builds, overrides a
-    method that changes what a queryset returns (Django's own classes do not count); None for a
-    plain manager."""
-    def own(cls):
+def _plain_django():
+    # Manager, the class it is built from, BaseManager, QuerySet and their own bases (AltersData)
+    found = set(dj.Manager.__mro__) | set(dj.QuerySet.__mro__)
+    try:
+        from django.contrib.auth.base_user import BaseUserManager
+        from django.contrib.auth.models import UserManager
+    except (ImportError, RuntimeError):   # django.contrib.auth not installed
+        return found
+    return found | {BaseUserManager, UserManager}
+
+
+def _taken() -> frozenset:
+    return (frozenset(dir(dj.Manager)) | frozenset(dir(dj.QuerySet))
+            | {"__init__", "__new__", "__getattr__", "__getattribute__", "_iterable_class", "_fetch_all"}) \
+        - _PYTHON_ADDS - _OWN_ALLOWED
+
+
+def declared_plain() -> set:
+    """The manager classes `ORM_BRIDGE["PLAIN_MANAGERS"]` declares plain (the project asserts that they
+    return every row); a ValueError for an entry that does not import or is no manager class."""
+    from django.conf import settings
+    from django.utils.module_loading import import_string
+
+    found = set()
+    for entry in (getattr(settings, "ORM_BRIDGE", None) or {}).get("PLAIN_MANAGERS", []):
+        try:
+            cls = import_string(entry)
+        except ImportError as error:
+            raise ValueError(f"ORM_BRIDGE['PLAIN_MANAGERS'] names '{entry}', which does not import: {error}") from error
+        if not (isinstance(cls, type) and issubclass(cls, BaseManager)):
+            raise ValueError(f"ORM_BRIDGE['PLAIN_MANAGERS'] names '{entry}', which is not a manager class")
+        found.add(cls)
+    return found
+
+
+def plain_reason(manager) -> str | None:
+    """None when the manager is plain; else `<Class>.<name>`, what disqualifies it."""
+    if type(manager) in declared_plain():
+        return None
+    plain, taken = _plain_django(), _taken()
+
+    def judge(cls):
         for klass in cls.__mro__:
-            if klass.__module__.startswith("django."):
+            if klass in plain:
                 continue
-            found = next((n for n in vars(klass) if n in _ROW_METHODS), None)
+            # a `from_queryset` class's proxies of its QuerySet's methods: judged by the QuerySet class
+            qs = vars(klass).get("_queryset_class")
+            found = next((n for n, v in vars(klass).items() if n in taken
+                          and not (qs is not None and getattr(v, "__wrapped__", None) is getattr(qs, n, None))), None)
             if found:
                 return f"{klass.__name__}.{found}"
+            # a class of Django off the allowlist; a `from_queryset` class is made in Django's module
+            if klass.__module__.startswith("django.") and "_queryset_class" not in vars(klass):
+                return f"{klass.__module__}.{klass.__qualname__}: a manager of Django not known to return every row"
         return None
 
-    return own(type(manager)) or own(getattr(manager, "_queryset_class", dj.QuerySet))
+    return judge(type(manager)) or judge(getattr(manager, "_queryset_class", dj.QuerySet))
 
 
-def _unresolved(node):
+def _dotted(cls) -> str:
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
+_PLAIN_HINT = "or declare the manager in ORM_BRIDGE['PLAIN_MANAGERS'] if it returns every row"
+
+
+def _unresolved(facts: Facts):
     """The repeat a queryset value still has (none once `distinct()` is taken)."""
-    return None if node.get("_distinct") else node.get("_repeats")
+    return None if facts.get("distinct") else facts.get("repeats")
 
 
-def _facts(node) -> dict:
-    """The facts a queryset node holds."""
-    return {fact: node[fact] for fact in FACTS if node.get(fact)}
-
-
-def _joined(*nodes) -> dict:
-    """The facts of a value that is one of `nodes` (the branches of a conditional, the returns of a
+def _joined(*all_facts: Facts) -> Facts:
+    """The facts of a value that is one of several (the branches of a conditional, the returns of a
     member), by the rules of `FACTS`."""
-    found = {}
+    found = Facts()
     for fact, rule in FACTS.items():
-        values = [_unresolved(n) if fact == "_repeats" else n.get(fact) for n in nodes]
+        values = [_unresolved(f) if fact == "repeats" else f.get(fact) for f in all_facts]
         value = next((v for v in values if v), None) if rule == "any" else all(values)
         if value:
             found[fact] = value
@@ -445,10 +537,10 @@ class _Translator:
         if _is_queryset(self.annotation) and self.result_facts:
             self.facts_of_result = _joined(*self.result_facts)
             # what a caller in another model needs to know of the queryset (additive key)
-            tree["queryset"] = {"ordered": bool(self.facts_of_result.get("_ordered")),
-                                "sliced": bool(self.facts_of_result.get("_sliced")),
-                                "distinct": bool(self.facts_of_result.get("_any_distinct")),
-                                "sticky": self.facts_of_result["_back"][0] if self.facts_of_result.get("_back")
+            tree["queryset"] = {"ordered": bool(self.facts_of_result.get("ordered")),
+                                "sliced": bool(self.facts_of_result.get("sliced")),
+                                "distinct": bool(self.facts_of_result.get("any_distinct")),
+                                "sticky": self.facts_of_result["back"][0] if self.facts_of_result.get("back")
                                 else None}
         return _strip(tree)
 
@@ -559,8 +651,8 @@ class _Translator:
 
     def bare_manager(self, node, at):
         """A related manager or `Model.objects` used as a value: Python holds a manager there."""
-        if node.get("_manager"):
-            what = node["_manager"]
+        if F(node).get("manager"):
+            what = F(node)["manager"]
             self.fail(at, f"{what} is a manager: use {what}.all()")
 
     def returned(self, statement, narrowed) -> dict:
@@ -571,7 +663,7 @@ class _Translator:
         self.bare_manager(node, statement)
         if _is_queryset(node["type"]):
             self.consume(node)
-            self.result_facts.append(_facts(node))
+            self.result_facts.append(Facts(F(node)))
         t, a = node["type"], self.annotation
         if t is NONE and _is_optional(a):
             _settle(node, a)
@@ -591,7 +683,7 @@ class _Translator:
             _settle(other, t)
         node = {"op": "if", "type": t, "test": test, "then": then, "else": other}
         if _is_queryset(t):
-            node.update(_joined(then, other))
+            F(node, True).update(_joined(F(then), F(other)))
         return node
 
     # --- None-safety --------------------------------------------------------------------------
@@ -678,7 +770,7 @@ class _Translator:
             if _is_optional(t) and "$" + e.id in narrowed:
                 t = t["optional"]
             node = {"op": "local", "name": e.id, "type": t}
-            node.update(_facts(value))
+            F(node, True).update(F(value))
             return node
         if e.id == self.self_name:
             self.unsupported(e)
@@ -783,18 +875,20 @@ class _Translator:
         # Django's related managers read the target's default manager, a related row its base one
         many = kind in ("reverse", "many_to_many")
         manager = target._default_manager if many else target._base_manager
-        changed = overridden(manager)
+        changed = self.plain(manager, e)
         if changed:
             which = "default" if many else "base"
-            self.fail(e, f"self.{name} reads {label} through its {which} manager {type(manager).__name__}, a custom "
-                         f"manager whose rows Rust does not know ({changed}): use {target.__name__}.shared.filter(...)")
+            self.fail(e, f"self.{name} reads {label} through its {which} manager {_dotted(type(manager))}, a custom "
+                         f"manager whose rows Rust does not know ({changed}): use {target.__name__}.shared.filter(...), "
+                         + _PLAIN_HINT)
         if many:
             node = {"op": "queryset", "source": "relation", "relation": name, "kind": kind, "model": label,
-                    "type": {"queryset": label}, "_manager": f"self.{name}", "_ordered": bool(target._meta.ordering)}
+                    "type": {"queryset": label}}
+            F(node, True).update(manager=f"self.{name}", ordered=bool(target._meta.ordering))
             if kind == "many_to_many":
                 # the relation from the target back to this model, through the same table
                 back = obj.related_query_name() if not isinstance(obj, ForeignObjectRel) else obj.field.name
-                node["_back"] = (back, f"self.{name}")
+                F(node, True)["back"] = (back, f"self.{name}")
             return node
         null = kind != "reverse_one_to_one" and obj.null
         t = {"model": label}
@@ -848,11 +942,17 @@ class _Translator:
             self.reach(e, what, model)
         found = {**node, "database": used, "of": of, "type": callee.annotation}
         if _is_queryset(callee.annotation):   # the returned queryset's facts reach the caller
-            facts = getattr(callee, "facts_of_result", {})
-            found.update({k: v for k, v in facts.items() if v})
-            if facts.get("_back"):
-                found["_back"] = (facts["_back"][0], f"{what} (from {facts['_back'][1]})")
+            facts = getattr(callee, "facts_of_result", Facts())
+            F(found, True).update({k: v for k, v in facts.items() if v})
+            if facts.get("back"):
+                F(found)["back"] = (facts["back"][0], f"{what} (from {facts['back'][1]})")
         return found
+
+    def plain(self, manager, at):
+        try:
+            return plain_reason(manager)
+        except ValueError as error:   # ORM_BRIDGE['PLAIN_MANAGERS'] names a wrong class
+            self.fail(at, str(error))
 
     def manager(self, model, e):
         """`Model.shared` or `Model.objects`: every row of the model."""
@@ -861,15 +961,15 @@ class _Translator:
             self.unsupported(e)
         self.reach(e, name, model)
         label = model._meta.label
-        node = {"op": "queryset", "source": "manager", "model": label, "type": {"queryset": label},
-                "_ordered": bool(model._meta.ordering)}
+        node = {"op": "queryset", "source": "manager", "model": label, "type": {"queryset": label}}
+        F(node, True)["ordered"] = bool(model._meta.ordering)
         if e.attr == "objects":
             objects = model._meta.managers_map.get("objects")
-            changed = overridden(objects) if objects is not None else "objects"
+            changed = self.plain(objects, e) if objects is not None else "objects"
             if changed:
                 self.fail(e, f"{name} is a custom manager, whose rows Rust does not know ({changed}): "
-                             f"use {e.value.id}.shared")
-            node["_manager"] = name
+                             f"use {e.value.id}.shared, " + _PLAIN_HINT)
+            F(node)["manager"] = name
         return node
 
     def field(self, name, e, narrowed, model=None, of=None):
@@ -1048,27 +1148,28 @@ class _Translator:
 
     def chained(self, x, fn, **more) -> dict:
         node = {"op": "qs_call", "fn": fn, "qs": x, **more, "type": x["type"]}
-        node.update({k: v for k, v in _facts(x).items() if k != "_manager"})   # a method call takes the manager
+        facts = F(node, True)
+        facts.update({k: v for k, v in F(x).items() if k != "manager"})   # a method call takes the manager
         if fn == "distinct":
-            node["_distinct"] = node["_any_distinct"] = True
+            facts.update(distinct=True, any_distinct=True)
         if fn == "order_by":
-            node["_ordered"] = bool(more["keys"])
+            facts["ordered"] = bool(more["keys"])
         elif fn == "none":
-            node["_ordered"] = True   # no rows: any order
+            facts["ordered"] = True   # no rows: any order
         elif fn == "slice":
-            node["_sliced"] = True
+            facts["sliced"] = True
         return node
 
     def lazy(self, x, name, e, model, narrowed):
-        if x.get("_sliced") and name in _SLICED:
+        if F(x).get("sliced") and name in _SLICED:
             self.fail(e, _SLICED[name])
         if name in ("filter", "exclude"):
             if not e.args and not e.keywords:
                 return self.chained(x, "all")
-            cond, repeats = self.conditions(model, e, name, x.get("_back"), narrowed)
+            cond, repeats = self.conditions(model, e, name, F(x).get("back"), narrowed)
             node = self.chained(x, name, cond=cond)
-            if repeats and not node.get("_repeats"):
-                node["_repeats"] = (self.line(e), repeats)
+            if repeats and not F(node).get("repeats"):
+                F(node)["repeats"] = (self.line(e), repeats)
             return node
         if name == "order_by":
             if e.keywords:
@@ -1090,7 +1191,7 @@ class _Translator:
             self.fail(e, f"QuerySet[{ast.unparse(s)}] is not in the shared interface: use [a:b] or first()")
         if s.step is not None:
             self.fail(e, "QuerySet[a:b:step] is not in the shared interface: use [a:b]")
-        if not x.get("_ordered"):
+        if not F(x).get("ordered"):
             # Django gives the rows in the database's order, the stores by key: the result differs
             self.fail(e, "a slice of a queryset without an order: add order_by(...) before slicing")
 
@@ -1106,8 +1207,8 @@ class _Translator:
     def consume(self, x):
         """A queryset whose rows are read or returned: refused when Django can repeat a row that
         the stores give once (a filter across a multi-valued relation, no `distinct()`)."""
-        if x.get("_repeats") and not x.get("_distinct"):
-            line, text = x["_repeats"]
+        if F(x).get("repeats") and not F(x).get("distinct"):
+            line, text = F(x)["repeats"]
             raise TranslationError(self.path, line, f"{text} can repeat a row, which the stores give once: "
                                                     "add .distinct()")
 
@@ -1115,22 +1216,22 @@ class _Translator:
         model = model or apps.get_model(x["type"]["queryset"])
         label = model._meta.label
         node = {"op": "qs_eval", "fn": name, "qs": x}
-        if x.get("_sliced") and (name == "last" or (name == "get" and (e.args or e.keywords))):
+        if F(x).get("sliced") and (name == "last" or (name == "get" and (e.args or e.keywords))):
             self.fail(e, _SLICED[name])
-        if name in ("list", "values_list") and not x.get("_ordered"):
+        if name in ("list", "values_list") and not F(x).get("ordered"):
             # Django's rows come in the database's order, the stores' by key: the sequences differ
             self.fail(e or self.list_call, f"{name}(...) of a queryset without an order: add order_by(...) before it")
-        if name == "values_list" and x.get("_any_distinct"):
+        if name == "values_list" and F(x).get("any_distinct"):
             self.fail(e, f"values_list({e.args[0].value if e.args and isinstance(e.args[0], ast.Constant) else '...'!r}) "
                          "of a distinct() queryset is not translated: Django removes duplicate values there, the "
                          "stores give one value per row")
         if e is None:
             pass
         elif name == "get" and (e.args or e.keywords):
-            cond, repeats = self.conditions(model, e, "get", x.get("_back"), narrowed)
+            cond, repeats = self.conditions(model, e, "get", F(x).get("back"), narrowed)
             node["cond"] = cond
-            if repeats and not x.get("_distinct"):
-                x = {**x, "_repeats": x.get("_repeats") or (self.line(e), repeats)}
+            if repeats and not F(x).get("distinct"):
+                x = {**x, "_facts": Facts({**F(x), "repeats": F(x).get("repeats") or (self.line(e), repeats)})}
         elif name == "values_list":
             node["field"], t = self.values_list(model, e)
         elif e.args or e.keywords:

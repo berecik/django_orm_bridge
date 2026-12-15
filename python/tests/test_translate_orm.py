@@ -398,8 +398,9 @@ def test_refusals_name_the_interface(source, message):
 
 
 def test_a_custom_default_manager_is_refused():
-    assert refused("def f(self) -> int:\n    return Club.objects.count()\n", Club=Club) == \
-        "Club.objects is a custom manager, whose rows Rust does not know (Named.get_queryset): use Club.shared"
+    assert refused("def f(self) -> int:\n    return Club.objects.count()\n", Club=Club) == (
+        "Club.objects is a custom manager, whose rows Rust does not know (Named.get_queryset): use Club.shared, or "
+        "declare the manager in ORM_BRIDGE['PLAIN_MANAGERS'] if it returns every row")
 
 
 def test_members_that_call_each_other_are_refused():
@@ -472,8 +473,8 @@ def test_a_relation_to_a_model_whose_default_manager_filters_is_refused(settings
 
     settings.INSTALLED_APPS = [*settings.INSTALLED_APPS, "tests.example.checked"]
     assert refused("def f(self) -> int:\n    return self.clubs.count()\n", apps.get_model("checked", "Fan")) == (
-        "self.clubs reads shapes.Club through its default manager Named, a custom manager whose rows Rust does not "
-        "know (Named.get_queryset): use Club.shared.filter(...)")
+        "self.clubs reads shapes.Club through its default manager tests.example.shapes.models.Named, a custom manager "
+        "whose rows Rust does not know (Named.get_queryset): " + PLAIN_HINT.format(model="Club"))
 
 
 def test_list_of_a_queryset(paths):
@@ -631,15 +632,18 @@ def test_distinct_reaches_values_list_through_a_conditional_and_a_member(source)
 
 
 def test_every_fact_of_a_queryset_has_a_join_rule():
-    # a fact the translator writes on a queryset node and the join of branches does not know
-    # would be lost through a conditional or a member (N1): the source must name only known facts
-    import pathlib
-    import django_orm_bridge.translate as module
+    # the recheck 2, M1: the facts live in `Facts`, which refuses a name without a join rule by
+    # every spelling, and no other working key may sit on a node (checked on every translation)
+    from django_orm_bridge.translate import FACTS, Facts, _strip
 
-    source = pathlib.Path(module.__file__).read_text()
-    written = set(re.findall(r'\["(_[a-z_]+)"\]\s*=', source)) | set(re.findall(r'"(_[a-z_]+)":', source))
-    assert written <= set(module.FACTS), written - set(module.FACTS)
-    assert set(module.FACTS) == {"_repeats", "_distinct", "_any_distinct", "_back", "_ordered", "_sliced", "_manager"}
+    assert set(FACTS) == {"repeats", "distinct", "any_distinct", "back", "ordered", "sliced", "manager"}
+    for write in (lambda f: f.__setitem__("grouped", 1), lambda f: f.update(grouped=1),
+                  lambda f: f.update({"grouped": 1}), lambda f: f.setdefault("grouped", 1),
+                  lambda f: f.__ior__({"grouped": 1}), lambda f: Facts(grouped=1)):
+        with pytest.raises(KeyError, match="grouped is not a fact"):
+            write(Facts())
+    with pytest.raises(AssertionError, match="_grouped"):
+        _strip({"op": "queryset", "_grouped": True})
 
 
 @pytest.mark.parametrize("source, message", [
@@ -662,20 +666,75 @@ def test_list_of_a_manager_is_refused(source):
         f"{what} is a manager: use {what}.all()"
 
 
+PLAIN_HINT = "use {model}.shared.filter(...), or declare the manager in ORM_BRIDGE['PLAIN_MANAGERS'] if it returns every row"
+
+
 def test_a_manager_that_overrides_a_queryset_method_is_refused(settings):
-    # N4: a default manager is plain only when it overrides nothing that changes the rows
+    # N4 and the recheck 2's P1: a default manager is plain only when that is positively known
     from django.apps import apps
 
     settings.INSTALLED_APPS = [*settings.INSTALLED_APPS, "tests.example.checked"]
-    for name, overridden in [("sneaky", "AllFilters.all"), ("custom_qs", "FilteringQuerySet.filter")]:
-        assert refused(f"def f(self) -> int:\n    return self.{name}.all().count()\n",
-                       apps.get_model("checked", "Watcher")) == (
-            f"self.{name} reads checked.{'Sneaky' if name == 'sneaky' else 'CustomQs'} through its default manager "
-            f"{'AllFilters' if name == 'sneaky' else 'FilteringManager'}, a custom manager whose rows Rust does not "
-            f"know ({overridden}): use {'Sneaky' if name == 'sneaky' else 'CustomQs'}.shared.filter(...)")
-    # one that overrides nothing of the kind is plain
-    assert database(tree(define("def f(self) -> int:\n    return self.quiets.count()\n"),
+    watcher = apps.get_model("checked", "Watcher")
+    for name, model, manager, why in [
+            ("sneaky", "Sneaky", "tests.example.checked.models.AllFilters", "AllFilters.all"),
+            ("custom_qs", "CustomQs", "django.db.models.manager.FilteringManager", "FilteringQuerySet.filter"),
+            # Django's own CurrentSiteManager filters by SITE_ID: not on the allowlist
+            ("onsite", "OnSite", "django.contrib.sites.managers.CurrentSiteManager",
+             "CurrentSiteManager.__init__")]:
+        assert refused(f"def f(self) -> int:\n    return self.{name}.all().count()\n", watcher) == (
+            f"self.{name} reads checked.{model} through its default manager {manager}, a custom manager whose rows "
+            f"Rust does not know ({why}): " + PLAIN_HINT.format(model=model))
+    # a project manager with methods of its own only is plain
+    assert database(tree(define("def f(self) -> int:\n    return self.quiets.count()\n"), watcher)) == "async"
+
+
+def test_what_makes_a_manager_plain():
+    from django.db import models
+    from django.db.models.manager import BaseManager
+
+    from django_orm_bridge.translate import plain_reason
+
+    def manager(name, **body):
+        return type(name, (models.Manager,), {"__module__": "project.managers", **body})()
+
+    def queryset_manager(name, **body):
+        return type(name, (models.QuerySet,), {"__module__": "project.managers", **body}).as_manager()
+
+    assert plain_reason(models.Manager()) is None
+    assert plain_reason(manager("Extras", use_in_migrations=True, named=lambda self, n: self.filter(n=n))) is None
+    assert plain_reason(queryset_manager("ExtraQs", recent=lambda self: self.order_by("-id"))) is None
+    for found, expected in [
+            (manager("A", get_queryset=lambda self: None), "A.get_queryset"),
+            (manager("B", count=lambda self: 0), "B.count"),
+            (manager("C", __init__=lambda self: None), "C.__init__"),
+            (manager("D", __new__=lambda cls, *a, **k: object.__new__(cls)), "D.__new__"),
+            (manager("E", __getattr__=lambda self, n: None), "E.__getattr__"),
+            (manager("F", _clone=lambda self: None), "F._clone"),
+            (manager("G", _insert=lambda self, *a, **k: None), "G._insert"),
+            (queryset_manager("H", _iterable_class=object), "H._iterable_class"),
+            (queryset_manager("I", __init__=lambda self, *a, **k: None), "I.__init__"),
+            (queryset_manager("J", _fetch_all=lambda self: None), "J._fetch_all")]:
+        assert plain_reason(found) == expected, found
+    # a class of Django not on the allowlist is not plain
+    from django.contrib.sites.managers import CurrentSiteManager
+    assert plain_reason(CurrentSiteManager()) == "CurrentSiteManager.__init__"
+    assert plain_reason(type("K", (BaseManager.from_queryset(models.QuerySet),), {})()) is None
+
+
+def test_plain_managers_the_project_declares(settings):
+    from django.apps import apps
+
+    from django_orm_bridge.export import ExportError, describe
+
+    settings.INSTALLED_APPS = [*settings.INSTALLED_APPS, "tests.example.checked"]
+    settings.ORM_BRIDGE = {"PLAIN_MANAGERS": ["tests.example.checked.models.AllFilters"]}
+    assert database(tree(define("def f(self) -> int:\n    return self.sneaky.count()\n"),
                          apps.get_model("checked", "Watcher"))) == "async"
+    for entry, message in [("no.such.Manager", "which does not import"),
+                           ("tests.example.checked.models.Watcher", "which is not a manager class")]:
+        settings.ORM_BRIDGE = {"PLAIN_MANAGERS": [entry]}
+        with pytest.raises(ExportError, match=re.escape(f"ORM_BRIDGE['PLAIN_MANAGERS'] names '{entry}', {message}")):
+            describe()
 
 
 @pytest.mark.parametrize("model, source, message", [
@@ -692,3 +751,12 @@ def test_a_manager_that_overrides_a_queryset_method_is_refused(settings):
 def test_self_as_a_value_where_django_takes_it(model, source, message):
     assert refused(f"def f(self) -> int:\n    {source}\n", {"Shop": Shop, "Category": Category}[model],
                    Product=Product) == message
+
+
+def test_a_relation_to_a_user_model_reads_through_usermanager():
+    # Django's UserManager is on the allowlist: a many-to-many to the user model is accepted (and
+    # in the proof: shapes.Club.fan_count)
+    from tests.example.shapes.models import Account
+
+    assert type(Account._default_manager).__name__ == "UserManager"
+    assert database(tree_of(Club, "fan_count")) == "async"

@@ -150,3 +150,6 @@ def member_rows(shops):
     juice = Category.objects.create(slug="juice", parent=Category.objects.get(slug="food"))
     shops[2].categories.add(juice)
     shops[3].categories.add(Category.objects.get(slug="drinks"))
+    # a club with two fans, one without (Club.fan_count reads through the user model's UserManager)
+    from tests.example.shapes.models import Account, Club
+    Club.objects.get(name="Chess").fans.add(*Account.objects.filter(username__in=["ann", "bob"]))

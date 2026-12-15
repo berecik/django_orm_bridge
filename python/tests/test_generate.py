@@ -231,7 +231,7 @@ def test_module_names(crate):
         "rules/keeper.rs", "rules/limited.rs", "rules/mod.rs", "rules/node.rs", "rules/passport.rs", "rules/person.rs", "rules/pet.rs",
         "rules/region.rs", "rules/song.rs", "rules/x.rs",
         "shapes/account.rs", "shapes/account_groups.rs", "shapes/account_user_permissions.rs", "shapes/area.rs",
-        "shapes/base.rs", "shapes/child.rs", "shapes/club.rs", "shapes/defaults.rs", "shapes/membership.rs",
+        "shapes/base.rs", "shapes/child.rs", "shapes/club.rs", "shapes/club_fans.rs", "shapes/defaults.rs", "shapes/membership.rs",
         "shapes/mod.rs", "shapes/mod_.rs", "shapes/person.rs", "shapes/person_friends.rs", "shapes/place.rs",
         "shapes/profile.rs", "shapes/reading.rs", "shapes/token.rs",
         "shop/category.rs", "shop/mod.rs", "shop/product.rs", "shop/shop.rs", "shop/shop_categories.rs",

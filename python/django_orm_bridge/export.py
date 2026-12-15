@@ -18,7 +18,7 @@ from django.db.models.fields import NOT_PROVIDED
 from .decorators import members_of
 from .fields import class_path
 from .models import is_shared_model
-from .translate import database, TranslationError, returns_of, translate
+from .translate import database, declared_plain, TranslationError, returns_of, translate
 
 # The version of the description's shape; a generator refuses a description of another one.
 # 2 (0.3): many-to-many entries name their through model's relations (`through_fields`).
@@ -45,6 +45,10 @@ def describe(using: str = "default") -> dict:
     # checked even when no exported model has one
     _samples()
     model_entries("SMOKE_SKIP")
+    try:
+        declared_plain()
+    except ValueError as error:
+        raise ExportError(str(error)) from error
     both = {_column_of(_model_named(label), name) for label, name in field_entries("SECRET_FIELDS")} & \
         {_column_of(_model_named(label), name) for label, name in field_entries("NOT_SECRET_FIELDS")}
     for label, name in sorted(both):
@@ -84,7 +88,7 @@ def _entries(config, key) -> set:
 
 # The keys of the `ORM_BRIDGE` setting; another one stops, so a misspelt key is not ignored.
 SETTING_KEYS = ("INCLUDE", "EXCLUDE", "EXCLUDE_FIELDS", "SECRET_FIELDS", "NOT_SECRET_FIELDS", "TYPES", "SAMPLES",
-                "SMOKE_SKIP")
+                "SMOKE_SKIP", "PLAIN_MANAGERS")
 
 
 def config() -> dict:

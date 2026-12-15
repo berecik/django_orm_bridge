@@ -1,8 +1,8 @@
 """Models that deserve each system check of django_orm_bridge; the app is installed only by the
 tests of the checks (tests/test_checks.py), and has no tables."""
 
+from django.contrib.sites.managers import CurrentSiteManager
 from django.db import models
-
 from django.db.models import Count
 
 from django_orm_bridge import expression, shared
@@ -131,3 +131,10 @@ class Quiet(SharedModel):
     watcher = models.ForeignKey(Watcher, on_delete=models.CASCADE, related_name="quiets")
     name = models.CharField(max_length=8)
     objects = Helpful()
+
+
+class OnSite(SharedModel):
+    """Django's own CurrentSiteManager, which filters by SITE_ID (the recheck 2, P1)."""
+    watcher = models.ForeignKey(Watcher, on_delete=models.CASCADE, related_name="onsite")
+    site = models.IntegerField(default=1)
+    objects = CurrentSiteManager("site")
