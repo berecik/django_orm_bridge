@@ -95,6 +95,11 @@ view = shared_view(Shop.objects.get(name="Corner"))
 assert view.products.filter(price_cents__gt=300).count() == 1
 ```
 
+The view is Django's queryset API, not another one: a member answers on it what it answers on the
+plain instance (a many-to-many manager's queryset is the manager's own, so the next filter reuses
+its join as in Django), which a test checks for every member of the proof. The proof itself
+(`orm_bridge parity`) runs the members on the plain instance.
+
 The limit: the view protects what the member reaches through `self`. A member that imports a
 model and calls `Model.objects` itself, or reaches Django another way, is not seen by the view; the
 system checks below read the source for that, and the translator refuses what it cannot carry.
@@ -142,7 +147,7 @@ to be confused with the generated Rust trait `<Model>Like`, "the interface of a 
 | Queryset, evaluating | `qs.last()` | `QuerySet::last` |  |
 | Queryset, evaluating | `qs.count()` | `QuerySet::count` |  |
 | Queryset, evaluating | `qs.exists()` | `QuerySet::exists` |  |
-| Queryset, evaluating | `list(qs), for row in qs` | `QuerySet::to_vec` |  |
+| Queryset, evaluating | `list(qs)` | `QuerySet::to_vec` | the rows; a for loop over a queryset is not translated |
 | Queryset, evaluating | `qs.values_list(field, flat=True)` | `QuerySet::values_list` | one own field, flat=True |
 | Queryset writes | `Model.shared.create(**fields)` | `QuerySet::create` | values, not expressions; not yet translated inside shared members |
 | Queryset writes | `qs.update(**fields)` | `QuerySet::update` | own fields; values, not F expressions; not yet translated inside shared members |

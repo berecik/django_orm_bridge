@@ -79,7 +79,7 @@ class Author(models.Model):
 On a `SharedModel` a `@shared` member may use the model's relations, `Model.shared`, filters
 with lookups and `Q`, `count`/`exists`/`first`/`get`/`values_list` and other members; in Rust it
 takes the store (`shop.leaf_categories(&store).await?`). A filter across a multi-valued relation
-needs `.distinct()`; writes are refused in 0.4. Test it on `shared_view(instance)`;
+needs `.distinct()`; writes are refused in 0.4. Test it on the instance and on `shared_view(instance)` (same answers, calls outside the interface refused);
 `manage.py check` reports what cannot be translated (E001), a reached model that is not a
 `SharedModel` (E002), and a database member on a plain model (W001).
 

@@ -20,8 +20,10 @@ The list of changes of each release is in [CHANGELOG.md](../CHANGELOG.md).
    - In Rust it is `Option<String>` (was `String`): `None` means "not read". Read it as
      `user.password.as_deref()`; set it as `Some(hash)`. `New` keeps it as `String`, and its JSON
      form must hold it (a missing one is an error, never an empty value).
-   - It is no longer in the JSON form (`serde_json`, `parity --rows`), and `Debug` prints
-     `<secret>`. Code that sent a user row as JSON and expected the hash in it no longer gets it.
+   - It is no longer in the JSON form (`serde_json`, `parity --rows`, `MemoryStore::rows_json`), and
+     `Debug` prints `<secret>`. Code that sent a user row as JSON and expected the hash in it no
+     longer gets it; rows a program saved with `rows_json` and loads again with `load_json` hold it
+     as `None`, and such a row cannot be inserted as a new row (a new row needs its secret).
    - A query that filters by it keeps working on a store, but has no JSON form and prints
      `<secret>` ([queries.md](queries.md#a-secret-field-in-a-query)): code that serialised such a
      query (to send it, or as a cache key) gets an error. `Cond` has the new variant `Secret`; a

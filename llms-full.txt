@@ -1003,7 +1003,7 @@ What is accepted, beyond the table above:
 |---|---|
 | Querysets | `self.<reverse or many-to-many relation>` followed by a method, `<SharedModel>.shared`, `<SharedModel>.objects` (Django's own manager only: a custom one is refused), another member that returns a queryset |
 | Lazy methods | `all()`, `filter(...)`, `exclude(...)`, `order_by("f", "-f", "<@expression member>", "pk")`, `reverse()`, `distinct()`, `none()`, `[a:b]` with literal integers from 0 |
-| Evaluating | `count()` (`int`), `exists()` (`bool`), `first()`, `last()` (`Model \| None`), `get(...)` (`Model`), `list(qs)` (`list[Model]`), `values_list("f", flat=True)` and `list(...)` of it (`list[T]` of an `int`, `float`, `bool` or `str` column) |
+| Evaluating | `count()` (`int`), `exists()` (`bool`), `first()`, `last()` (`Model \| None`), `get(...)` (`Model`), `list(qs)` (`list[Model]`; a `for` loop is not translated), `values_list("f", flat=True)` and `list(...)` of it (`list[T]` of an `int`, `float`, `bool` or `str` column) |
 | Conditions | keyword lookups of the interface on an own column, an `@expression` member or one relation deep, and `Q(...)` with `&`, `\|`, `~`; values: literals, a literal list for `__in` and a pair for `__range`, or a value of the subset of the field's kind (`self.shop_id`, a local) |
 | Relations | `self.<foreign key or one-to-one>` and `self.<reverse one-to-one>` (the related row), then a field or a member of it; `self.<relation> is None` and a narrowed `self.<relation>.f` for a nullable key |
 | Members | another `@shared` member (a property read, a method called), native or generated, of `self` or of a related row; an `@expression` member annotated `int`, `float`, `bool` or `str` (or `\| None`) |
@@ -1024,7 +1024,32 @@ differs (`export --check` says so).
 per matching related row, unless the queryset is `distinct()`. A `filter` across a reverse or
 many-to-many relation that can repeat a row is refused unless the chain has `.distinct()`
 somewhere; conditions that cannot repeat a row need none: `rel__isnull=True` and a negated lookup
-(`exclude(...)`, `~Q(...)`), which Django writes as a subquery.
+(`exclude(...)`, `~Q(...)`), which Django writes as a subquery. Whether a queryset can repeat rows
+belongs to the value: it is carried through locals, through both branches of a conditional
+(`a if c else b` repeats when either does) and through a member that returns a queryset, and is
+checked wherever the rows are read or returned. The rule is strict: `exists()`, `first()` and
+`last()`, whose answer a repeated row cannot change, need `.distinct()` too. `values_list(f,
+flat=True)` of a `distinct()` queryset is refused: Django removes duplicate **values** there
+(`SELECT DISTINCT` on the column), the stores give one value per row.
+
+**Orders and slices.** A slice needs an order: Django gives the rows of an unordered queryset in
+the database's order, the stores by key, so `qs[a:b]` is accepted only after `order_by(...)` or on a
+model with `Meta.ordering` (`a slice of a queryset without an order: add order_by(...) before
+slicing`). What Django refuses after a slice is refused with Django's message (`filter`, `exclude`,
+`get(...)`, `order_by`, `reverse`, `last`, `distinct`). `first()` and `last()` of an unordered
+queryset order by the key, as Django does. The stores add the key as the last ordering key, Django
+does not: order totally (end with a unique key, `order_by("price", "id")`) wherever ties can occur.
+
+**Managers.** A member sees every row of a related model only through Django's plain managers:
+`self.<reverse or many-to-many relation>` reads the target's default manager in Django, a related
+row its base manager; a relation to a model whose manager is a custom one (one that leaves rows
+out) is refused, as `Model.objects` with a custom manager is (`self.<relation> reads <app.Model>
+through its default manager <Manager>, a custom manager whose rows Rust does not know: use
+<Model>.shared.filter(...)`). `<Model>.shared` is always every row.
+
+**Values.** `filter(shop=self)` compares with the row's key, as Django does; `rel__pk` names the
+related model's key. A local named as Rust reserves (`Ok`, `Some`, `Err`, `super`, `crate`, `Self`,
+`store`, `key`) gets `_` appended in Rust; a local read once as the result is inlined.
 
 **How it is printed.** How a member uses the store is in its description (`"database"`): `none`
 (pure: the signature of 0.3, `fn name(&self) -> T`), `queryset` (it only builds a queryset:
@@ -1068,6 +1093,15 @@ The refusals of this part, each prefixed with `<file>:<line>: `:
   an __in list across a relation is not translated`
 - `<key>: a value for a <field class> is not translated (only isnull)`; `<key>: a <type> value for
   a <kind> field`; `<key>=None: None is asked with __isnull=True`
+- `values_list('<f>') of a distinct() queryset is not translated: Django removes duplicate values
+  there, the stores give one value per row`; `a slice of a queryset without an order: add
+  order_by(...) before slicing`; Django's own `Cannot filter a query once a slice has been taken.`
+  (and `reorder`, `reverse`, `create distinct fields`)
+- `self.<relation> reads <app.Model> through its default manager <Manager>, a custom manager whose
+  rows Rust does not know: use <Model>.shared.filter(...)` (a related row: its base manager)
+- `<expr> can be None here; handle None first` (also `self.products.first()`); `self.<member> is an
+  @expression member, read again each time: assign it to a local and narrow the local`
+- a write as a statement (`self.save()`) is refused as the entry it is, as in an expression
 - `self.<relation> is a manager: use self.<relation>.all()`; `<Model>.objects is a custom manager,
   whose rows Rust does not know: use <Model>.shared`
 - `QuerySet.__bool__ is not in the shared interface: use exists()`; `QuerySet[<index>] is not in
@@ -1241,6 +1275,11 @@ view = shared_view(Shop.objects.get(name="Corner"))
 assert view.products.filter(price_cents__gt=300).count() == 1
 ```
 
+The view is Django's queryset API, not another one: a member answers on it what it answers on the
+plain instance (a many-to-many manager's queryset is the manager's own, so the next filter reuses
+its join as in Django), which a test checks for every member of the proof. The proof itself
+(`orm_bridge parity`) runs the members on the plain instance.
+
 The limit: the view protects what the member reaches through `self`. A member that imports a
 model and calls `Model.objects` itself, or reaches Django another way, is not seen by the view; the
 system checks below read the source for that, and the translator refuses what it cannot carry.
@@ -1288,7 +1327,7 @@ to be confused with the generated Rust trait `<Model>Like`, "the interface of a 
 | Queryset, evaluating | `qs.last()` | `QuerySet::last` |  |
 | Queryset, evaluating | `qs.count()` | `QuerySet::count` |  |
 | Queryset, evaluating | `qs.exists()` | `QuerySet::exists` |  |
-| Queryset, evaluating | `list(qs), for row in qs` | `QuerySet::to_vec` |  |
+| Queryset, evaluating | `list(qs)` | `QuerySet::to_vec` | the rows; a for loop over a queryset is not translated |
 | Queryset, evaluating | `qs.values_list(field, flat=True)` | `QuerySet::values_list` | one own field, flat=True |
 | Queryset writes | `Model.shared.create(**fields)` | `QuerySet::create` | values, not expressions; not yet translated inside shared members |
 | Queryset writes | `qs.update(**fields)` | `QuerySet::update` | own fields; values, not F expressions; not yet translated inside shared members |
@@ -2019,7 +2058,8 @@ class AuthToken(models.Model):
 The attribute follows Django's own per-model settings (`USERNAME_FIELD`, `REQUIRED_FIELDS`): a
 class attribute in capitals, inherited, read by no migration, where `Meta` refuses options it does
 not know. The `password` of every model of `AbstractBaseUser` (`auth.User`, a custom user model)
-is secret by default; a model's attribute **adds** to that default (a custom user model that lists
+is secret by default; a model's attribute **adds** to that default, and the lists of a model and of
+every class it inherits from add up (a child's own list keeps its abstract base's) (a custom user model that lists
 `["api_key_hash"]` keeps its `password` secret too, and `[]` un-marks nothing). Un-marking is
 explicit and only one spelling: `ORM_BRIDGE["NOT_SECRET_FIELDS"]` (`"auth.User.password"`, or a
 field of your own model).
@@ -2132,7 +2172,7 @@ would not catch a lossy parse, nor tell `-0.0` from `0.0`.
   else writes to meanwhile, as a member may read every row of a model); a row is compared as its
   key, a queryset as its keys (as a set when the Python queryset has no order), and Django's
   `DoesNotExist` and `MultipleObjectsReturned` as `{"error": ...}` (`parity` runs those members on
-  `shared_view(row)`). The test prints how many values used the database. Two integers compare as integers; any other two
+  the plain instance, as Django runs them). The test prints how many values used the database. Two integers compare as integers; any other two
   numbers compare as `f64` with `==`, so a float compares exactly (the file holds the shortest
   text of each double, read back exactly), `-0.0` equals `0.0`, and an int equals a float of the
   same value (an int beyond 2^53 is rounded to `f64` first). Infinities and NaN are written
@@ -2191,6 +2231,11 @@ here is meant to give Django's answer; a difference not listed is a bug.
   time it names it (Django caches it on the instance). So are members that read a field of a multi-table parent (a child inherits them: override
   them in the child with `@shared(rust="native")`), and `.url` of a file field on a storage other
   than the plain `FileSystemStorage`.
+- In a `@shared` member: `values_list(f, flat=True)` of a `distinct()` queryset is refused (Django
+  removes duplicate values; the stores give one value per row), a slice needs an order (Django's
+  unordered rows are the database's), the stores order by the key last where Django leaves ties to
+  the database (order totally), and a relation to a model whose default manager leaves rows out is
+  refused (the stores have every row; use `<Model>.shared.filter(...)`).
 - Geometry is 2D; columns with a third coordinate stop generation.
 - The SQL of an `@expression` member is compiled by the installed Django, and Django versions
   write it differently (5.2 writes `U0."id"` where 6.1 writes `"U0"."id"`). The generated crate,
@@ -2338,8 +2383,10 @@ The list of changes of each release is in [CHANGELOG.md](../CHANGELOG.md).
    - In Rust it is `Option<String>` (was `String`): `None` means "not read". Read it as
      `user.password.as_deref()`; set it as `Some(hash)`. `New` keeps it as `String`, and its JSON
      form must hold it (a missing one is an error, never an empty value).
-   - It is no longer in the JSON form (`serde_json`, `parity --rows`), and `Debug` prints
-     `<secret>`. Code that sent a user row as JSON and expected the hash in it no longer gets it.
+   - It is no longer in the JSON form (`serde_json`, `parity --rows`, `MemoryStore::rows_json`), and
+     `Debug` prints `<secret>`. Code that sent a user row as JSON and expected the hash in it no
+     longer gets it; rows a program saved with `rows_json` and loads again with `load_json` hold it
+     as `None`, and such a row cannot be inserted as a new row (a new row needs its secret).
    - A query that filters by it keeps working on a store, but has no JSON form and prints
      `<secret>` ([queries.md](queries.md#a-secret-field-in-a-query)): code that serialised such a
      query (to send it, or as a cache key) gets an error. `Cond` has the new variant `Secret`; a

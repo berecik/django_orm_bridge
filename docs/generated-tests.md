@@ -59,7 +59,7 @@ would not catch a lossy parse, nor tell `-0.0` from `0.0`.
   else writes to meanwhile, as a member may read every row of a model); a row is compared as its
   key, a queryset as its keys (as a set when the Python queryset has no order), and Django's
   `DoesNotExist` and `MultipleObjectsReturned` as `{"error": ...}` (`parity` runs those members on
-  `shared_view(row)`). The test prints how many values used the database. Two integers compare as integers; any other two
+  the plain instance, as Django runs them). The test prints how many values used the database. Two integers compare as integers; any other two
   numbers compare as `f64` with `==`, so a float compares exactly (the file holds the shortest
   text of each double, read back exactly), `-0.0` equals `0.0`, and an int equals a float of the
   same value (an int beyond 2^53 is rounded to `f64` first). Infinities and NaN are written

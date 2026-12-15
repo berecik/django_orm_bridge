@@ -42,6 +42,11 @@ here is meant to give Django's answer; a difference not listed is a bug.
   time it names it (Django caches it on the instance). So are members that read a field of a multi-table parent (a child inherits them: override
   them in the child with `@shared(rust="native")`), and `.url` of a file field on a storage other
   than the plain `FileSystemStorage`.
+- In a `@shared` member: `values_list(f, flat=True)` of a `distinct()` queryset is refused (Django
+  removes duplicate values; the stores give one value per row), a slice needs an order (Django's
+  unordered rows are the database's), the stores order by the key last where Django leaves ties to
+  the database (order totally), and a relation to a model whose default manager leaves rows out is
+  refused (the stores have every row; use `<Model>.shared.filter(...)`).
 - Geometry is 2D; columns with a third coordinate stop generation.
 - The SQL of an `@expression` member is compiled by the installed Django, and Django versions
   write it differently (5.2 writes `U0."id"` where 6.1 writes `"U0"."id"`). The generated crate,

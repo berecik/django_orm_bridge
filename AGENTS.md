@@ -44,7 +44,7 @@ The reference is in [`docs/`](docs/README.md), one page per topic; the rules bel
   approximate.
 - A member that uses the database (querysets, relations, other members) goes on a `SharedModel`
   (`django_orm_bridge.models`, no migration) and is written against its shared interface
-  ([docs/shared-model.md](docs/shared-model.md)); test it on `shared_view(instance)`. In Rust it
+  ([docs/shared-model.md](docs/shared-model.md)); test it on `shared_view(instance)`, which answers as the plain instance. In Rust it
   takes the store (`shop.leaf_categories(&store).await?`). A filter across a multi-valued relation
   needs `.distinct()`; writes inside a member are refused in 0.4. `manage.py check` reports
   E001/E002/E003/W001.

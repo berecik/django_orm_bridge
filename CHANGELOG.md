@@ -73,6 +73,18 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
   reads as `false`); `explain --format json` has `"shared"`.
 
 ### Fixed
+- Members that use the database (the final review of 0.4): whether a queryset can repeat rows, keeps
+  a many-to-many manager's join, has an order or a slice is carried through locals, conditionals
+  and member calls; `values_list` of a `distinct()` queryset, a slice without an order, what Django
+  refuses after a slice, and a relation whose target's default manager is a custom one are
+  refused; `list(qs)` is translated (`to_vec`); `rel__pk`, `rel=self` and writes as statements are
+  carried or named; locals named `Ok`, `Some`, `super`... are renamed, a returned local inlined.
+- `shared_view` answers as the plain instance (a many-to-many manager's join reused as in Django);
+  `orm_bridge parity` runs members on the plain instance.
+- `ORM_BRIDGE_SECRET_FIELDS` accumulates along a model's classes: a child's own list keeps its
+  abstract base's markings.
+- A shared member that follows a relation to a model the export leaves out names the setting
+  (`EXCLUDE_FIELDS`, or `INCLUDE`/`EXCLUDE`).
 - `shared_view`: a view, and a view of a related row, are values in `filter`, `exclude`, `get`,
   `create` and `update` (they raised `NotSharedError` on Django's `resolve_expression` probe).
 - `Model.shared` is every row even when the model names a `Meta.base_manager_name` that filters;
@@ -94,7 +106,9 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
 
 ### Changed (breaking for 0.3)
 - `auth.User.password` (and every user model's) is secret by default: `Option<String>` in Rust,
-  not in the JSON form ([docs/upgrading.md](docs/upgrading.md)). A model's
+  not in the JSON form ([docs/upgrading.md](docs/upgrading.md)); `MemoryStore::rows_json` leaves it
+  out and `load_json` of such rows reads it as `None` (not read), so rows saved with `rows_json` and
+  loaded again cannot be inserted as new rows. A model's
   `ORM_BRIDGE_SECRET_FIELDS` adds to that default; only `ORM_BRIDGE["NOT_SECRET_FIELDS"]` un-marks.
 - The code 0.4 generates needs the support crate 0.4: `generate` stops on a crate whose
   `Cargo.toml` (created once) asks for an older `django_orm_bridge` and says what to change.
