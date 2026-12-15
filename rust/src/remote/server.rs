@@ -621,12 +621,19 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
             changes,
             rule,
             read: shows,
+            fixed,
             ..
         } => {
             let pk = read::<M, M::Pk>("the key", pk)?;
+            let named = fixed_named(&changes, &fixed);
             let changes = write_part::<M, M::Changes>("Changes", changes)?;
             let unit = Shown {
-                unit: UpdateUnit::<M> { pk, changes, rule },
+                unit: UpdateUnit::<M> {
+                    pk,
+                    changes,
+                    rule,
+                    named,
+                },
                 shows,
             };
             answered(store.atomic(unit).await?)
@@ -670,12 +677,14 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
             rule,
             max,
             read: shows,
+            fixed,
             ..
         } => {
             if query.is_sliced() {
                 return Err(QueryError::Sliced(UPDATE_SLICED).into());
             }
             let query = typed::<M>(query)?;
+            let named = fixed_named(&changes, &fixed);
             let changes = write_part::<M, M::Changes>("Changes", changes)?;
             let unit = UpdateWhereUnit::<M> {
                 query,
@@ -683,6 +692,7 @@ async fn execute<M: BridgeModel, S: Store, D: Dispatch>(
                 rule,
                 max,
                 shows,
+                named,
             };
             Ok(Answer::Count(store.atomic(unit).await?))
         }
@@ -766,6 +776,33 @@ struct UpdateUnit<M: BridgeModel> {
     pk: M::Pk,
     changes: M::Changes,
     rule: Cond,
+    /// The fixed fields the changes name, with the values they give.
+    named: Vec<(&'static str, Value)>,
+}
+
+/// The fixed fields (read-only, set on insert) that `changes` names, with their values.
+fn fixed_named(changes: &Value, fixed: &[&'static str]) -> Vec<(&'static str, Value)> {
+    fixed
+        .iter()
+        .filter_map(|name| changes.get(*name).map(|v| (*name, v.clone())))
+        .collect()
+}
+
+/// A fixed field named with another value than the stored one: refused, naming the field.
+fn unchanged<M: BridgeModel>(
+    stored: &M,
+    named: &[(&'static str, Value)],
+) -> Result<(), StoreError> {
+    if named.is_empty() {
+        return Ok(());
+    }
+    let stored = row_of(stored)?;
+    for (name, value) in named {
+        if stored.get(*name) != Some(value) {
+            return Err(not_allowed(&format!("{}.{name}", M::LABEL)));
+        }
+    }
+    Ok(())
 }
 
 impl<M: BridgeModel> AtomicUnit for UpdateUnit<M> {
@@ -777,6 +814,16 @@ impl<M: BridgeModel> AtomicUnit for UpdateUnit<M> {
             return Err(StoreError::DoesNotExist {
                 model: M::LABEL.to_owned(),
             });
+        }
+        if !self.named.is_empty() {
+            let before =
+                store
+                    .get::<M>(self.pk.clone())
+                    .await?
+                    .ok_or_else(|| StoreError::DoesNotExist {
+                        model: M::LABEL.to_owned(),
+                    })?;
+            unchanged(&before, &self.named)?;
         }
         let stored = store.update::<M>(self.pk.clone(), self.changes).await?;
         if !holds::<M, S>(store, &self.pk, &self.rule).await? {
@@ -1197,6 +1244,7 @@ struct UpdateWhereUnit<M: BridgeModel> {
     rule: Cond,
     max: u64,
     shows: Option<Cond>,
+    named: Vec<(&'static str, Value)>,
 }
 
 impl<M: BridgeModel> AtomicUnit for UpdateWhereUnit<M> {
@@ -1213,6 +1261,9 @@ impl<M: BridgeModel> AtomicUnit for UpdateWhereUnit<M> {
             return Err(StoreError::Refused(format!(
                 "more than {max} rows: narrow the query"
             )));
+        }
+        for row in &rows {
+            unchanged(row, &self.named)?;
         }
         let keys = rows
             .iter()

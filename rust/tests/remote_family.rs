@@ -307,14 +307,25 @@ async fn the_server_sets_who_created_a_todo() {
         .await
         .unwrap();
     assert_eq!(made.created_by_id, Some(1));
-    // a request may not say it itself
+    // whatever a request says, the server's value is stored (a typed `New` always holds the field)
     let claimed = json!({"list_id": 1, "title": "Eggs", "done": false, "created_by_id": 2});
-    let refused = remote.insert::<Todo>(new(claimed)).await.unwrap_err();
-    assert_eq!(refused, not_allowed("todos.Todo.created_by_id"));
+    let forced: Todo = remote.insert::<Todo>(new(claimed)).await.unwrap();
+    assert_eq!(forced.created_by_id, Some(1));
     let by = Query::<Todo>::all()
         .filter(todo::CREATED_BY_ID.exact(2))
         .unwrap();
     assert_eq!(store.count(by).await.unwrap(), 1);
+    // and an update may not change it (the stored value, sent unchanged, is accepted)
+    let mine = remote
+        .update::<Todo>(forced.id, new(json!({"created_by_id": 1})))
+        .await
+        .unwrap();
+    assert_eq!(mine.created_by_id, Some(1));
+    let changed = remote
+        .update::<Todo>(forced.id, new(json!({"created_by_id": 2})))
+        .await
+        .unwrap_err();
+    assert_eq!(changed, not_allowed("todos.Todo.created_by_id"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

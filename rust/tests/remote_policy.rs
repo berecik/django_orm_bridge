@@ -402,41 +402,55 @@ fn fields_a_request_may_not_set() {
         .readonly_fields::<Book>(["price"])
         .set_on_insert(book::AUTHOR_ID, |r: &Reader| r.author);
     let label = || "library.Book".to_owned();
-    for op in [
-        Op::Update {
-            model: label(),
-            pk: json!(1),
-            changes: json!({"price": "1.00"}),
-        },
-        Op::Update {
-            model: label(),
-            pk: json!(1),
-            changes: json!({"author_id": 2}),
-        },
-        Op::UpdateWhere {
-            model: label(),
-            query: RawQuery::default(),
-            changes: json!({"price": null}),
-        },
-        Op::Insert {
-            model: label(),
-            new: json!({"title": "x", "price": "1.00"}),
-        },
-        Op::Insert {
-            model: label(),
-            new: json!({"title": "x", "author_id": 1}),
-        },
+    // on an insert a read-only field (not set on insert) may not be named
+    for new in [
+        json!({"title": "x", "price": "1.00"}),
+        json!({"title": "x", "author_id": 2, "price": 0}),
     ] {
-        let err = policy.apply(&me, op).unwrap_err();
-        let StoreError::Refused(text) = &err else {
-            panic!("{err:?}")
-        };
-        assert!(
-            text == "library.Book.price: not allowed"
-                || text == "library.Book.author_id: not allowed",
-            "{text}"
+        let err = policy
+            .apply(
+                &me,
+                Op::Insert {
+                    model: label(),
+                    new,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            StoreError::Refused("library.Book.price: not allowed".into())
         );
     }
+    // an update may name a fixed field: checked on the stored row (unchanged accepted)
+    let Planned::Update { fixed, .. } = policy
+        .apply(
+            &me,
+            Op::Update {
+                model: label(),
+                pk: json!(1),
+                changes: json!({"price": "1.00", "author_id": 1}),
+            },
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(fixed, ["price", "author_id"]);
+    // a field set on insert is forced, whatever the request says; a read-only one sent as null is
+    // left to the store
+    let planned = policy
+        .apply(
+            &me,
+            Op::Insert {
+                model: label(),
+                new: json!({"title": "x", "author_id": 2, "price": null}),
+            },
+        )
+        .unwrap();
+    let Planned::Insert { new, .. } = planned else {
+        panic!()
+    };
+    assert_eq!(new, json!({"title": "x", "author_id": 1}));
     // an insert gets the server's value, before its row is checked
     let planned = policy
         .apply(

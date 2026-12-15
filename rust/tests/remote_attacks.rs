@@ -436,11 +436,8 @@ async fn readonly_and_set_on_insert_cannot_be_set() {
     let store = Arc::new(library::store());
     let (mut peer, _s) = attacker(store.clone(), family_policy()).await;
     let before = all_books(&store).await;
+    // (a field set on insert is forced on an insert, never refused: see below)
     for op in [
-        Op::Insert {
-            model: "library.Book".into(),
-            new: json!({"author_id": 1, "title": "t", "pages": 7}),
-        },
         Op::Insert {
             model: "library.Book".into(),
             new: json!({"author_id": 1, "title": "t", "price": "1.00"}),
@@ -478,11 +475,18 @@ async fn readonly_and_set_on_insert_cannot_be_set() {
         assert_eq!(r["error"]["kind"], "refused", "{r}");
     }
     assert_eq!(all_books(&store).await, before);
-    // set_on_insert wins on an insert and on a save-insert
+    // set_on_insert wins on an insert (whatever the request says) and on a save-insert
     let r = peer
         .call(Op::Insert {
             model: "library.Book".into(),
             new: json!({"author_id": 1, "title": "t"}),
+        })
+        .await;
+    assert_eq!(r["ok"]["row"]["pages"], 42, "{r}");
+    let r = peer
+        .call(Op::Insert {
+            model: "library.Book".into(),
+            new: json!({"author_id": 1, "title": "t", "pages": 7}),
         })
         .await;
     assert_eq!(r["ok"]["row"]["pages"], 42, "{r}");

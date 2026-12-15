@@ -58,9 +58,16 @@
 //!   or delete narrowing is answered as a missing one. `update_where` and `delete_where` are
 //!   narrowed by the write rule (and the relation steps by the read rules), and the rows an
 //!   `update_where` changes are checked after it as one update's.
-//! - **Fields**: [`Policy::readonly_fields`] and [`Policy::set_on_insert`] fields cannot be set by
-//!   a request (refused); a field set on insert gets the server's value before the write is
-//!   checked.
+//! - **Fields** the server owns, three rules (a typed client sends every field of `New` it holds
+//!   plainly, and every field in a `save`):
+//!   - [`Policy::set_on_insert`] **forces** the value on an insert (and a `save` that inserts):
+//!     whatever the request says is replaced by the server's, never refused; the write rule is
+//!     then checked on the stored row.
+//!   - On an update (`Changes`, `update_where`, a `save` onto a stored row) a read-only field or a
+//!     field set on insert may be named with its stored value (accepted) but not changed
+//!     (refused, `"<label>.<field>: not allowed"`), checked on the stored row in the unit.
+//!   - On an insert a read-only field without `set_on_insert` is the store's: a request may leave
+//!     it out (or send null) and the store's default applies; naming a value is refused.
 //! - **Refusals** quote only the request: `StoreError::Refused("shop.Product: not allowed")` for a
 //!   model, an operation, a relation step, a member or a field without a rule, the same whether a
 //!   row exists or not.
@@ -158,6 +165,8 @@ pub enum Planned {
         rule: Cond,
         /// The read rule's condition: the row written is answered only within it.
         read: Option<Cond>,
+        /// The fields the changes may name only with their stored value.
+        fixed: Vec<&'static str>,
     },
     /// A save: an update of a row within `update` (its read-only fields unchanged), else an insert
     /// (if allowed) satisfying `insert`.
@@ -204,6 +213,8 @@ pub enum Planned {
         max: u64,
         /// The read rule's condition: the rows counted in the answer.
         read: Option<Cond>,
+        /// The fields the changes may name only with their stored value.
+        fixed: Vec<&'static str>,
     },
     /// `delete_where` on `query`, narrowed by the delete rule, and what it cascades into within
     /// `cascade`.
@@ -395,8 +406,9 @@ impl<C> Policy<C> {
         self
     }
 
-    /// Fields of `M` a request may not set (`New`, `Changes`, a `save` that changes them). Panics
-    /// on a name `M` does not have.
+    /// Fields of `M` a request may not set: on an insert they are the store's (left out or null;
+    /// a value is refused), on an update they may be sent unchanged but not changed (the module
+    /// documentation's three rules). Panics on a name `M` does not have.
     pub fn readonly_fields<M: BridgeModel>(
         mut self,
         fields: impl IntoIterator<Item = &'static str>,
@@ -412,8 +424,9 @@ impl<C> Policy<C> {
         self
     }
 
-    /// The server's value of a field on insert (`created_by` from the caller): a request may not
-    /// set the field, and an insert gets this value before its row is checked.
+    /// The server's value of a field on insert (`created_by` from the caller): an insert (and a
+    /// `save` that inserts) gets this value whatever the request says, before its row is checked;
+    /// an update may not change the field (it may send it unchanged).
     pub fn set_on_insert<M: BridgeModel, T: Serialize + 'static>(
         mut self,
         field: Field<M, T>,
@@ -606,16 +619,18 @@ impl<C> Policy<C> {
                 rules.meta.label
             )));
         };
-        let fixed = rules
+        Ok(map)
+    }
+
+    /// The fields a request may not change: read-only and set on insert. An update may name one
+    /// with its stored value (a typed `save` or `Changes` sends it), not with another.
+    fn fixed(&self, rules: &Rules<C>) -> Vec<&'static str> {
+        rules
             .readonly
             .iter()
-            .chain(rules.on_insert.iter().map(|(name, _)| name));
-        for name in fixed {
-            if map.contains_key(*name) {
-                return Err(not_allowed(&format!("{}.{name}", rules.meta.label)));
-            }
-        }
-        Ok(map)
+            .copied()
+            .chain(rules.on_insert.iter().map(|(name, _)| *name))
+            .collect()
     }
 
     fn on_insert(
@@ -686,6 +701,20 @@ impl<C> Policy<C> {
             Op::Insert { new, .. } => {
                 let after = self.rule(rules, &rules.insert, ctx)?;
                 let mut new = self.writable(rules, "New", new)?;
+                // a read-only field (not set on insert) is the store's: left out, or null
+                for name in &rules.readonly {
+                    if rules.on_insert.iter().any(|(set, _)| set == name) {
+                        continue;
+                    }
+                    match new.get(*name) {
+                        Some(Value::Null) => {
+                            new.remove(*name);
+                        }
+                        Some(_) => return Err(not_allowed(&format!("{model}.{name}"))),
+                        None => {}
+                    }
+                }
+                // a field set on insert takes the server's value, whatever the request said
                 for (name, value) in self.on_insert(rules, ctx)? {
                     new.insert(name.to_owned(), value);
                 }
@@ -705,6 +734,7 @@ impl<C> Policy<C> {
                     changes: Value::Object(changes),
                     rule,
                     read: self.readable(rules, ctx),
+                    fixed: self.fixed(rules),
                 }
             }
             Op::Save { row, .. } => {
@@ -718,12 +748,7 @@ impl<C> Policy<C> {
                         "{model}: the row must be a JSON object, with the fields by name"
                     )));
                 };
-                let readonly = rules
-                    .readonly
-                    .iter()
-                    .copied()
-                    .chain(rules.on_insert.iter().map(|(name, _)| *name))
-                    .collect();
+                let readonly = self.fixed(rules);
                 Planned::Save {
                     model,
                     row,
@@ -750,6 +775,7 @@ impl<C> Policy<C> {
                     rule,
                     max: self.max_rows,
                     read: self.readable(rules, ctx),
+                    fixed: self.fixed(rules),
                 }
             }
             Op::DeleteWhere { query, .. } => {
