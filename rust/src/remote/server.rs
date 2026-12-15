@@ -2,9 +2,12 @@
 //! concurrently, each planned by the [`Policy`] and carried out on the store through the
 //! generated dispatcher, writes in one atomic unit checked on the stored rows.
 
+use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::task::Poll;
+
+use super::client::Timer;
 
 use serde_json::Value;
 
@@ -22,14 +25,20 @@ use crate::store::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {
-    /// How many requests are carried out at once (default 32). At the limit `serve` reads no more
-    /// messages until one is answered: the transport's own buffer then fills and the client waits
-    /// (back-pressure), nothing is refused.
+    /// How many requests are carried out at once, counting the answers not yet taken by the peer
+    /// (default 32). At the limit `serve` reads no more messages until an answer is taken: the
+    /// transport's buffer then fills and the client waits (back-pressure), nothing is refused.
+    /// The requests already started run to their end meanwhile.
     pub in_flight: usize,
     /// The largest message, in bytes (default 1 MiB). A larger one closes the connection with the
     /// reason ([`Closing`]): a well-behaved client never sends one. A WebSocket transport should
     /// refuse it before reading it whole (see `remote::tokio`).
     pub message_bytes: usize,
+    /// How long an answer may wait for the peer to take it (default 30 s): a peer that stops
+    /// reading loses the connection, and its requests still running are cancelled and rolled
+    /// back. Requests already started run on while an answer waits: no unit ever waits on the
+    /// peer.
+    pub send_timeout: std::time::Duration,
 }
 
 impl Default for Limits {
@@ -37,6 +46,7 @@ impl Default for Limits {
         Limits {
             in_flight: 32,
             message_bytes: 1 << 20,
+            send_timeout: std::time::Duration::from_secs(30),
         }
     }
 }
@@ -45,6 +55,12 @@ impl Limits {
     /// The same limits with `n` requests at once.
     pub fn in_flight(mut self, n: usize) -> Limits {
         self.in_flight = n.max(1);
+        self
+    }
+
+    /// The same limits with an answer waiting at most `timeout` for the peer.
+    pub fn send_timeout(mut self, timeout: std::time::Duration) -> Limits {
+        self.send_timeout = timeout;
         self
     }
 
@@ -73,6 +89,13 @@ pub enum ServeError {
         bytes: usize,
         /// The limit.
         limit: usize,
+    },
+    /// The peer did not take an answer within [`Limits::send_timeout`]: the connection is closed,
+    /// its requests still running cancelled and rolled back.
+    #[error("the peer took no answer within {after:?}")]
+    SendTimeout {
+        /// The limit.
+        after: std::time::Duration,
     },
     /// A message that is not of protocol 1 and has no id to answer: the connection is closed.
     #[error("protocol error: {0}")]
@@ -117,11 +140,17 @@ where
         return Ok(());
     };
     if text.len() > limits.message_bytes {
-        return too_large(&mut transport, text.len(), limits).await;
+        let error = ServeError::MessageTooLarge {
+            bytes: text.len(),
+            limit: limits.message_bytes,
+        };
+        closing(&mut transport, error.to_string(), limits, &mut Vec::new()).await;
+        return Err(error);
     }
     let Ok(hello) = serde_json::from_str::<Hello>(&text) else {
         let reason = format!("the first message is not a hello of protocol {PROTOCOL}");
-        return close(&mut transport, reason).await;
+        closing(&mut transport, reason.clone(), limits, &mut Vec::new()).await;
+        return Err(ServeError::Protocol(reason));
     };
     let reason = if hello.protocol != PROTOCOL {
         Some(format!(
@@ -153,23 +182,57 @@ where
         return Err(ServeError::Handshake(reason));
     }
 
+    // every store call of a request goes through `checked`: once the connection ends, a request
+    // still running fails at its next call, and its unit is rolled back by the store
+    let cancel = Cancel::default();
+    let checked = Checked {
+        inner: store,
+        cancel: &cancel,
+    };
+    let checked = &checked;
     let ctx = &ctx;
     let mut running: Vec<BoxFuture<'_, String>> = Vec::new();
+    let mut outbox: VecDeque<String> = VecDeque::new();
     let mut read_count: u64 = 0;
-    loop {
+    let ended: Result<(), ServeError> = loop {
+        // an answer to send: sent while the requests in flight keep running (a unit never waits on
+        // the peer); a peer that does not take it in time loses the connection
+        if let Some(answer) = outbox.pop_front() {
+            let sent = {
+                let mut send = pin!(transport.send(answer));
+                let mut timer = pin!(Timer::new(limits.send_timeout));
+                poll_fn(|cx| {
+                    drive(&mut running, &mut outbox, cx);
+                    if let Poll::Ready(sent) = send.as_mut().poll(cx) {
+                        return Poll::Ready(Some(sent));
+                    }
+                    if timer.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(None);
+                    }
+                    Poll::Pending
+                })
+                .await
+            };
+            match sent {
+                Some(Ok(())) => continue,
+                Some(Err(error)) => break Err(error.into()),
+                None => {
+                    break Err(ServeError::SendTimeout {
+                        after: limits.send_timeout,
+                    });
+                }
+            }
+        }
         let event = {
             let mut recv = pin!(transport.recv());
             poll_fn(|cx| {
-                let mut i = 0;
-                while i < running.len() {
-                    if let Poll::Ready(answer) = running[i].as_mut().poll(cx) {
-                        drop(running.swap_remove(i));
-                        return Poll::Ready(Event::Answer(answer));
-                    }
-                    i += 1;
+                drive(&mut running, &mut outbox, cx);
+                if !outbox.is_empty() {
+                    return Poll::Ready(Event::Send);
                 }
-                // at the limit nothing more is read: back-pressure
-                if running.len() < limits.in_flight
+                // the requests in flight and the answers not yet taken: at the limit nothing more
+                // is read (back-pressure on the peer)
+                if running.len() + outbox.len() < limits.in_flight
                     && let Poll::Ready(message) = recv.as_mut().poll(cx)
                 {
                     return Poll::Ready(Event::Message(message));
@@ -179,20 +242,22 @@ where
             .await
         };
         let text = match event {
-            Event::Answer(answer) => {
-                transport.send(answer).await?;
-                continue;
-            }
-            Event::Message(Ok(None)) => return Ok(()),
-            Event::Message(Err(error)) => return Err(error.into()),
+            Event::Send => continue,
+            Event::Message(Ok(None)) => break Ok(()),
+            Event::Message(Err(error)) => break Err(error.into()),
             Event::Message(Ok(Some(text))) => text,
         };
         if text.len() > limits.message_bytes {
-            return too_large(&mut transport, text.len(), limits).await;
+            let error = ServeError::MessageTooLarge {
+                bytes: text.len(),
+                limit: limits.message_bytes,
+            };
+            closing(&mut transport, error.to_string(), limits, &mut running).await;
+            break Err(error);
         }
         match serde_json::from_str::<Request>(&text) {
             Ok(Request { id, op }) => {
-                running.push(Box::pin(answer(store, models, policy, ctx, id, op)));
+                running.push(Box::pin(answer(checked, models, policy, ctx, id, op)));
             }
             Err(error) => {
                 let id = serde_json::from_str::<Value>(&text)
@@ -201,14 +266,15 @@ where
                 let Some(id) = id else {
                     let reason =
                         format!("a message that is not a request of protocol {PROTOCOL} (no id)");
-                    return close(&mut transport, reason).await;
+                    closing(&mut transport, reason.clone(), limits, &mut running).await;
+                    break Err(ServeError::Protocol(reason));
                 };
-                // answered at once: the caller's own request is what is wrong
+                // answered in turn: the caller's own request is what is wrong
                 let error = StoreError::Refused(format!(
                     "not a request of protocol {PROTOCOL}: {}",
                     crate::store::json_text(&error)
                 ));
-                transport.send(response(id, Err(error))).await?;
+                outbox.push_back(response(id, Err(error)));
             }
         }
         // a peer that floods: let the executor run other tasks now and then
@@ -216,11 +282,172 @@ where
         if read_count.is_multiple_of(64) {
             yield_now().await;
         }
+    };
+    // the connection is over: the requests still running are cancelled (each fails at its next
+    // store call, and its unit is rolled back by the store) and run to their end here, so no
+    // transaction stays open whatever the peer does
+    cancel.set();
+    poll_fn(|cx| {
+        drive(&mut running, &mut outbox, cx);
+        if running.is_empty() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    ended
+}
+
+/// Polls every request in flight; the answers of those that end go to the outbox.
+fn drive(
+    running: &mut Vec<BoxFuture<'_, String>>,
+    outbox: &mut VecDeque<String>,
+    cx: &mut std::task::Context<'_>,
+) {
+    let mut i = 0;
+    while i < running.len() {
+        if let Poll::Ready(answer) = running[i].as_mut().poll(cx) {
+            drop(running.swap_remove(i));
+            outbox.push_back(answer);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// The closing message, sent within the send timeout while the requests in flight keep running.
+async fn closing<T: Transport>(
+    transport: &mut T,
+    reason: String,
+    limits: Limits,
+    running: &mut Vec<BoxFuture<'_, String>>,
+) {
+    let mut ignored = VecDeque::new();
+    let mut send = pin!(transport.send(json(&Closing { closing: reason })));
+    let mut timer = pin!(Timer::new(limits.send_timeout));
+    poll_fn(|cx| {
+        drive(running, &mut ignored, cx);
+        if send.as_mut().poll(cx).is_ready() || timer.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Set when the connection ends: every store call of its requests fails from then on.
+#[derive(Default)]
+struct Cancel(std::sync::atomic::AtomicBool);
+
+impl Cancel {
+    fn set(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn check(&self) -> Result<(), StoreError> {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(StoreError::Unavailable(
+                "the connection is closed: the request is cancelled".to_owned(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// The store of one connection's requests: each call checks that the connection is still there
+/// first; a unit runs on the same check, so a cancelled unit fails at its next call and is rolled
+/// back by the store.
+struct Checked<'a, S> {
+    inner: &'a S,
+    cancel: &'a Cancel,
+}
+
+struct CheckedUnit<'a, U> {
+    unit: U,
+    cancel: &'a Cancel,
+}
+
+impl<U: AtomicUnit> AtomicUnit for CheckedUnit<'_, U> {
+    type Output = U::Output;
+
+    async fn run<S: Store>(self, store: &S) -> Result<U::Output, StoreError> {
+        self.unit
+            .run(&Checked {
+                inner: store,
+                cancel: self.cancel,
+            })
+            .await
+    }
+}
+
+impl<S: Store> Store for Checked<'_, S> {
+    async fn get<M: BridgeModel>(&self, pk: M::Pk) -> Result<Option<M>, StoreError> {
+        self.cancel.check()?;
+        self.inner.get(pk).await
+    }
+    async fn list<M: BridgeModel>(&self, query: Query<M>) -> Result<Vec<M>, StoreError> {
+        self.cancel.check()?;
+        self.inner.list(query).await
+    }
+    async fn count<M: BridgeModel>(&self, query: Query<M>) -> Result<u64, StoreError> {
+        self.cancel.check()?;
+        self.inner.count(query).await
+    }
+    async fn insert<M: BridgeModel>(&self, new: M::New) -> Result<M, StoreError> {
+        self.cancel.check()?;
+        self.inner.insert(new).await
+    }
+    async fn update<M: BridgeModel>(
+        &self,
+        pk: M::Pk,
+        changes: M::Changes,
+    ) -> Result<M, StoreError> {
+        self.cancel.check()?;
+        self.inner.update(pk, changes).await
+    }
+    async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
+        self.cancel.check()?;
+        self.inner.save(row).await
+    }
+    async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<Deleted, StoreError> {
+        self.cancel.check()?;
+        self.inner.delete::<M>(pk).await
+    }
+    async fn expression_values<M: BridgeModel>(
+        &self,
+        name: &str,
+        pks: Vec<M::Pk>,
+    ) -> Result<Vec<(M::Pk, Value)>, StoreError> {
+        self.cancel.check()?;
+        self.inner.expression_values::<M>(name, pks).await
+    }
+    async fn update_where<M: BridgeModel>(
+        &self,
+        query: Query<M>,
+        changes: M::Changes,
+    ) -> Result<u64, StoreError> {
+        self.cancel.check()?;
+        self.inner.update_where(query, changes).await
+    }
+    async fn delete_where<M: BridgeModel>(&self, query: Query<M>) -> Result<Deleted, StoreError> {
+        self.cancel.check()?;
+        self.inner.delete_where(query).await
+    }
+    async fn atomic<U: AtomicUnit>(&self, unit: U) -> Result<U::Output, StoreError> {
+        self.cancel.check()?;
+        self.inner
+            .atomic(CheckedUnit {
+                unit,
+                cancel: self.cancel,
+            })
+            .await
     }
 }
 
 enum Event {
-    Answer(String),
+    Send,
     Message(Result<Option<String>, TransportError>),
 }
 
@@ -238,32 +465,6 @@ fn response(id: u64, result: Result<Answer, StoreError>) -> String {
             result: Err(WireError::Backend { request: id }),
         }),
     }
-}
-
-async fn close<T: Transport>(transport: &mut T, reason: String) -> Result<(), ServeError> {
-    let _ = transport
-        .send(json(&Closing {
-            closing: reason.clone(),
-        }))
-        .await;
-    Err(ServeError::Protocol(reason))
-}
-
-async fn too_large<T: Transport>(
-    transport: &mut T,
-    bytes: usize,
-    limits: Limits,
-) -> Result<(), ServeError> {
-    let error = ServeError::MessageTooLarge {
-        bytes,
-        limit: limits.message_bytes,
-    };
-    let _ = transport
-        .send(json(&Closing {
-            closing: error.to_string(),
-        }))
-        .await;
-    Err(error)
 }
 
 async fn yield_now() {

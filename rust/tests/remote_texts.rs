@@ -12,7 +12,7 @@ use std::sync::Arc;
 use django_orm_bridge::remote::protocol::{Hello, Op, Request, Welcome};
 use django_orm_bridge::remote::transport::{Loopback, Transport, loopback};
 use django_orm_bridge::remote::{Dispatch, Limits, ModelVisitor, Policy, serve};
-use django_orm_bridge::{BridgeModel, ModelMeta, Q, RawQuery, Value};
+use django_orm_bridge::{ModelMeta, Q, RawQuery, Value};
 use library::{Author, Badge, Book, BookTags, Loan, Note, Review, Tag, book};
 use serde_json::json;
 

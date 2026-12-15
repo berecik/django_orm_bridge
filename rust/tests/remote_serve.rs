@@ -783,3 +783,202 @@ async fn over_a_websocket_on_localhost() {
     let ended = server.await.unwrap();
     assert!(ended.is_ok(), "{ended:?}");
 }
+
+// --- a peer that stops reading or goes away (review C1) ----------------------------------------
+
+/// A store whose `update` waits after it wrote (a unit busy in its transaction); its units run on
+/// the same delay.
+struct Slow<'a, S> {
+    inner: &'a S,
+}
+
+struct SlowUnit<U>(U);
+
+impl<U: AtomicUnit> AtomicUnit for SlowUnit<U> {
+    type Output = U::Output;
+    async fn run<S: Store>(self, store: &S) -> Result<U::Output, StoreError> {
+        self.0.run(&Slow { inner: store }).await
+    }
+}
+
+impl<S: Store> Store for Slow<'_, S> {
+    async fn get<M: BridgeModel>(&self, pk: M::Pk) -> Result<Option<M>, StoreError> {
+        self.inner.get(pk).await
+    }
+    async fn list<M: BridgeModel>(&self, query: Query<M>) -> Result<Vec<M>, StoreError> {
+        self.inner.list(query).await
+    }
+    async fn count<M: BridgeModel>(&self, query: Query<M>) -> Result<u64, StoreError> {
+        self.inner.count(query).await
+    }
+    async fn insert<M: BridgeModel>(&self, new: M::New) -> Result<M, StoreError> {
+        self.inner.insert(new).await
+    }
+    async fn update<M: BridgeModel>(
+        &self,
+        pk: M::Pk,
+        changes: M::Changes,
+    ) -> Result<M, StoreError> {
+        let done = self.inner.update(pk, changes).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        done
+    }
+    async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
+        self.inner.save(row).await
+    }
+    async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<Deleted, StoreError> {
+        self.inner.delete::<M>(pk).await
+    }
+    async fn expression_values<M: BridgeModel>(
+        &self,
+        name: &str,
+        pks: Vec<M::Pk>,
+    ) -> Result<Vec<(M::Pk, Value)>, StoreError> {
+        self.inner.expression_values::<M>(name, pks).await
+    }
+    async fn update_where<M: BridgeModel>(
+        &self,
+        query: Query<M>,
+        changes: M::Changes,
+    ) -> Result<u64, StoreError> {
+        self.inner.update_where(query, changes).await
+    }
+    async fn delete_where<M: BridgeModel>(&self, query: Query<M>) -> Result<Deleted, StoreError> {
+        self.inner.delete_where(query).await
+    }
+    async fn atomic<U: AtomicUnit>(&self, unit: U) -> Result<U::Output, StoreError> {
+        self.inner.atomic(SlowUnit(unit)).await
+    }
+}
+
+/// A transport whose sends hang after the welcome (a peer that stopped reading, its window full).
+struct Stuck {
+    inner: Loopback,
+    sent: usize,
+}
+
+impl Transport for Stuck {
+    async fn send(
+        &mut self,
+        text: String,
+    ) -> Result<(), django_orm_bridge::remote::transport::TransportError> {
+        self.sent += 1;
+        if self.sent > 1 {
+            std::future::pending::<()>().await;
+        }
+        self.inner.send(text).await
+    }
+    async fn recv(
+        &mut self,
+    ) -> Result<Option<String>, django_orm_bridge::remote::transport::TransportError> {
+        self.inner.recv().await
+    }
+}
+
+fn request(id: u64, op: django_orm_bridge::remote::protocol::Op) -> String {
+    serde_json::to_string(&django_orm_bridge::remote::protocol::Request { id, op }).unwrap()
+}
+
+/// A peer that takes no answer within the send timeout loses the connection; the update still
+/// running in its unit is cancelled and rolled back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_takes_no_answer_is_closed_and_its_units_rolled_back() {
+    use django_orm_bridge::remote::protocol::Op;
+    let memory = Arc::new(library::store());
+    let before = memory.get::<Book>(1).await.unwrap();
+    let (mut peer, far) = loopback();
+    let store = memory.clone();
+    let server = tokio::spawn(async move {
+        let slow = Slow { inner: &*store };
+        let limits = Limits::default().send_timeout(Duration::from_millis(100));
+        serve(
+            Stuck {
+                inner: far,
+                sent: 0,
+            },
+            &slow,
+            &Library,
+            &allow_all(),
+            Reader { author: 1 },
+            limits,
+        )
+        .await
+    });
+    assert!(matches!(
+        greet(&mut peer, SCHEMA, 1).await,
+        Welcome::Accepted { .. }
+    ));
+    // an update (in its unit for 300 ms) and a read answered at once, which the peer never takes
+    peer.send(request(
+        1,
+        Op::Update {
+            model: "library.Book".into(),
+            pk: json!(1),
+            changes: json!({"title": "never"}),
+        },
+    ))
+    .await
+    .unwrap();
+    peer.send(request(
+        2,
+        Op::Count {
+            model: "library.Book".into(),
+            query: Default::default(),
+        },
+    ))
+    .await
+    .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("serve ends")
+        .unwrap();
+    assert!(
+        matches!(ended, Err(ServeError::SendTimeout { .. })),
+        "{ended:?}"
+    );
+    assert_eq!(memory.get::<Book>(1).await.unwrap(), before);
+}
+
+/// A peer that goes away in the middle of a unit: the unit is cancelled and rolled back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disconnect_mid_unit_rolls_it_back() {
+    use django_orm_bridge::remote::protocol::Op;
+    let memory = Arc::new(library::store());
+    let before = memory.get::<Book>(1).await.unwrap();
+    let (mut peer, far) = loopback();
+    let store = memory.clone();
+    let server = tokio::spawn(async move {
+        let slow = Slow { inner: &*store };
+        serve(
+            far,
+            &slow,
+            &Library,
+            &allow_all(),
+            Reader { author: 1 },
+            Limits::default(),
+        )
+        .await
+    });
+    assert!(matches!(
+        greet(&mut peer, SCHEMA, 1).await,
+        Welcome::Accepted { .. }
+    ));
+    peer.send(request(
+        1,
+        Op::Update {
+            model: "library.Book".into(),
+            pk: json!(1),
+            changes: json!({"title": "never"}),
+        },
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(peer);
+    let ended = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("serve ends")
+        .unwrap();
+    assert!(ended.is_ok(), "{ended:?}");
+    assert_eq!(memory.get::<Book>(1).await.unwrap(), before);
+}

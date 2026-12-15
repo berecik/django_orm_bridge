@@ -346,7 +346,7 @@ impl fmt::Debug for RemoteStore {
 /// A timeout of any length. A browser's `setTimeout` takes at most `i32::MAX` milliseconds
 /// (about 24.8 days; `futures-timer` truncates a longer one, which would fire at once), so a longer
 /// duration is waited in steps of at most that.
-struct Timer {
+pub(crate) struct Timer {
     delay: Delay,
     /// What is left to wait after the step running now.
     left: Duration,
@@ -357,7 +357,7 @@ struct Timer {
 const MAX_STEP: Duration = Duration::from_millis(i32::MAX as u64);
 
 impl Timer {
-    fn new(total: Duration) -> Timer {
+    pub(crate) fn new(total: Duration) -> Timer {
         Timer::with_step(total, MAX_STEP)
     }
 
