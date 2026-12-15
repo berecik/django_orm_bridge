@@ -2,8 +2,10 @@
 //! a model's `ORM_BRIDGE_SECRET_FIELDS`, the `password` of every user model by default), and the
 //! generated model keeps them out of everything that leaves the process:
 //!
-//! - **JSON**: never serialised (`serde_json::to_string(&model)` has no such key); a JSON form
-//!   without the field reads as its empty value (`""`, no bytes, `None`).
+//! - **JSON**: never serialised (`serde_json::to_string(&model)` has no such key). In Rust a
+//!   secret is `Option<T>` whose `None` means "not read": a JSON form without the field reads as
+//!   `None`, never as a value (the column itself is NOT NULL; a nullable secret is refused by the
+//!   generator, as `None` could not tell NULL from "not read").
 //! - **`Debug`**: prints `<secret>` instead of the value, on `Model`, `New` and `Changes`.
 //! - **Metadata**: [`FieldMeta::secret`](crate::FieldMeta) is true and the field's handle says
 //!   so ([`Field::is_secret`](crate::Field::is_secret)), so a store that sends rows elsewhere can
@@ -11,17 +13,15 @@
 //!
 //! A store that holds rows in this process still has them: [`crate::MemoryStore`] and
 //! [`crate::SeaOrmStore`] read, write and filter by a secret field (a token is looked up by its
-//! hash). Since a row read from JSON holds the empty value in place of the secret, **`save()` of a
-//! row that exists leaves its secret fields as they are** in both stores: a secret is written by
-//! an explicit write only (`create`/`insert`, `update` with `Changes`, `queryset.update`), or by
-//! `save()` of a new row.
+//! hash). Both stores write a secret a caller sets (`Some(value)`: through `save`, `create`,
+//! `update` with `Changes`, a queryset's `update`) and keep the stored one where a row comes with
+//! `None` (`save` of a row read from JSON); a new row with `None` is refused
+//! (`StoreError::Refused`), never inserted without its secret.
 
 use std::cell::Cell;
 use std::fmt;
 
 use serde_json::Value;
-
-use crate::model::{FieldKind, FieldMeta};
 
 thread_local! {
     static REVEALED: Cell<u32> = const { Cell::new(0) };
@@ -67,17 +67,28 @@ impl fmt::Debug for SecretDebug {
     }
 }
 
-/// The value a secret field left out of a JSON row stands for: `""` for text, no bytes, `null` for
-/// a nullable field; None for a field of another kind (the generator refuses such a secret).
-pub(crate) fn empty_value(field: &FieldMeta) -> Option<Value> {
-    if field.nullable {
-        return Some(Value::Null);
+/// The secret fields of a row that were not read (`None` in Rust, `null` in the JSON a store holds):
+/// their names. A store keeps the stored value of each when it writes the row, and refuses to
+/// insert a row with one.
+pub(crate) fn withheld<M: crate::BridgeModel>(
+    row: &M,
+) -> Result<Vec<&'static str>, serde_json::Error> {
+    if !M::FIELDS.iter().any(|f| f.secret) {
+        return Ok(Vec::new());
     }
-    match field.kind {
-        FieldKind::Text | FieldKind::File => Some(Value::String(String::new())),
-        FieldKind::Bytes => Some(Value::Array(Vec::new())),
-        _ => None,
-    }
+    let json = with_secrets(|| serde_json::to_value(row))?;
+    Ok(M::FIELDS
+        .iter()
+        .filter(|f| f.secret && json.get(f.name).is_none_or(Value::is_null))
+        .map(|f| f.name)
+        .collect())
+}
+
+/// The refusal of a new row whose secret was not read.
+pub(crate) fn not_read(label: &str, field: &str) -> crate::StoreError {
+    crate::StoreError::Refused(format!(
+        "{label}.{field}: the secret was not read (None), so a new row cannot be inserted with it; give its value"
+    ))
 }
 
 #[cfg(test)]

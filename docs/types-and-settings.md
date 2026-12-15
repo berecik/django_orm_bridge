@@ -86,11 +86,14 @@ What a secret field is:
 
 - **In the description**: `"secret": true` on the field (a description without the key: not
   secret). `explain` prints `(text, secret)`.
+- **In Rust** a secret is `Option<T>` (`user.password: Option<String>`; the column stays NOT
+  NULL, `FieldMeta::nullable` false): `None` means **not read**, never a value. `New` has it plain
+  (`String`: a row is inserted with its secret), `Changes` as `Option<T>` (None: unchanged).
+  A nullable secret stops generation (`<app.Model>.<field>: a secret field cannot be nullable`):
+  `None` could not tell NULL from "not read".
 - **In the JSON form**: left out, both ways the rows travel: `parity --rows` (Django's side) and
   the generated model's serde (`#[serde(skip_serializing_if = ..., default)]`), so the serde test
-  and `parity --rows` agree. A JSON form without the field reads as its empty value (`""`, no
-  bytes, `None`), so a secret must be text, bytes or nullable; another type stops generation
-  (`<app.Model>.<field>: a secret field must be text, bytes or nullable ...`).
+  and `parity --rows` agree; a JSON form without the field reads as `None`.
 - **`Debug`** prints `<secret>` in place of the value, on `Model`, `New` and `Changes` (written out
   instead of derived; `Some(<secret>)` for a given value in `New` and `Changes`). SeaORM's
   `ActiveModel` derives its own `Debug`, which this does not reach: do not print active models.
@@ -98,9 +101,16 @@ What a secret field is:
   (`user::fields::PASSWORD.is_secret()`), so a store that sends rows elsewhere refuses the field
   by default.
 - **In the stores** of this process, a secret is a column like any other: `MemoryStore` and
-  `SeaOrmStore` read it, write it and filter by it (a token is looked up by its hash). Since a row
-  read from JSON holds the empty value in place of the secret, **`save()` of a row that exists
-  leaves its secret fields as they are**: a secret is written by `create`, by `update` with
-  `Changes` (or a queryset's `update`), and by `save()` of a new row. `MemoryStore::rows_json`
-  leaves secrets out; a store that keeps rows as JSON in this process serialises them inside
-  `django_orm_bridge::secret::with_secrets`.
+  `SeaOrmStore` read it, write it and filter by it (a token is looked up by its hash). Both follow
+  one rule ([stores.md](stores.md#the-store-trait)): **a secret the caller sets (`Some(value)`) is
+  written** (by `save`, `create`, `update` with `Changes`, a queryset's `update`); **a secret not
+  read (`None`) keeps the stored value** (`save` of a row read from JSON); **a new row with a
+  secret not read is refused** (`StoreError::Refused`), never inserted without it.
+  `MemoryStore::rows_json` leaves secrets out; a store that keeps rows as JSON in this process
+  serialises them inside `django_orm_bridge::secret::with_secrets`.
+
+A marking applies to the column wherever it lives: a field of an abstract base is marked on each
+concrete child (each has the column), a multi-table child naming its parent's field marks the
+parent's column, a proxy stands for its concrete model, and the user-model default follows the
+concrete user model (an attribute on a proxy does not un-mark it: use `NOT_SECRET_FIELDS`). An
+entry naming an abstract model, a relation or no field stops.

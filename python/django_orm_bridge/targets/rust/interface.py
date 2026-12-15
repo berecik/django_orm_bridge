@@ -282,7 +282,8 @@ def column_kind(entity, f: dict, entities) -> str:
 def _field_meta(entity, f: dict, entities) -> str:
     """A field's `FieldMeta`, `.secret()` for a secret field (on a line of its own after a call
     broken over lines, as rustfmt writes a chain)."""
-    args = [_string(f["name"]), _string(f["column"]), column_kind(entity, f, entities), "true" if f["null"] else "false"]
+    args = [_string(f["name"]), _string(f["column"]), column_kind(entity, f, entities),
+            "true" if types.column_null(f) else "false"]
     if not types.is_secret(_field_desc(entity, f)):
         return _call(f"{SUPPORT}::FieldMeta::new", args, "        ")
     one = _call(f"{SUPPORT}::FieldMeta::new", args, "        ", ".secret(),")
@@ -477,8 +478,9 @@ def _serde_line(items: list[str]) -> str:
 
 
 def _new_required(entity, f: dict) -> bool:
-    """Whether `New` has the field plain (it has no default, is not null, not set by Django)."""
-    return not (f["null"] or f["default"]["kind"] != "none" or f["auto_now"] or f["auto_now_add"]
+    """Whether `New` has the field plain (it has no default, its column is not null, not set by
+    Django): a secret too, as a row is inserted with its value."""
+    return not (types.column_null(f) or f["default"]["kind"] != "none" or f["auto_now"] or f["auto_now_add"]
                 or types.is_generated_key(_field_desc(entity, f)))
 
 
@@ -488,14 +490,17 @@ def seaorm_model(entity, pk_type: str) -> str:
     new, changes = [], []
     for f in entity.desc["fields"]:
         rust = types.rust_name(f["name"], entity.label)
+        secret = types.is_secret(f)
         if _new_required(entity, f):
-            new.append(f"            {rust}: {set_}(new.{rust}),")
+            new.append(f"            {rust}: {set_}({'Some(' if secret else ''}new.{rust}{')' if secret else ''}),")
         elif f["null"]:
             new.append(f"            {rust}: new.{rust}.map_or({not_set}, |v| {set_}(Some(v))),")
         else:
             new.append(f"            {rust}: new.{rust}.map_or({not_set}, {set_}),")
         if f["name"] == entity.desc["pk"]:   # `Changes` has no key: a key is not changed
             changes.append(f"            {rust}: {not_set},")
+        elif secret:   # `Changes` has `Option<T>`, the entity `Option<T>` (None: not read)
+            changes.append(f"            {rust}: changes.{rust}.map_or({not_set}, |v| {set_}(Some(v))),")
         else:
             changes.append(f"            {rust}: changes.{rust}.map_or({not_set}, {set_}),")
     arms = [f"            {_string(m['name'])} => Some({types.rust_name(m['name'] + '_expr', entity.label)}()),"
@@ -582,12 +587,12 @@ def write_structs(entity) -> list[str]:
         skip = types.SECRET_ABSENT if secret else "Option::is_none"
         absent = ["default", f"skip_serializing_if = {_string(skip)}"]
         if _new_required(entity, f):
-            new.append(_serde_line(types.serde_attrs(fd, rust)) + f"    pub {rust}: {inner},")
+            new.append(_serde_line(types.serde_attrs({**fd, "null": False}, rust)) + f"    pub {rust}: {inner},")
         else:
             new.append(_serde_line(absent + optional) + f"    pub {rust}: Option<{inner}>,")
         if f["name"] == entity.desc["pk"]:
             continue   # the key of a row is not changed (insert a new row, delete the old one)
-        if not f["null"]:
+        if not f["null"] or secret:   # a secret is set or left as it is, never NULL
             changes.append(_serde_line(absent + optional) + f"    pub {rust}: Option<{inner}>,")
             continue
         plain = f["name"].lower()

@@ -1,9 +1,26 @@
 # Upgrading
 
-Step-by-step upgrades from 0.2 to 0.3 and from 0.1 to 0.2: what to change in the created-once
+Step-by-step upgrades from 0.3 to 0.4, from 0.2 to 0.3 and from 0.1 to 0.2: what to change in the created-once
 files, what the tool refuses until you do, and the exact fix of each compiler error.
 
 The list of changes of each release is in [CHANGELOG.md](../CHANGELOG.md).
+
+## Upgrading from 0.3
+
+1. **Install 0.4.** Generated crates of 0.3 regenerate in place; the created-once files are not
+   touched.
+2. **Secret fields** ([types-and-settings.md](types-and-settings.md#secret-fields)). The `password`
+   of every user model (`auth.User`, a custom `AbstractBaseUser` model) is now secret by default:
+   - In Rust it is `Option<String>` (was `String`): `None` means "not read". Read it as
+     `user.password.as_deref()`; set it as `Some(hash)`. `New` keeps it as `String`.
+   - It is no longer in the JSON form (`serde_json`, `parity --rows`), and `Debug` prints
+     `<secret>`. Code that sent a user row as JSON and expected the hash in it no longer gets it.
+   - A nullable field you mark secret stops generation; mark only NOT NULL fields.
+   - To keep 0.3's behaviour for a field: `ORM_BRIDGE["NOT_SECRET_FIELDS"] = ["auth.User.password"]`.
+3. **The `ORM_BRIDGE` setting**: an unknown key now stops `export` and `generate` (0.3 ignored it).
+   Fix the key the message names.
+4. **Verify**: `generate --check`, then in the crate `cargo test`, `cargo test --features seaorm`,
+   `cargo check --target wasm32-unknown-unknown`.
 
 ## Upgrading from 0.2
 

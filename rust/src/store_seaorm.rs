@@ -112,21 +112,23 @@ fn insert_of<M: SeaOrmModel>(db: &DatabaseTransaction, new: M::New) -> Fut<'_, R
     })
 }
 
-/// Django's `save()`: an `UPDATE` of every field but the secret ones (a row read from JSON holds
-/// their empty value: [`crate::secret`]), an `INSERT` of every field when it matched no row.
+/// Django's `save()`: an `UPDATE` of every field but a secret not read (`None`: its stored value
+/// stays, [`crate::secret`]), an `INSERT` of every field when it matched no row (a new row with
+/// a secret not read is refused before, by `SeaOrmStore::save`).
 fn save_of<M: SeaOrmModel>(db: &DatabaseTransaction, row: M) -> Fut<'_, Result<M, DbErr>> {
     Box::pin(async move {
+        // a secret not read keeps its stored value: its column is not written
+        let withheld: Vec<&str> = crate::secret::withheld(&row)
+            .map_err(|e| DbErr::Custom(e.to_string()))?
+            .iter()
+            .filter_map(|name| M::FIELDS.iter().find(|f| f.name == *name).map(|f| f.column))
+            .collect();
         let mut active = row.into_active_model().reset_all();
         let inserted = active.clone();
-        let secret: Vec<&str> = M::FIELDS
-            .iter()
-            .filter(|f| f.secret)
-            .map(|f| f.column)
-            .collect();
-        if !secret.is_empty() {
+        if !withheld.is_empty() {
             use sea_orm::{IdenStatic, Iterable};
             for column in <<M::Entity as EntityTrait>::Column as Iterable>::iter() {
-                if secret.contains(&column.as_str()) {
+                if withheld.contains(&column.as_str()) {
                     active.not_set(column);
                 }
             }
@@ -968,6 +970,12 @@ where
 
     async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
         let ops = ops::<M>()?;
+        let withheld = crate::secret::withheld(&row).map_err(|e| bad(e.to_string()))?;
+        if let Some(name) = withheld.first()
+            && self.get::<M>(row.pk()).await?.is_none()
+        {
+            return Err(crate::secret::not_read(M::LABEL, name));
+        }
         self.atomic(move |txn| {
             Box::pin(async move { (ops.save)(txn, row).await.map_err(db_error) })
         })

@@ -387,14 +387,25 @@ SECRET_ABSENT = "django_orm_bridge::__private::secret_absent"
 
 
 def is_secret(field: dict) -> bool:
-    """Whether the field is secret: never serialised, never printed. A secret that is not nullable
-    must have an empty value (text, bytes), which a JSON form without it reads as."""
-    if not field.get("secret"):
-        return False
-    if not field["null"] and entry(field).rust not in ("String", "Vec<u8>"):
-        raise TargetError(f"{where(field)}: a secret field must be text, bytes or nullable (a JSON form without "
-                          f"it reads as its empty value, which {entry(field).rust} has none of)")
-    return True
+    """Whether the field is secret: never serialised, never printed."""
+    return bool(field.get("secret"))
+
+
+def withheld(field: dict) -> dict:
+    """A field as the Rust model holds it: a secret is `Option<T>` (None: not read, the JSON form
+    left it out), its column staying NOT NULL. A nullable secret stops: None could not tell NULL
+    from a value not read."""
+    if not is_secret(field):
+        return field
+    if field["null"]:
+        raise TargetError(f"{where(field)}: a secret field cannot be nullable (in Rust None stands for a secret "
+                          "that was not read, which NULL could not be told from)")
+    return {**field, "null": True, "column_null": False}
+
+
+def column_null(field: dict) -> bool:
+    """Whether the column may be NULL (a secret's `Option` is not)."""
+    return field.get("column_null", field["null"])
 
 
 def serde_attrs(field: dict, rust_name_: str) -> list[str]:

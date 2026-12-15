@@ -565,8 +565,20 @@ def _check_format(description: dict):
                           "relations since 0.3); run `manage.py orm_bridge export` again with this version")
 
 
+def _withheld(description: dict) -> dict:
+    """The description with every secret field as Rust holds it (`types.withheld`)."""
+    models = []
+    for desc in description["models"]:
+        label = f"{desc['app']}.{desc['name']}"
+        fields = [{k: v for k, v in types.withheld({**f, "model": label}).items() if k != "model"}
+                  for f in desc["fields"]]
+        models.append({**desc, "fields": fields})
+    return {**description, "models": models}
+
+
 def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
     _check_format(description)
+    description = _withheld(description)
     entities = _entities(description)
     relations = _Relations(entities)
     pointing = writes.referrers(entities)

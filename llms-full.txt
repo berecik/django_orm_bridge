@@ -1516,8 +1516,11 @@ the defaults, `auto_now_add` and `auto_now`); `save` is `save()` (`auto_now` set
 changes)` is `save(update_fields=...)` (`auto_now` set; no changes, nothing written);
 `update_where` is `QuerySet.update` (no `auto_now`, no defaults; no changes: 0, nothing touched);
 `delete`/`delete_where` are `delete()` and return `Deleted { total, by_model }`, Django's `(total,
-{label: n})`. `save` of a row that exists leaves its secret fields as they are
-([types-and-settings.md](types-and-settings.md#secret-fields)). `update_where` and `delete_where` refuse a sliced query with Django's messages.
+{label: n})`. A secret field ([types-and-settings.md](types-and-settings.md#secret-fields)) is `Option<T>` in
+Rust, `None` meaning "not read": every store writes a secret the caller sets (`Some`), keeps the
+stored one for `None` (`save` of a row read from JSON), and refuses to insert a new row with `None`
+(`StoreError::Refused`). A store of your own follows the same rule (the end-to-end proof
+`python/tests/e2e/secrets.rs` runs one function against both stores here). `update_where` and `delete_where` refuse a sliced query with Django's messages.
 `MemoryStore` has no clock and no defaults: it applies none of them (a cache in front of a server
 gets those values from the server's answer). They return
 futures that are `Send` except on `wasm32` (`MaybeSend`), so code generic over `S: Store` can be
@@ -1648,6 +1651,11 @@ the database does neither. Each generated model file has:
   The rows of one call may set different columns: a column some row sets is inserted for every
   row, as NULL where a row leaves it `NotSet` and no write default fills it.
 - **`update_many()`**: `Entity::update_many()` with the `auto_now` columns already set to now.
+- **Secret fields** ([types-and-settings.md](types-and-settings.md#secret-fields)) are `Option<T>`
+  on the entity too, `None` meaning "not read". The stores' `save` leaves such a column out of its
+  `UPDATE` (the stored secret stays) and refuses a new row with it; a secret set to `Some(value)`
+  is written like any column. SeaORM's own `ActiveModel` writes what you give it: `Set(None)` on a
+  secret column is a NOT NULL violation, not "keep".
 - **`delete_cascade(db, pk)`**: deletes the row as Django's `Model.delete()` does, in one
   transaction, and returns what it deleted as `Deleted { total, by_model }`, Django's `(total,
   {label: n})` (nothing when there is no row `pk`; 0.2 returned the total alone, now `.total`).
@@ -1776,11 +1784,14 @@ What a secret field is:
 
 - **In the description**: `"secret": true` on the field (a description without the key: not
   secret). `explain` prints `(text, secret)`.
+- **In Rust** a secret is `Option<T>` (`user.password: Option<String>`; the column stays NOT
+  NULL, `FieldMeta::nullable` false): `None` means **not read**, never a value. `New` has it plain
+  (`String`: a row is inserted with its secret), `Changes` as `Option<T>` (None: unchanged).
+  A nullable secret stops generation (`<app.Model>.<field>: a secret field cannot be nullable`):
+  `None` could not tell NULL from "not read".
 - **In the JSON form**: left out, both ways the rows travel: `parity --rows` (Django's side) and
   the generated model's serde (`#[serde(skip_serializing_if = ..., default)]`), so the serde test
-  and `parity --rows` agree. A JSON form without the field reads as its empty value (`""`, no
-  bytes, `None`), so a secret must be text, bytes or nullable; another type stops generation
-  (`<app.Model>.<field>: a secret field must be text, bytes or nullable ...`).
+  and `parity --rows` agree; a JSON form without the field reads as `None`.
 - **`Debug`** prints `<secret>` in place of the value, on `Model`, `New` and `Changes` (written out
   instead of derived; `Some(<secret>)` for a given value in `New` and `Changes`). SeaORM's
   `ActiveModel` derives its own `Debug`, which this does not reach: do not print active models.
@@ -1788,12 +1799,19 @@ What a secret field is:
   (`user::fields::PASSWORD.is_secret()`), so a store that sends rows elsewhere refuses the field
   by default.
 - **In the stores** of this process, a secret is a column like any other: `MemoryStore` and
-  `SeaOrmStore` read it, write it and filter by it (a token is looked up by its hash). Since a row
-  read from JSON holds the empty value in place of the secret, **`save()` of a row that exists
-  leaves its secret fields as they are**: a secret is written by `create`, by `update` with
-  `Changes` (or a queryset's `update`), and by `save()` of a new row. `MemoryStore::rows_json`
-  leaves secrets out; a store that keeps rows as JSON in this process serialises them inside
-  `django_orm_bridge::secret::with_secrets`.
+  `SeaOrmStore` read it, write it and filter by it (a token is looked up by its hash). Both follow
+  one rule ([stores.md](stores.md#the-store-trait)): **a secret the caller sets (`Some(value)`) is
+  written** (by `save`, `create`, `update` with `Changes`, a queryset's `update`); **a secret not
+  read (`None`) keeps the stored value** (`save` of a row read from JSON); **a new row with a
+  secret not read is refused** (`StoreError::Refused`), never inserted without it.
+  `MemoryStore::rows_json` leaves secrets out; a store that keeps rows as JSON in this process
+  serialises them inside `django_orm_bridge::secret::with_secrets`.
+
+A marking applies to the column wherever it lives: a field of an abstract base is marked on each
+concrete child (each has the column), a multi-table child naming its parent's field marks the
+parent's column, a proxy stands for its concrete model, and the user-model default follows the
+concrete user model (an attribute on a proxy does not un-mark it: use `NOT_SECRET_FIELDS`). An
+entry naming an abstract model, a relation or no field stops.
 
 ====================================================================================================
 docs/generated-tests.md
@@ -1874,9 +1892,9 @@ Where Rust does not do what Django does, or refuses what Django accepts. Everyth
 here is meant to give Django's answer; a difference not listed is a bug.
 
 - Signals and model validation (`clean`, `full_clean`, validators) do not run for writes from Rust.
-- `save()` of a row that exists does not write its secret fields (a row read from JSON holds their
-  empty value); Django's `save()` writes every field. Write a secret with `update` and `Changes`
-  ([types-and-settings.md](types-and-settings.md#secret-fields)).
+- A secret field is `Option<T>` in Rust, `None` meaning "not read": `save()` of a row whose secret
+  is `None` keeps the stored value (Django's `save()` writes every field, and has no "not read"),
+  and refuses a new row with `None` ([types-and-settings.md](types-and-settings.md#secret-fields)).
 - SeaORM's own `Entity::insert_many` / `Entity::update_many` skip the write defaults; use the
   generated `insert_many` / `update_many`.
 - The generated `update_many` refreshes `auto_now` columns, where Django's `QuerySet.update` does not
@@ -2009,10 +2027,27 @@ docs/upgrading.md
 
 # Upgrading
 
-Step-by-step upgrades from 0.2 to 0.3 and from 0.1 to 0.2: what to change in the created-once
+Step-by-step upgrades from 0.3 to 0.4, from 0.2 to 0.3 and from 0.1 to 0.2: what to change in the created-once
 files, what the tool refuses until you do, and the exact fix of each compiler error.
 
 The list of changes of each release is in [CHANGELOG.md](../CHANGELOG.md).
+
+## Upgrading from 0.3
+
+1. **Install 0.4.** Generated crates of 0.3 regenerate in place; the created-once files are not
+   touched.
+2. **Secret fields** ([types-and-settings.md](types-and-settings.md#secret-fields)). The `password`
+   of every user model (`auth.User`, a custom `AbstractBaseUser` model) is now secret by default:
+   - In Rust it is `Option<String>` (was `String`): `None` means "not read". Read it as
+     `user.password.as_deref()`; set it as `Some(hash)`. `New` keeps it as `String`.
+   - It is no longer in the JSON form (`serde_json`, `parity --rows`), and `Debug` prints
+     `<secret>`. Code that sent a user row as JSON and expected the hash in it no longer gets it.
+   - A nullable field you mark secret stops generation; mark only NOT NULL fields.
+   - To keep 0.3's behaviour for a field: `ORM_BRIDGE["NOT_SECRET_FIELDS"] = ["auth.User.password"]`.
+3. **The `ORM_BRIDGE` setting**: an unknown key now stops `export` and `generate` (0.3 ignored it).
+   Fix the key the message names.
+4. **Verify**: `generate --check`, then in the crate `cargo test`, `cargo test --features seaorm`,
+   `cargo check --target wasm32-unknown-unknown`.
 
 ## Upgrading from 0.2
 

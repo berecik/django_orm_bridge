@@ -20,11 +20,12 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
   `SharedModel`), `orm_bridge.W001` (a member that uses the database on a model that is not one).
 - **Secret fields** (asked for by family_todo): `ORM_BRIDGE_SECRET_FIELDS` on a model,
   `ORM_BRIDGE["SECRET_FIELDS"]` / `["NOT_SECRET_FIELDS"]` in the settings, and the `password` of
-  every `AbstractBaseUser` model by default. `"secret": true` in the description; left out of
-  `parity --rows` and of the generated serde (read as the empty value when absent; text, bytes or
-  nullable only); `Debug` prints `<secret>` on `Model`, `New` and `Changes`; `FieldMeta::secret`
-  and `Field::is_secret`. The stores still hold and filter by them; `save()` of an existing row
-  leaves them as they are (`django_orm_bridge::secret`).
+  every `AbstractBaseUser` model by default; a marking applies to the column wherever it lives
+  (abstract base, multi-table parent, proxy). `"secret": true` in the description; left out of
+  `parity --rows` and of the generated serde; `Option<T>` in Rust, `None` meaning "not read";
+  `Debug` prints `<secret>` on `Model`, `New` and `Changes`; `FieldMeta::secret` and
+  `Field::is_secret`. Both stores write a secret that is set, keep the stored one for `None` and
+  refuse a new row with `None` (`django_orm_bridge::secret`).
 - **Smoke test samples**: `ORM_BRIDGE["SAMPLES"]` gives a field's sample (checked against its
   type at generation), `ORM_BRIDGE["SMOKE_SKIP"]` leaves a model out (named in the test's output),
   and a model with check constraints and no sample carries a comment. The description lists a
@@ -32,7 +33,9 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
 - The description marks a model `"shared": true` (additive: format 2 stays; an older description
   reads as `false`); `explain --format json` has `"shared"`.
 
-### Changed
+### Changed (breaking for 0.3)
+- `auth.User.password` (and every user model's) is secret by default: `Option<String>` in Rust,
+  not in the JSON form ([docs/upgrading.md](docs/upgrading.md)).
 - An unknown key of the `ORM_BRIDGE` setting stops the export (`ORM_BRIDGE has the key 'X',
   which is not one of: ...`) instead of being ignored.
 

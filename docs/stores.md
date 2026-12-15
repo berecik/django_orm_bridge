@@ -29,8 +29,11 @@ the defaults, `auto_now_add` and `auto_now`); `save` is `save()` (`auto_now` set
 changes)` is `save(update_fields=...)` (`auto_now` set; no changes, nothing written);
 `update_where` is `QuerySet.update` (no `auto_now`, no defaults; no changes: 0, nothing touched);
 `delete`/`delete_where` are `delete()` and return `Deleted { total, by_model }`, Django's `(total,
-{label: n})`. `save` of a row that exists leaves its secret fields as they are
-([types-and-settings.md](types-and-settings.md#secret-fields)). `update_where` and `delete_where` refuse a sliced query with Django's messages.
+{label: n})`. A secret field ([types-and-settings.md](types-and-settings.md#secret-fields)) is `Option<T>` in
+Rust, `None` meaning "not read": every store writes a secret the caller sets (`Some`), keeps the
+stored one for `None` (`save` of a row read from JSON), and refuses to insert a new row with `None`
+(`StoreError::Refused`). A store of your own follows the same rule (the end-to-end proof
+`python/tests/e2e/secrets.rs` runs one function against both stores here). `update_where` and `delete_where` refuse a sliced query with Django's messages.
 `MemoryStore` has no clock and no defaults: it applies none of them (a cache in front of a server
 gets those values from the server's answer). They return
 futures that are `Send` except on `wasm32` (`MaybeSend`), so code generic over `S: Store` can be

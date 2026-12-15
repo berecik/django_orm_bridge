@@ -45,15 +45,18 @@ def describe(using: str = "default") -> dict:
     # checked even when no exported model has one
     _samples()
     model_entries("SMOKE_SKIP")
-    for label, name in sorted(field_entries("SECRET_FIELDS").keys() & field_entries("NOT_SECRET_FIELDS").keys()):
+    both = {_column_of(_model_named(label), name) for label, name in field_entries("SECRET_FIELDS")} & \
+        {_column_of(_model_named(label), name) for label, name in field_entries("NOT_SECRET_FIELDS")}
+    for label, name in sorted(both):
         raise ExportError(f"{_model_named(label)._meta.label}.{name} is in both ORM_BRIDGE['SECRET_FIELDS'] and "
                           "ORM_BRIDGE['NOT_SECRET_FIELDS']")
+    secrets = secret_columns()
     loader = MigrationLoader(None)
     migrated = loader.project_state().apps
     return {
         "format": FORMAT,
         "schema": _schema(loader, [m._meta.app_label for m in exported]),
-        "models": [_model(m, connection, labels, migrated) for m in exported],
+        "models": [_model(m, connection, labels, migrated, secrets) for m in exported],
     }
 
 
@@ -155,25 +158,46 @@ def _samples() -> dict[tuple[str, str], object]:
 SECRET_ATTRIBUTE = "ORM_BRIDGE_SECRET_FIELDS"
 
 
-def secret_fields(model) -> set[str]:
-    """The names of the model's secret fields: its `ORM_BRIDGE_SECRET_FIELDS` (by default
-    `password` on a model of `AbstractBaseUser`), plus `ORM_BRIDGE['SECRET_FIELDS']`, minus
-    `ORM_BRIDGE['NOT_SECRET_FIELDS']`."""
+def _column_of(model, name: str):
+    """The model that owns the column of `model`'s concrete field `name` (the concrete model a
+    proxy stands for, the multi-table parent that declared it, the child an abstract base's field
+    was copied into) and the field's name; None when `model` has no such concrete field."""
+    field = next((f for f in model._meta.concrete_fields if f.name == name), None)
+    if field is None:
+        return None
+    return field.model._meta.concrete_model._meta.label_lower, field.name
+
+
+def secret_columns() -> set[tuple[str, str]]:
+    """Every secret column, as (owning model's label in lower case, field name): each installed
+    model's `ORM_BRIDGE_SECRET_FIELDS` (by default `password` on a model of `AbstractBaseUser`),
+    plus `ORM_BRIDGE['SECRET_FIELDS']`, minus `ORM_BRIDGE['NOT_SECRET_FIELDS']`, each resolved to
+    the model whose table holds the column. A marking that resolves to no column stops."""
     from django.contrib.auth.base_user import AbstractBaseUser
 
-    meta = model._meta
-    own = getattr(model, SECRET_ATTRIBUTE, None)
-    if own is None:
-        names = {"password"} if issubclass(model, AbstractBaseUser) else set()
-    else:
-        names = set(own)
-        for name in names:
-            if not any(f.name == name for f in meta.concrete_fields):
-                raise ExportError(f"{meta.label}.{SECRET_ATTRIBUTE} names '{name}', which is not a field of the model")
-    marked, unmarked = field_entries("SECRET_FIELDS"), field_entries("NOT_SECRET_FIELDS")
-    names |= {name for label, name in marked if label == meta.label_lower}
-    names -= {name for label, name in unmarked if label == meta.label_lower}
-    return names
+    found = set()
+    for model in apps.get_models(include_auto_created=True):
+        own = getattr(model, SECRET_ATTRIBUTE, None)
+        names = ({"password"} if issubclass(model, AbstractBaseUser) else set()) if own is None else set(own)
+        for name in sorted(names):
+            column = _column_of(model, name)
+            if column is None:
+                if own is None:
+                    continue   # a user model without a password column: nothing to mark
+                raise ExportError(f"{model._meta.label}.{SECRET_ATTRIBUTE} names '{name}', which is not a field of "
+                                  "the model")
+            found.add(column)
+
+    def resolved(key):
+        return {_column_of(_model_named(label), name) for label, name in field_entries(key)}
+
+    return (found | resolved("SECRET_FIELDS")) - resolved("NOT_SECRET_FIELDS")
+
+
+def secret_fields(model) -> set[str]:
+    """The names of the model's secret fields (of its own table)."""
+    label = model._meta.concrete_model._meta.label_lower
+    return {name for owner, name in secret_columns() if owner == label}
 
 
 def _exported_models() -> list:
@@ -423,11 +447,11 @@ def _sample(field, value, where: str) -> dict:
     return {"kind": "constant", "value": value}
 
 
-def _model(model, connection, labels, migrated) -> dict:
+def _model(model, connection, labels, migrated, secret_columns_) -> dict:
     meta = model._meta
     pk = _migrated_pk(model, migrated)
     own = [pk if pk is not None and f.primary_key else f for f in meta.local_fields]
-    secrets = secret_fields(model)
+    secrets = {name for owner, name in secret_columns_ if owner == meta.label_lower}
     samples = {name: value for (label, name), value in _samples().items() if label == meta.label_lower}
     return {
         "app": meta.app_label,

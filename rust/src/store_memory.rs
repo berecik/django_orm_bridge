@@ -165,16 +165,12 @@ fn held_json<T: serde::Serialize>(value: &T) -> Result<Value, StoreError> {
     crate::secret::with_secrets(|| serde_json::to_value(value)).map_err(backend)
 }
 
-/// A row loaded from JSON without its secret fields (as `parity --rows` writes it): each holds
-/// its empty value, which is what the model reads for it.
+/// A row loaded from JSON without its secret fields (as `parity --rows` writes it): each is
+/// `null`, a secret not read, as the model reads it.
 fn fill_secrets(meta: &ModelMeta, row: &mut Value) {
     if let Value::Object(row) = row {
         for field in meta.fields.iter().filter(|f| f.secret) {
-            if !row.contains_key(field.name)
-                && let Some(empty) = crate::secret::empty_value(field)
-            {
-                row.insert(field.name.to_owned(), empty);
-            }
+            row.entry(field.name.to_owned()).or_insert(Value::Null);
         }
     }
 }
@@ -236,6 +232,7 @@ fn check_row(meta: &ModelMeta, index: usize, row: Value) -> Result<Row, StoreErr
             )));
         };
         let null_allowed = field.nullable
+            || field.secret   // a secret not read
             || matches!(field.kind, FieldKind::Json | FieldKind::Other) && field.name != meta.pk;
         let fits = if value.is_null() {
             null_allowed
@@ -1255,18 +1252,22 @@ impl Store for MemoryStore {
         Ok(model)
     }
 
-    /// The whole row written; a row that exists keeps its secret fields (a row read from JSON
-    /// holds their empty value: see [`crate::secret`]).
+    /// The whole row written; a secret field the row did not read (`None`) keeps its stored value,
+    /// and a new row with one is refused ([`crate::secret`]).
     async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
-        let meta = self.meta(M::LABEL)?;
         let key = Self::pk_key::<M>(&row.pk())?;
+        let withheld = crate::secret::withheld(&row).map_err(backend)?;
         let mut json = held_json(&row)?;
-        if let Some(stored) = self.read()?.tables.get(M::LABEL).and_then(|t| t.find(&key))
-            && let Value::Object(fields) = &mut json
-        {
-            for field in meta.fields.iter().filter(|f| f.secret) {
-                if let Some(value) = stored.get(field.name) {
-                    fields.insert(field.name.to_owned(), value.clone());
+        if !withheld.is_empty() {
+            let state = self.read()?;
+            let Some(stored) = state.tables.get(M::LABEL).and_then(|t| t.find(&key)) else {
+                return Err(crate::secret::not_read(M::LABEL, withheld[0]));
+            };
+            if let Value::Object(fields) = &mut json {
+                for name in withheld {
+                    if let Some(value) = stored.get(name) {
+                        fields.insert(name.to_owned(), value.clone());
+                    }
                 }
             }
         }

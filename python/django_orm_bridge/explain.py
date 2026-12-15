@@ -62,7 +62,7 @@ def model(label: str, database: str = "default") -> dict:
     for f in meta.local_fields:
         desc = {**_field(f, connection, f"{meta.label}.{f.name}", f.name in secrets), "model": meta.label}
         try:
-            rust, kind = types.rust_type(desc), types.kind_name(desc)
+            rust, kind = types.rust_type(types.withheld(desc)), types.kind_name(desc)
         except TargetError as error:
             rust, kind = None, f"refused: {error}"
         fields.append({"name": f.attname, "column": f.column, "rust": rust, "json_kind": kind, "null": f.null,

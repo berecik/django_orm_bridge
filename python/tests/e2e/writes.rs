@@ -42,7 +42,7 @@ async fn link(db: &DatabaseConnection, shop_id: i64, slug: &str) -> Result<shop_
 
 async fn new_user(db: &DatabaseConnection, username: &str) -> Result<user::Model, DbErr> {
     user::ActiveModel {
-        password: Set("!".into()),
+        password: Set(Some("!".into())),   // a secret: None stands for "not read"
         username: Set(username.into()),
         first_name: Set(String::new()),
         last_name: Set(String::new()),
