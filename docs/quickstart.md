@@ -174,7 +174,7 @@ edition = "2024"
 
 [dependencies]
 library_models = { path = "../models_rs" }
-django_orm_bridge = "0.4"
+django_orm_bridge = "0.5"
 pollster = "0.4"
 serde_json = "1"
 ```
@@ -262,7 +262,7 @@ edition = "2024"
 
 [dependencies]
 library_models = { path = "../models_rs", features = ["seaorm"] }
-django_orm_bridge = { version = "0.4", features = ["seaorm"] }
+django_orm_bridge = { version = "0.5", features = ["seaorm"] }
 sea-orm = { version = "1.1", default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```

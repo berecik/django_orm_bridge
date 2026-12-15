@@ -1,6 +1,6 @@
 {
   "name": "django-orm-bridge",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Work with django_orm_bridge: Django stays the only schema authority; Rust gets generated, serialisable models (SeaORM optional) with model logic shared from Django, queried like Django on an in-memory or PostgreSQL store.",
   "author": { "name": "Adam Mańczuk", "url": "https://github.com/berecik" },
   "homepage": "https://github.com/berecik/django_orm_bridge",

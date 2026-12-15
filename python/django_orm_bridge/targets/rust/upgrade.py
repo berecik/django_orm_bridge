@@ -29,7 +29,7 @@ _NAMES_SEAORM = re.compile(r"\bsea_orm\b|\bActiveModelBehavior\b|\b(?:" + "|".jo
 
 
 # The minor version of the support crate the generated code needs (the default `--bridge-crate`).
-SUPPORT_MINOR = "0.4"
+SUPPORT_MINOR = "0.5"
 _OLDER = re.compile(r"^\s*[=^~]?\s*0\.(\d+)(?:\.|\s*$)")
 
 
@@ -57,7 +57,7 @@ def refusals(out: Path) -> list[str]:
     older = _OLDER.match(requirement) if requirement else None
     if older and int(older[1]) < int(SUPPORT_MINOR.split(".")[1]):
         found.append(f'Cargo.toml depends on django_orm_bridge "{requirement}"; the code {SUPPORT_MINOR} generates '
-                     f'needs "{SUPPORT_MINOR}": change it in Cargo.toml (see docs/upgrading.md, Upgrading from 0.3)')
+                     f'needs "{SUPPORT_MINOR}": change it in Cargo.toml (see docs/upgrading.md, Upgrading from 0.4)')
     return found
 
 

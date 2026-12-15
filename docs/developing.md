@@ -56,7 +56,7 @@ true, on a fresh database of its own (`library_example_<random>`): `makemigratio
 crate was generated with, whose `@expression` SQL differs); the committed `rows.json` rebuilt
 byte for byte; the output of `app/`'s two programs compared with the example's README, and of
 the quick start's `offline/` and `postgres/` with `docs/quickstart.md` and the README (built with
-`--config 'patch.crates-io.django_orm_bridge.path=...'`, so `"0.4"` resolves to this repository's
+`--config 'patch.crates-io.django_orm_bridge.path=...'`, so `"0.5"` resolves to this repository's
 crate); the generated crate's own tests, and the WebAssembly builds. `tests/test_docs.py` checks
 that every block marked `<!-- file: <path> -->` in the README and `docs/` is that file. After
 changing the example's models, regenerate as its README says.

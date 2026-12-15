@@ -12,7 +12,7 @@ from django_orm_bridge import explain, generate, interface, parity
 from django_orm_bridge.targets import ALIAS_NOTICES, TargetError, get_target
 
 DEFAULT_CRATE_NAME = "django_models"
-BRIDGE_CRATE = '"0.4"'
+BRIDGE_CRATE = '"0.5"'
 
 
 def _crate_name(out: Path) -> str:

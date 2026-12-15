@@ -31,7 +31,7 @@ pip install django-orm-bridge        # or: uv add django-orm-bridge
 
 The project's database must be PostgreSQL. Add `"django_orm_bridge"` to `INSTALLED_APPS`. The
 generated crate depends on the support crate [`django_orm_bridge`](https://crates.io/crates/django_orm_bridge) from crates.io
-(`django_orm_bridge = "0.4"`). The Python package lives in `python/`, the support crate in `rust/`.
+(`django_orm_bridge = "0.5"`). The Python package lives in `python/`, the support crate in `rust/`.
 
 ## In one page
 
@@ -104,7 +104,7 @@ edition = "2024"
 
 [dependencies]
 library_models = { path = "../models_rs" }
-django_orm_bridge = "0.4"
+django_orm_bridge = "0.5"
 pollster = "0.4"
 serde_json = "1"
 ```

@@ -5,6 +5,6 @@ edition = "2024"
 
 [dependencies]
 library_models = { path = "../models_rs" }
-django_orm_bridge = "0.4"
+django_orm_bridge = "0.5"
 pollster = "0.4"
 serde_json = "1"
