@@ -1,7 +1,9 @@
 """The generated crate against a database Django migrated and filled, in its three builds: plain
 (`cargo test`: the serde test, without a database), with SeaORM (`cargo test --features seaorm`:
-the generated smoke and parity tests and the hand-written `tests/e2e/*.rs`), and for WebAssembly
-(`cargo check --target wasm32-unknown-unknown`)."""
+the generated smoke and parity tests and the hand-written `tests/e2e/*.rs`), with the data API
+(`--features remote`: `tests/e2e/remote_dispatch.rs`, the dispatcher and a `RemoteStore` against
+Django's answers), and for WebAssembly (`cargo check --target wasm32-unknown-unknown`, with and
+without `remote`)."""
 
 import json
 import re
@@ -102,6 +104,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
         shutil.copy(PYTHON / f"tests/e2e/{name}.rs", crate / f"tests/{name}.rs")
     (crate / "tests/proof").mkdir()
     shutil.copy(PYTHON / "tests/e2e/proof/mod.rs", crate / "tests/proof/mod.rs")
+    shutil.copy(PYTHON / "tests/e2e/remote_dispatch.rs", crate / "tests/remote_dispatch.rs")
     assert f'path = "{REPO / "rust"}"' in (crate / "Cargo.toml").read_text()
 
     # 1. plain: no database, no SeaORM; the serde test, and the models' interface, metadata and
@@ -113,7 +116,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert "warning" not in result.stdout, result.stdout
     ran = ran_tests(result.stdout)
     assert ran == {"serde": 1, "smoke": 0, "parity": 0, "interface": 7, "queries": 1, "manager": 2, "secrets": 6,
-                   **{name: 0 for name in E2E_SEAORM}}, ran
+                   "remote_dispatch": 0, **{name: 0 for name in E2E_SEAORM}}, ran
     found = re.search(r"queries: (\d+) queries answered as Django", result.stdout)
     n_queries = len(json.loads(queries.read_text(encoding="utf-8")))
     assert found and int(found[1]) == n_queries > 80, result.stdout
@@ -174,13 +177,27 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert f"parity: compared {len(pure_entries)} values, skipped 0 where Python raised" in result.stdout, result.stdout
     assert f"serde: compared {len(rows)} rows" in result.stdout, result.stdout
 
-    # 3. WebAssembly: the library builds for the browser
+    # 3. the data API (feature remote): the dispatcher against the typed calls, and a RemoteStore on
+    # a server of the rows Django wrote answering every query as Django did
+    result = cargo(crate, "test", "--features", "remote", "--test", "remote_dispatch", "--", "--show-output",
+                   bridge_path=REPO / "rust", merged=True,
+                   env={"BRIDGE_QUERIES_FILE": str(queries), "BRIDGE_EXPRESSIONS_FILE": str(expressions),
+                        "BRIDGE_QUERY_ROWS_FILE": str(query_rows)})
+    assert result.returncode == 0, result.stdout
+    assert "warning" not in result.stdout, result.stdout
+    assert ran_tests(result.stdout) == {"remote_dispatch": 3}, result.stdout
+    assert (f"remote: {n_queries} queries answered as Django through RemoteStore and the dispatcher"
+            in result.stdout), result.stdout
+    assert "dispatch: every operation equals the typed call" in result.stdout, result.stdout
+
+    # 4. WebAssembly: the library builds for the browser, with the data API too
     installed = subprocess.run(["rustup", "target", "list", "--installed"], capture_output=True, text=True,
                                check=False)
     assert WASM in installed.stdout.split(), f"install the Rust target: rustup target add {WASM}"
-    result = cargo(crate, "check", "--target", WASM, bridge_path=REPO / "rust")
-    assert result.returncode == 0, result.stderr
-    assert "warning" not in result.stderr, result.stderr
+    for features in ((), ("--features", "remote")):
+        result = cargo(crate, "check", "--target", WASM, *features, bridge_path=REPO / "rust")
+        assert result.returncode == 0, result.stderr
+        assert "warning" not in result.stderr, result.stderr
 
     # a row on which the Python member raised is not compared
     entries = pure_entries   # the database has changed since: the members that use it are proven above

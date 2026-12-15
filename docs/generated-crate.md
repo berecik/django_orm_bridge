@@ -26,6 +26,7 @@ Cargo.toml                    created once, yours
 AGENTS.md                     created once, yours: the rules of the crate for coding agents
 src/lib.rs                    generated: <app>::<model> re-exports, SCHEMA_VERSION, registry()
 src/schema_version.rs         generated: the migrations the crate was made from
+src/remote.rs                 generated (remote): the data API's dispatcher, Models, SCHEMA
 src/generated/<app>/<model>.rs  generated: Model, its interface, metadata, field handles, members;
                               with seaorm relations, writes, deletes
 src/custom/mod.rs             created once, yours: declare your own modules here

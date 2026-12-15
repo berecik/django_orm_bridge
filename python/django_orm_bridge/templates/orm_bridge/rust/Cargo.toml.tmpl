@@ -10,6 +10,8 @@ rust-version = {{ rust_version }}
 default = []
 # The models as SeaORM entities, with their relations and the write and delete functions.
 seaorm = ["dep:sea-orm", "django_orm_bridge/seaorm"]
+# The data API: `remote::dispatch` and `remote::Models` for a server, `RemoteStore` for a front.
+remote = ["django_orm_bridge/remote"]
 
 [dependencies]
 django_orm_bridge = {{ bridge_crate }}

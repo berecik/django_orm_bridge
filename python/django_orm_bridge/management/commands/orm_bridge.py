@@ -151,7 +151,8 @@ class Command(BaseCommand):
         except generate.NotGenerated as error:
             raise CommandError(str(error)) from error
         for rel in gone:
-            self.stdout.write(f"kept: {rel} (its model is gone)")
+            self.stderr.write(f"warning: {rel} is the custom file of a model that is no longer exported; "
+                              "it is kept (delete it yourself if you do not need it)")
         for rel in foreign:
             self.stdout.write(f"kept: {rel} (not a generated file)")
         for warning in chosen.after_write(out):

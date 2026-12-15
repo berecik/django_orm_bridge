@@ -640,6 +640,18 @@ def _lib(apps: dict[str, list[_Entity]]) -> str:
     return _render("lib.rs", {"header": HEADER_GENERATED, "apps": blocks})
 
 
+def _remote(apps: dict[str, list[_Entity]]) -> str:
+    """`src/remote.rs`: the dispatcher of the data API, by label (the feature `remote`)."""
+    models = [e for models in apps.values() for e in models]
+    metas = "".join(f"    &<{e.path}::Model as django_orm_bridge::BridgeModel>::META,\n" for e in models)
+    arms = "".join(
+        f"        Some({types.rust_string(e.label)}) => {{\n"
+        f"            django_orm_bridge::remote::dispatch_model::<{e.path}::Model, S>(store, op).await\n"
+        "        }\n"
+        for e in models)
+    return _render("remote.rs", {"header": HEADER_GENERATED, "metas": metas, "arms": arms})
+
+
 def _schema_version(schema: dict) -> str:
     migrations = "".join(
         f"        ({types.rust_string(app)}, &[{', '.join(types.rust_string(n) for n in names)}]),\n"
@@ -745,6 +757,7 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
     })
     rendered.always["src/lib.rs"] = _lib(apps)
     rendered.always["src/schema_version.rs"] = _schema_version(description["schema"])
+    rendered.always["src/remote.rs"] = _remote(apps)
     rendered.always[f"{GENERATED_DIR}/mod.rs"] = _mod(apps)
     rendered.once[f"{CUSTOM_DIR}/mod.rs"] = _render("custom_mod.rs", {"header": HEADER_ONCE})
     for app, models in apps.items():

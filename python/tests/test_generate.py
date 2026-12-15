@@ -92,10 +92,10 @@ def test_a_vanished_model(crate, capsys):
     assert not (crate / "src/generated/shop/ghost.rs").exists()
     assert (crate / "src/custom/shop/ghost.rs").exists()
     assert (crate / "src/generated/shop/notes.rs").read_text() == "// my notes\n"
-    assert capsys.readouterr().out.splitlines() == [
-        "kept: src/custom/shop/ghost.rs (its model is gone)",
-        "kept: src/generated/shop/notes.rs (not a generated file)",
-    ]
+    found = capsys.readouterr()
+    assert found.out.splitlines() == ["kept: src/generated/shop/notes.rs (not a generated file)"]
+    assert ("warning: src/custom/shop/ghost.rs is the custom file of a model that is no longer exported; it is "
+            "kept (delete it yourself if you do not need it)") in found.err.splitlines()
     generate(crate, "--check")   # a file that is not generated is no difference
 
 
