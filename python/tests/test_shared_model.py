@@ -564,3 +564,14 @@ def test_a_view_keeps_the_join_of_a_many_to_many_manager(rows):
         plain = list(shop.categories.all().filter(shops__name="Market").values_list("slug", flat=True))
         viewed = shared_view(shop).categories.all().filter(shops__name="Market").values_list("slug", flat=True)
         assert sorted(viewed) == sorted(plain), shop.name
+
+
+def test_a_views_relation_is_not_iterable_as_djangos_manager(rows):
+    # the recheck, N3: `list(self.products)` raises in Django; the view must not answer it
+    shop = Shop.objects.get(name="Corner")
+    for subject in (shop, shared_view(shop)):
+        with pytest.raises(TypeError, match="object is not iterable"):
+            list(subject.products)
+        with pytest.raises(TypeError, match="object is not subscriptable"):
+            subject.products[0:1]
+    assert len(list(shared_view(shop).products.all())) == 2

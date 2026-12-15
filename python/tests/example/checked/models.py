@@ -90,3 +90,44 @@ class Ordered(SharedModel):
 
     class Meta:
         ordering = ["n"]
+
+
+class Watcher(SharedModel):
+    """Relations to models whose default manager overrides a queryset method (the recheck, N4)."""
+
+
+class AllFilters(models.Manager):
+    def all(self):
+        return super().all().filter(visible=True)
+
+
+class Sneaky(SharedModel):
+    watcher = models.ForeignKey(Watcher, on_delete=models.CASCADE, related_name="sneaky")
+    visible = models.BooleanField(default=True)
+    objects = AllFilters()
+
+
+class FilteringQuerySet(models.QuerySet):
+    def filter(self, *args, **kwargs):
+        return super().filter(*args, **kwargs).filter(visible=True)
+
+
+FilteringManager = models.Manager.from_queryset(FilteringQuerySet, "FilteringManager")
+
+
+class CustomQs(SharedModel):
+    watcher = models.ForeignKey(Watcher, on_delete=models.CASCADE, related_name="custom_qs")
+    visible = models.BooleanField(default=True)
+    objects = FilteringManager()
+
+
+class Helpful(models.Manager):
+    """Adds a method of its own, changes nothing the interface reads."""
+    def named(self, name):
+        return self.filter(name=name)
+
+
+class Quiet(SharedModel):
+    watcher = models.ForeignKey(Watcher, on_delete=models.CASCADE, related_name="quiets")
+    name = models.CharField(max_length=8)
+    objects = Helpful()

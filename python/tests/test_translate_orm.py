@@ -399,7 +399,7 @@ def test_refusals_name_the_interface(source, message):
 
 def test_a_custom_default_manager_is_refused():
     assert refused("def f(self) -> int:\n    return Club.objects.count()\n", Club=Club) == \
-        "Club.objects is a custom manager, whose rows Rust does not know: use Club.shared"
+        "Club.objects is a custom manager, whose rows Rust does not know (Named.get_queryset): use Club.shared"
 
 
 def test_members_that_call_each_other_are_refused():
@@ -442,7 +442,7 @@ def test_a_conditional_returned_keeps_the_row_once_rule():
 
 def test_values_list_of_a_distinct_queryset_is_refused():
     # I2: Django removes duplicate values there (SELECT DISTINCT on the column); the stores do not
-    source = "def f(self) -> list[int]:\n    return list(self.products.distinct().values_list('price_cents', flat=True))\n"
+    source = "def f(self) -> list[int]:\n    return list(self.products.distinct().order_by('id').values_list('price_cents', flat=True))\n"
     assert refused(source) == ("values_list('price_cents') of a distinct() queryset is not translated: Django removes "
                                "duplicate values there, the stores give one value per row")
 
@@ -473,7 +473,7 @@ def test_a_relation_to_a_model_whose_default_manager_filters_is_refused(settings
     settings.INSTALLED_APPS = [*settings.INSTALLED_APPS, "tests.example.checked"]
     assert refused("def f(self) -> int:\n    return self.clubs.count()\n", apps.get_model("checked", "Fan")) == (
         "self.clubs reads shapes.Club through its default manager Named, a custom manager whose rows Rust does not "
-        "know: use Club.shared.filter(...)")
+        "know (Named.get_queryset): use Club.shared.filter(...)")
 
 
 def test_list_of_a_queryset(paths):
@@ -569,7 +569,7 @@ SWEEP = {
     "count": ("int", "return self.products.count()"),
     "exists": ("bool", "return self.products.exists()"),
     "__iter__": ("list['Product']", "return list(self.products.order_by('id'))"),
-    "values_list": ("list[str]", "return list(self.products.values_list('title', flat=True))"),
+    "values_list": ("list[str]", "return list(self.products.order_by('id').values_list('title', flat=True))"),
     "@shared": ("float", "return self.lon"),
     "@expression": ("int", "return self.product_count"),
     **{name: ("int", f"return self.products.filter(title__{name}='x').count()")
@@ -606,3 +606,89 @@ def test_every_translated_entry_of_the_interface_is_accepted():
 
 def test_the_iteration_entry_promises_list_only():
     assert interface.QUERYSET_EVALUATING["__iter__"].python == "list(qs)"
+
+
+# --- the recheck of the final wave: the second round --------------------------------------------
+
+DISTINCT_VALUES = ("values_list('price_cents') of a distinct() queryset is not translated: Django removes duplicate "
+                   "values there, the stores give one value per row")
+
+
+@pytest.mark.parametrize("source", [
+    # N1: distinct() reaches values_list through a conditional and through a member's result
+    "return list((self.products.distinct() if self.name else self.products.all()).order_by('id')"
+    ".values_list('price_cents', flat=True))",
+    "return list(self.distinct_products.order_by('id').values_list('price_cents', flat=True))",
+])
+def test_distinct_reaches_values_list_through_a_conditional_and_a_member(source):
+    Shop.distinct_products = property(shared(define(
+        "def distinct_products(self) -> QuerySet['Product']:\n    return self.products.distinct()\n",
+        name="distinct_products", QuerySet=QuerySet)))
+    try:
+        assert refused(f"def f(self) -> list[int]:\n    {source}\n") == DISTINCT_VALUES
+    finally:
+        del Shop.distinct_products
+
+
+def test_every_fact_of_a_queryset_has_a_join_rule():
+    # a fact the translator writes on a queryset node and the join of branches does not know
+    # would be lost through a conditional or a member (N1): the source must name only known facts
+    import pathlib
+    import django_orm_bridge.translate as module
+
+    source = pathlib.Path(module.__file__).read_text()
+    written = set(re.findall(r'\["(_[a-z_]+)"\]\s*=', source)) | set(re.findall(r'"(_[a-z_]+)":', source))
+    assert written <= set(module.FACTS), written - set(module.FACTS)
+    assert set(module.FACTS) == {"_repeats", "_distinct", "_any_distinct", "_back", "_ordered", "_sliced", "_manager"}
+
+
+@pytest.mark.parametrize("source, message", [
+    # N2: a sequence of rows needs an order, as a slice does
+    ("return list(self.products.all())", "list(...) of a queryset without an order: add order_by(...) before it"),
+    ("return list(self.products.values_list('price_cents', flat=True))",
+     "values_list(...) of a queryset without an order: add order_by(...) before it"),
+])
+def test_a_sequence_of_rows_needs_an_order(source, message):
+    returns = "list['Product']" if "values_list" not in source else "list[int]"
+    assert refused(f"def f(self) -> {returns}:\n    {source}\n", Product=Product) == message
+
+
+@pytest.mark.parametrize("source", ["return list(self.products)", "return list(Product.objects)",
+                                    "return list(self.products[0:2])"])
+def test_list_of_a_manager_is_refused(source):
+    # N3: Django raises (a manager is not iterable)
+    what = "self.products" if "self" in source else "Product.objects"
+    assert refused(f"def f(self) -> list['Product']:\n    {source}\n", Product=Product) == \
+        f"{what} is a manager: use {what}.all()"
+
+
+def test_a_manager_that_overrides_a_queryset_method_is_refused(settings):
+    # N4: a default manager is plain only when it overrides nothing that changes the rows
+    from django.apps import apps
+
+    settings.INSTALLED_APPS = [*settings.INSTALLED_APPS, "tests.example.checked"]
+    for name, overridden in [("sneaky", "AllFilters.all"), ("custom_qs", "FilteringQuerySet.filter")]:
+        assert refused(f"def f(self) -> int:\n    return self.{name}.all().count()\n",
+                       apps.get_model("checked", "Watcher")) == (
+            f"self.{name} reads checked.{'Sneaky' if name == 'sneaky' else 'CustomQs'} through its default manager "
+            f"{'AllFilters' if name == 'sneaky' else 'FilteringManager'}, a custom manager whose rows Rust does not "
+            f"know ({overridden}): use {'Sneaky' if name == 'sneaky' else 'CustomQs'}.shared.filter(...)")
+    # one that overrides nothing of the kind is plain
+    assert database(tree(define("def f(self) -> int:\n    return self.quiets.count()\n"),
+                         apps.get_model("checked", "Watcher"))) == "async"
+
+
+@pytest.mark.parametrize("model, source, message", [
+    # N5: a row as a value only for a relation to its own model, as Django
+    ("Shop", "return Product.shared.filter(title=self).count()",
+     "title=self: self is a shop.Shop, and title is not a relation to it"),
+    ("Shop", "return Product.shared.filter(pk=self).count()",
+     "pk=self: self is a shop.Shop, and pk is not a relation to it"),
+    ("Shop", "return Product.shared.filter(shop__pk=self).count()",
+     "shop__pk=self: self is a shop.Shop, and shop__pk is not a relation to it"),
+    ("Category", "return Product.shared.filter(shop=self).count()",
+     "shop=self: self is a shop.Category, and shop is a relation to shop.Shop"),
+])
+def test_self_as_a_value_where_django_takes_it(model, source, message):
+    assert refused(f"def f(self) -> int:\n    {source}\n", {"Shop": Shop, "Category": Category}[model],
+                   Product=Product) == message

@@ -285,10 +285,11 @@ class SharedQuerySet:
 
     __slots__ = ("_queryset", "_fresh")
 
-    def __init__(self, queryset, fresh=False):
+    def __init__(self, queryset, fresh=None):
         object.__setattr__(self, "_queryset", queryset)
         # a related manager's own queryset: its `.all()` is that queryset, not a step more (Django's
-        # `manager.all()`), so the next filter still reuses the manager's join as Django's does
+        # `manager.all()`), so the next filter still reuses the manager's join as Django's does; it
+        # holds the related manager, which is not iterable (Django raises)
         object.__setattr__(self, "_fresh", fresh)
 
     @property
@@ -318,7 +319,7 @@ class SharedQuerySet:
     # --- lazy ---
 
     def all(self):
-        if self._fresh:
+        if self._fresh is not None:
             return SharedQuerySet(self._queryset)
         return self._wrap(self._queryset.all())
 
@@ -349,6 +350,8 @@ class SharedQuerySet:
         return self._wrap(self._queryset.none())
 
     def __getitem__(self, key):
+        if self._fresh is not None:
+            raise TypeError(f"'{type(self._fresh).__name__}' object is not subscriptable")
         if not isinstance(key, slice):
             raise NotSharedError(interface.message("QuerySet", f"[{key!r}]") + ": use [a:b] or first()")
         if key.step is not None:
@@ -375,6 +378,8 @@ class SharedQuerySet:
         return self._queryset.exists()
 
     def __iter__(self):
+        if self._fresh is not None:
+            raise TypeError(f"'{type(self._fresh).__name__}' object is not iterable")
         return iter(list(self._queryset))
 
     def values_list(self, *fields, flat=False):
@@ -508,7 +513,8 @@ class SharedView:
         if field.many_to_many or field.one_to_many:
             # the manager's queryset as Django's `self.<relation>.all()` gives it (the view must not
             # change a result: one `.all()` more would drop the many-to-many join's reuse)
-            return SharedQuerySet(getattr(instance, name).get_queryset(), fresh=True)
+            manager = getattr(instance, name)
+            return SharedQuerySet(manager.get_queryset(), fresh=manager)
         related = getattr(instance, name)
         return None if related is None else SharedView(related)
 
