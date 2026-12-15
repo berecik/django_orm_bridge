@@ -80,8 +80,9 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
   refused; `list(qs)` is translated (`to_vec`), on an ordered queryset, as `values_list`; a manager
   is plain only when it overrides no method of the interface (nor its QuerySet class); a row is a
   value only for a relation to its model; a manager is plain only when known (Django's allowlist, or
-  a class that defines nothing a plain manager has), and `ORM_BRIDGE["PLAIN_MANAGERS"]` declares
-  one; `explain` shows a model's manager; `rel__pk`, `rel=self` and writes as statements are
+  a class that defines nothing a plain manager has, and an instance that holds only what Django
+  sets; `BaseManager.from_queryset(QS)` is refused, `Manager.from_queryset(QS)` is not), and
+  `ORM_BRIDGE["PLAIN_MANAGERS"]` declares one; `explain` shows a model's manager; `rel__pk`, `rel=self` and writes as statements are
   carried or named; locals named `Ok`, `Some`, `super`... are renamed, a returned local inlined.
 - `shared_view` answers as the plain instance (a many-to-many manager's join reused as in Django);
   `orm_bridge parity` runs members on the plain instance.

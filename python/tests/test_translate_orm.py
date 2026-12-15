@@ -718,7 +718,10 @@ def test_what_makes_a_manager_plain():
     # a class of Django not on the allowlist is not plain
     from django.contrib.sites.managers import CurrentSiteManager
     assert plain_reason(CurrentSiteManager()) == "CurrentSiteManager.__init__"
-    assert plain_reason(type("K", (BaseManager.from_queryset(models.QuerySet),), {})()) is None
+    # BaseManager has no QuerySet method, so `BaseManager.from_queryset` generates a proxy for each:
+    # names of the interface, refused (the fourth round; `Manager.from_queryset` is the usual spelling)
+    assert plain_reason(type("K", (BaseManager.from_queryset(models.QuerySet),), {})()) == \
+        "BaseManagerFromQuerySet._insert"
 
 
 def test_plain_managers_the_project_declares(settings):
@@ -762,9 +765,37 @@ def test_a_relation_to_a_user_model_reads_through_usermanager():
     assert database(tree_of(Club, "fan_count")) == "async"
 
 
-def test_a_from_queryset_manager_is_judged_by_what_django_generated():
-    # the automated check of the third round: a name on a class that sets `_queryset_class` is
-    # exempt only when it is the proxy Django generated for that QuerySet's own method
+def test_django_generates_no_interface_name_for_manager_from_queryset():
+    # The claim the plain rule rests on (the fourth round), read in Django's source on 6.1 and 5.2:
+    # `BaseManager._get_queryset_methods` skips every name the manager class has already
+    # (`hasattr(cls, name)`), so `Manager.from_queryset` and `as_manager` put no name of Django's
+    # Manager or QuerySet in the class they make, only `_queryset_class`, even for a QuerySet that
+    # overrides Django's methods. A Django that changes this fails here.
+    from django.db import models
+
+    from django_orm_bridge.translate import _taken
+
+    class Extras(models.QuerySet):
+        def recent(self):
+            return self.order_by("-id")
+
+        def filter(self, *args, **kwargs):
+            return super().filter(*args, **kwargs)
+
+        def _clone(self):
+            return super()._clone()
+
+    for made in [models.Manager.from_queryset(Extras), type(Extras.as_manager())]:
+        assert vars(made)["_queryset_class"] is Extras
+        assert "recent" in vars(made)
+        assert not set(vars(made)) & _taken(), made
+
+
+def test_a_class_may_define_only_queryset_class_of_the_interface():
+    # R1 of recheck 3: no exemption for a name that looks generated; `_queryset_class` alone is
+    # allowed, and the QuerySet class it names is judged by the same rule
+    import functools
+
     from django.db import models
 
     from django_orm_bridge.translate import plain_reason
@@ -776,7 +807,7 @@ def test_a_from_queryset_manager_is_judged_by_what_django_generated():
     generated = models.Manager.from_queryset(Extras)
     assert plain_reason(generated()) is None                       # only extra methods: plain
     assert plain_reason(Extras.as_manager()) is None
-    # a hand-written `all` on the manager class (Django's QuerySet has `all`; this is no proxy)
+    # a hand-written `all` on the manager class
     hand_all = type("HandAll", (generated,), {"__module__": "project.managers",
                                               "all": lambda self: self.get_queryset().filter(id=1)})
     assert plain_reason(hand_all()) == "HandAll.all"
@@ -784,13 +815,110 @@ def test_a_from_queryset_manager_is_judged_by_what_django_generated():
     lacking = type("Lacking", (models.Manager,), {"__module__": "project.managers", "_queryset_class": Extras,
                                                   "get_queryset": lambda self: super(type(self), self).get_queryset()})
     assert plain_reason(lacking()) == "Lacking.get_queryset"
-    # a value that has `__wrapped__` but not the QuerySet's own method is no proxy either
+    # a value with a forged `__wrapped__`
     def fake(self):
         return None
     fake.__wrapped__ = Extras.recent
     wrapped = type("Wrapped", (models.Manager,), {"__module__": "project.managers", "_queryset_class": Extras,
                                                   "filter": fake})
     assert plain_reason(wrapped()) == "Wrapped.filter"
+
+    # `functools.wraps` of the QuerySet's own method, however it is decorated (Python 1, Rust 2)
+    class WrapsM(models.Manager):
+        _queryset_class = models.QuerySet
+
+        @functools.wraps(models.QuerySet.filter)
+        def filter(self, *args, **kwargs):
+            return self.get_queryset().filter(*args, **kwargs).filter(visible=True)
+
+    assert plain_reason(WrapsM()) == "WrapsM.filter"
+    # the same set on a generated class afterwards
+    later = models.Manager.from_queryset(Extras)
+    later.filter = functools.wraps(Extras.filter)(lambda self, *a, **k: self.get_queryset().filter(*a, **k))
+    assert plain_reason(later()) == "ManagerFromExtras.filter"
+    # the QuerySet class a manager names is judged
+    late = type("LateM", (models.Manager,), {"__module__": "project.managers"})
+    late._queryset_class = type("FilterQS", (models.QuerySet,), {"__module__": "project.managers",
+                                                                 "filter": lambda self, *a, **k: self})
+    assert plain_reason(late()) == "FilterQS.filter"
+
+
+def test_a_manager_built_from_basemanager_is_refused(settings):
+    # the fourth round's ruling: `BaseManager.from_queryset(QS)` carries a generated proxy for every
+    # QuerySet method, all names of the interface: refused (safe), with the way out
+    from django.apps import apps
+
+    settings.INSTALLED_APPS = [*settings.INSTALLED_APPS, "tests.example.checked"]
+    watcher = apps.get_model("checked", "Watcher")
+    assert refused("def f(self) -> int:\n    return self.based.count()\n", watcher) == (
+        "self.based reads checked.Based through its default manager "
+        "django.db.models.manager.BaseManagerFromQuerySet, a custom manager whose rows Rust does not know "
+        "(BaseManagerFromQuerySet._insert): " + PLAIN_HINT.format(model="Based"))
+    assert refused("def f(self) -> int:\n    return self.wraps.filter(id__gt=0).count()\n", watcher) == (
+        "self.wraps reads checked.Wraps through its default manager tests.example.checked.models.WrapsM, "
+        "a custom manager whose rows Rust does not know (WrapsM.filter): " + PLAIN_HINT.format(model="Wraps"))
+
+
+def test_the_manager_instance_is_judged_too():
+    # R2 of recheck 3: `vars(manager)` may hold only what Django itself sets on a manager
+    import types
+
+    from django.db import models
+
+    from django_orm_bridge.translate import plain_reason
+
+    def shadowed(name):
+        objects = models.Manager()
+        setattr(objects, name, types.MethodType(lambda self, *a, **k: models.Manager.get_queryset(self).none(),
+                                                objects))
+        return objects
+
+    for name in ["get_queryset", "all", "filter"]:
+        assert plain_reason(shadowed(name)) == f"Manager().{name}"
+    # the instance names a plain QuerySet while its class keeps a filtering one
+    filtering = type("FilterQS", (models.QuerySet,), {"__module__": "project.managers",
+                                                      "filter": lambda self, *a, **k: self})
+    inst = models.Manager.from_queryset(filtering)()
+    inst._queryset_class = models.QuerySet
+    assert plain_reason(inst) == "ManagerFromFilterQS()._queryset_class"
+    # what Django sets itself: attached and auto-created managers, db_manager(), as_manager()
+    assert plain_reason(Shop._default_manager) is None
+    assert plain_reason(Shop._base_manager) is None
+    assert plain_reason(Product._default_manager.db_manager("default", hints={"x": 1})) is None
+    assert set(vars(Shop._base_manager)) <= {"model", "name", "_db", "_hints", "creation_counter",
+                                             "_constructor_args", "auto_created", "_built_with_as_manager"}
+
+
+def test_what_typing_adds_to_a_manager_is_plain():
+    # R3 of recheck 3: typed managers, and `__repr__` / `__str__`
+    import typing
+
+    from django.db import models
+
+    from django_orm_bridge.translate import plain_reason
+
+    T = typing.TypeVar("T")
+
+    class Typed(models.Manager, typing.Generic[T]):
+        def named(self, name):
+            return self.filter(name=name)
+
+    class Stubbed(models.Manager["Product"]):   # the django-stubs spelling
+        pass
+
+    class OwnGetItem(models.Manager):
+        def __class_getitem__(cls, item):
+            return cls
+
+    assert plain_reason(Typed()) is None
+    assert plain_reason(Stubbed()) is None
+    assert plain_reason(OwnGetItem()) is None
+    for name in ["__repr__", "__str__"]:
+        assert plain_reason(type("Shown", (models.Manager,), {name: lambda self: "m"})()) is None
+    for name in ["__eq__", "__hash__", "__init_subclass__"]:
+        found = type("Odd", (models.Manager,), {name: classmethod(lambda cls, **k: None)
+                                                if name == "__init_subclass__" else lambda self, *a: 0})
+        assert plain_reason(found()) == f"Odd.{name}"
 
 
 

@@ -1057,9 +1057,17 @@ Django's own classes from an allowlist (`Manager`, `BaseManager`, `QuerySet` and
 and a class of the project or of another package, in the manager's or its QuerySet class's
 ancestry, only when it defines nothing a plain one has: no name of Django's `Manager` or `QuerySet`
 (`get_queryset`, `all`, `filter`, `_clone`, ...), no `__init__`, `__new__`, `__getattr__`, no
-`_iterable_class`; methods and attributes of its own and `use_in_migrations` are fine. A manager
-the tool cannot know is plain is the project's to declare: `ORM_BRIDGE["PLAIN_MANAGERS"]`
-([types-and-settings.md](types-and-settings.md)). `<Model>.shared` is always every row.
+`_iterable_class`; methods and attributes of its own, `use_in_migrations`, `__repr__`, `__str__`
+and what typing adds (`Manager, Generic[T]`, `Manager["Book"]`) are fine. `_queryset_class` is fine
+too, and the QuerySet class it names is judged the same way: `Manager.from_queryset(QS)` and
+`QS.as_manager()` are plain when `QS` is, while `BaseManager.from_queryset(QS)`, which copies every
+QuerySet method onto the manager, is refused; write `Manager.from_queryset(QS)`, or declare it in
+`PLAIN_MANAGERS`. The manager instance may hold only what Django sets on it (`model`, `name`, `_db`,
+...): `objects.get_queryset = ...` on an instance is refused. The rule judges the manager's classes
+and instance as they are when the tool runs; code that changes a manager afterwards is outside what
+the tool can see. A manager the tool cannot know is plain is the project's to declare:
+`ORM_BRIDGE["PLAIN_MANAGERS"]` ([types-and-settings.md](types-and-settings.md)). `<Model>.shared`
+is always every row.
 
 **Values.** `filter(shop=self)` and `shop__in=[self]` compare with the row's key, as Django does,
 where the relation leads to the member's model (or a parent of it); elsewhere (`title=self`,

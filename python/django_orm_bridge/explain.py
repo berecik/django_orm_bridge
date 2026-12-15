@@ -158,7 +158,7 @@ def text(found: dict) -> str:
     for m in found["members"]:
         lines.append(f"member {m['name']}: {m['kind']}" + (f" (refused: {m['refused']})" if m["refused"] else ""))
     manager = found.get("manager")
-    if manager and manager["class"] != "django.db.models.manager.Manager":
+    if manager and (manager["class"] != "django.db.models.manager.Manager" or manager["plain"] != "plain"):
         verdict = {"plain": "plain", "declared": "declared plain: ORM_BRIDGE['PLAIN_MANAGERS']"}.get(
             manager["plain"], f"not plain: {manager['plain']}")
         lines.append(f"manager {manager['name']}: {manager['class']} ({verdict})")

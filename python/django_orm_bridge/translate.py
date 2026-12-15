@@ -335,21 +335,33 @@ def _is_relation_name(field, name: str) -> bool:
 
 # A manager is plain (the rows of its querysets are every row, as the stores have them) only when
 # that is positively known. Django's own classes count only from this allowlist, read in Django's
-# source (6.1 and 5.2): `Manager`, the class it is built from, `BaseManager`, `QuerySet`, and the
-# auth managers, which add methods of their own only (`get_by_natural_key` reads through `get`).
-# Any other class of the manager's, or of its QuerySet class's, may define nothing a plain one has
-# (every name of Django's Manager and QuerySet, `__init__`, `__new__`, `__getattr__`, the
-# iterable class...): only methods and attributes of its own, and `use_in_migrations`.
+# source (6.1 and 5.2): `Manager`, the class it is built from, `BaseManager`, `QuerySet`, the auth
+# managers, which add methods of their own only (`get_by_natural_key` reads through `get`), and
+# `typing.Generic` (a typed manager). Any other class of the manager's, or of its QuerySet class's,
+# may define nothing a plain one has (every name of Django's Manager and QuerySet, `__init__`,
+# `__new__`, `__getattr__`, the iterable class...): only methods and attributes of its own,
+# `use_in_migrations`, and `_queryset_class`, whose QuerySet class is judged by the same rule. No name
+# is exempt for looking generated: `Manager.from_queryset` and `as_manager` generate no name of the
+# interface (Django skips the names the manager class has), while `BaseManager.from_queryset`
+# generates all of them and is refused.
 _PYTHON_ADDS = frozenset(["__module__", "__qualname__", "__doc__", "__dict__", "__weakref__", "__slots__",
                           "__annotations__", "__annotate__", "__firstlineno__", "__static_attributes__",
                           "__orig_bases__", "__classcell__", "__type_params__", "__parameters__",
+                          "__class_getitem__",   # typing: a typed manager
+                          "__repr__", "__str__",  # how a manager is shown, not what it reads
                           "__slotnames__"])   # copyreg's cache, as Django copies managers
 _OWN_ALLOWED = frozenset(["use_in_migrations", "_queryset_class"])   # the QuerySet class is judged itself
+# What Django itself sets on a manager instance (`__new__`, `__init__`, `_set_creation_counter`,
+# `contribute_to_class`, `db_manager`, `as_manager`, `Options.managers` / `base_manager` /
+# `default_manager`), on 6.1 and 5.2
+_DJANGO_INSTANCE = frozenset(["model", "name", "_db", "_hints", "creation_counter", "_constructor_args",
+                              "auto_created", "_built_with_as_manager"])
 
 
 def _plain_django():
-    # Manager, the class it is built from, BaseManager, QuerySet and their own bases (AltersData)
-    found = set(dj.Manager.__mro__) | set(dj.QuerySet.__mro__)
+    # Manager, the class it is built from, BaseManager, QuerySet and their own bases (AltersData);
+    # typing.Generic, whose `__init_subclass__` is typing's own (a class that defines one is refused)
+    found = set(dj.Manager.__mro__) | set(dj.QuerySet.__mro__) | {typing.Generic}
     try:
         from django.contrib.auth.base_user import BaseUserManager
         from django.contrib.auth.models import UserManager
@@ -382,21 +394,9 @@ def declared_plain() -> set:
     return found
 
 
-def _proxy(qs, name: str, value) -> bool:
-    """Whether `value` is the method Django's `from_queryset(qs)` generated for the QuerySet class's
-    own method `name` (judged then through the QuerySet class): a missing side is never a match."""
-    if qs is None:
-        return False
-    wrapped = getattr(value, "__wrapped__", None)
-    own = getattr(qs, name, None)
-    if wrapped is None or own is None or wrapped is not own:
-        return False
-    generated = BaseManager._get_queryset_methods(qs).get(name)
-    return generated is not None and getattr(generated, "__wrapped__", None) is own
-
-
 def plain_reason(manager) -> str | None:
-    """None when the manager is plain; else `<Class>.<name>`, what disqualifies it."""
+    """None when the manager is plain; else what disqualifies it: `<Class>.<name>` for a class,
+    `<Class>().<name>` for an attribute set on the manager instance."""
     if type(manager) in declared_plain():
         return None
     plain, taken = _plain_django(), _taken()
@@ -405,8 +405,7 @@ def plain_reason(manager) -> str | None:
         for klass in cls.__mro__:
             if klass in plain:
                 continue
-            qs = vars(klass).get("_queryset_class")
-            found = next((n for n, v in vars(klass).items() if n in taken and not _proxy(qs, n, v)), None)
+            found = next((n for n in vars(klass) if n in taken), None)
             if found:
                 return f"{klass.__name__}.{found}"
             # a class of Django off the allowlist; a `from_queryset` class is made in Django's module
@@ -414,6 +413,10 @@ def plain_reason(manager) -> str | None:
                 return f"{klass.__module__}.{klass.__qualname__}: a manager of Django not known to return every row"
         return None
 
+    own = next((n for n in vars(manager) if n in taken | {"_queryset_class"} and n not in _DJANGO_INSTANCE), None)
+    if own:
+        return f"{type(manager).__name__}().{own}"
+    # the effective QuerySet class, as Django resolves it (the instance first, then the class)
     return judge(type(manager)) or judge(getattr(manager, "_queryset_class", dj.QuerySet))
 
 

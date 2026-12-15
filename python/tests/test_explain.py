@@ -192,3 +192,14 @@ def test_a_models_manager_and_whether_it_is_plain(capsys, settings):
     assert found == {"name": "objects", "class": "tests.example.shapes.models.Named", "plain": "declared"}
     # Django's plain manager: no line
     assert not any(line.startswith("manager ") for line in explain(capsys, "shop.Shop")[0].splitlines())
+
+
+def test_a_plain_manager_class_with_a_changed_instance_is_shown():
+    # the recheck 3, R2: a Manager whose instance was changed is not plain, and explain says so
+    from django_orm_bridge.explain import text
+
+    found = {"model": "x.Y", "table": "x_y", "exported": True, "fields": [], "relations": [], "members": [],
+             "manager": {"name": "objects", "class": "django.db.models.manager.Manager",
+                         "plain": "Manager().get_queryset"}}
+    assert text(found).splitlines()[-1] == \
+        "manager objects: django.db.models.manager.Manager (not plain: Manager().get_queryset)"

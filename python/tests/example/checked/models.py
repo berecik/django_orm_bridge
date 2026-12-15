@@ -1,8 +1,11 @@
 """Models that deserve each system check of django_orm_bridge; the app is installed only by the
 tests of the checks (tests/test_checks.py), and has no tables."""
 
+import functools
+
 from django.contrib.sites.managers import CurrentSiteManager
 from django.db import models
+from django.db.models.manager import BaseManager
 from django.db.models import Count
 
 from django_orm_bridge import expression, shared
@@ -138,3 +141,25 @@ class OnSite(SharedModel):
     watcher = models.ForeignKey(Watcher, on_delete=models.CASCADE, related_name="onsite")
     site = models.IntegerField(default=1)
     objects = CurrentSiteManager("site")
+
+
+class Based(SharedModel):
+    """A manager built straight from `BaseManager.from_queryset`: Django generates a proxy for every
+    QuerySet method, each a name of the interface; refused (the fourth round)."""
+    watcher = models.ForeignKey(Watcher, on_delete=models.CASCADE, related_name="based")
+    objects = BaseManager.from_queryset(models.QuerySet)()
+
+
+class WrapsM(models.Manager):
+    """An override dressed as the QuerySet's own method (the recheck 3, R1)."""
+    _queryset_class = models.QuerySet
+
+    @functools.wraps(models.QuerySet.filter)
+    def filter(self, *args, **kwargs):
+        return self.get_queryset().filter(*args, **kwargs).filter(visible=True)
+
+
+class Wraps(SharedModel):
+    watcher = models.ForeignKey(Watcher, on_delete=models.CASCADE, related_name="wraps")
+    visible = models.BooleanField(default=True)
+    objects = WrapsM()
