@@ -4,6 +4,10 @@
 `seaorm` feature, which the generated code now needs: generation stops before writing anything and
 says what to add. Custom files are created once too and are never edited: one from 0.1 names SeaORM
 without the feature gate, which only the plain build minds, so a write warns and lists them.
+
+The generated code uses the support crate of its own minor version (`SUPPORT_MINOR`): a
+`Cargo.toml` that asks crates.io for an older one stops the generation too, saying what to change.
+A `path` or `git` dependency is the owner's choice and is not judged.
 """
 
 import re
@@ -24,15 +28,37 @@ SEAORM_ONLY = ("Entity", "Column", "PrimaryKey", "ActiveModel", "Relation", "app
 _NAMES_SEAORM = re.compile(r"\bsea_orm\b|\bActiveModelBehavior\b|\b(?:" + "|".join(SEAORM_ONLY) + r")\b|\w+_expr\b")
 
 
+# The minor version of the support crate the generated code needs (the default `--bridge-crate`).
+SUPPORT_MINOR = "0.4"
+_OLDER = re.compile(r"^\s*[=^~]?\s*0\.(\d+)(?:\.|\s*$)")
+
+
+def _requirement(manifest: dict) -> str | None:
+    """The crates.io version requirement on the support crate, if it is one."""
+    found = manifest.get("dependencies", {}).get("django_orm_bridge")
+    if isinstance(found, str):
+        return found
+    if isinstance(found, dict) and "version" in found and not {"path", "git"} & set(found):
+        return str(found["version"])
+    return None
+
+
 def refusals(out: Path) -> list[str]:
     manifest = Path(out) / "Cargo.toml"
     if not manifest.is_file():
         return []   # a new crate: the rendered Cargo.toml has the feature
     try:
-        features = tomllib.loads(manifest.read_text(encoding="utf-8")).get("features", {})
+        data = tomllib.loads(manifest.read_text(encoding="utf-8"))
     except (tomllib.TOMLDecodeError, UnicodeDecodeError):
         return []   # not ours to judge; Cargo will say
-    return [] if isinstance(features, dict) and "seaorm" in features else [NO_FEATURE]
+    features = data.get("features", {})
+    found = [] if isinstance(features, dict) and "seaorm" in features else [NO_FEATURE]
+    requirement = _requirement(data)
+    older = _OLDER.match(requirement) if requirement else None
+    if older and int(older[1]) < int(SUPPORT_MINOR.split(".")[1]):
+        found.append(f'Cargo.toml depends on django_orm_bridge "{requirement}"; the code {SUPPORT_MINOR} generates '
+                     f'needs "{SUPPORT_MINOR}": change it in Cargo.toml (see docs/upgrading.md, Upgrading from 0.3)')
+    return found
 
 
 def names_seaorm_ungated(text: str) -> bool:
