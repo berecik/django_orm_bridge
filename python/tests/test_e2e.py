@@ -73,7 +73,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert any(r["meta"].get("rating") == 0.1 for r in by_model["shop.Shop"])
     readings = {(r["value"], r["maybe"]) for r in by_model["shapes.Reading"]}
     assert {(0.1, None), (0.1 + 0.2, 1e-7), (-123.456, 3.0)} <= readings, readings
-    assert {r["price"] for r in by_model["shapes.Defaults"]} == {"0.00"}
+    assert "0.00" in {r["price"] for r in by_model["shapes.Defaults"]}
     assert any(not r["opened"].endswith("+00:00") for r in by_model["shop.Shop"])
     assert any(r["opened"].endswith("+00:00") for r in by_model["shop.Shop"])
     # a datetime without microseconds, written without a fraction, and one with
@@ -83,7 +83,8 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert any(r["last_ip"] == "192.168.0.1" for r in by_model["shop.Shop"])
     # shops: lon, lat, picture; products: label, tier; shapes: 3 Base rows (two of them under a Child)
     # shout, 2 Child whisper, 2 Account handle, 2 Token label, 2 Place longitude and latitude
-    assert len(entries) == 5 * 3 + 8 * 2 + 3 + 2 + 2 + 2 + 5 * 2
+    # (and the fix round's third account and token)
+    assert len(entries) == 5 * 3 + 8 * 2 + 3 + 2 + 3 + 3 + 5 * 2
     # the querysets of tests/e2e/queries.py, run by Django on these rows, for the stores to answer
     queries = tmp_path / "queries.json"
     written = migrated_database.django("shell", "-c", f"from tests.e2e.queries import write; write({str(queries)!r})")
@@ -128,7 +129,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert result.returncode == 0, result.stdout
     assert "warning" not in result.stdout, result.stdout
     assert f"queryset: {n_queries} queries answered as Django by SeaOrmStore" in result.stdout, result.stdout
-    assert ran_tests(result.stdout) == {"queryset": 9}, result.stdout
+    assert ran_tests(result.stdout) == {"queryset": 11}, result.stdout
 
     # then everything, against the database
     result = cargo(crate, "test", *SEAORM, "--", "--show-output", bridge_path=REPO / "rust", merged=True,
@@ -147,7 +148,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     found = re.search(r"values: compared (\d+) rows, (\d+) datetimes differ only in their offset", result.stdout)
     assert found and int(found[1]) > 0 and int(found[2]) > 0, result.stdout
     assert "expressions: compared 5 rows" in result.stdout, result.stdout   # the @expression SQL, SQLx and SeaORM
-    assert result.stdout.count("test result: ok. 9 passed") == 3, result.stdout   # writes, deletes, queryset
+    assert result.stdout.count("test result: ok. 9 passed") == 2, result.stdout   # writes, deletes
     assert f"parity: compared {len(entries)} values, skipped 0 where Python raised" in result.stdout, result.stdout
     assert f"serde: compared {len(rows)} rows" in result.stdout, result.stdout
 

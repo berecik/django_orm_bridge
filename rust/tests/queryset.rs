@@ -142,7 +142,8 @@ async fn values_list_and_writes() {
             .filter(book::ID.is_in([1, 5]))
             .delete()
             .await
-            .unwrap(),
+            .unwrap()
+            .total,
         5
     );
     let gone = QuerySet::<Author, _>::new(&s)

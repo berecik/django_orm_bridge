@@ -94,7 +94,7 @@ async fn the_sql_of_a_query() {
         .slice(1, Some(3));
     let statement = store.select_sql(q).unwrap().expect("a statement");
     let sql = show("exclude across a relation, Or, order, slice", statement.to_string());
-    assert!(sql.contains("NOT EXISTS(SELECT 1 FROM \"shop_product\" AS \"orm_bridge_v1\""), "{sql}");
+    assert!(sql.contains("(NOT (EXISTS(SELECT 1 FROM \"shop_product\" AS \"orm_bridge_v1\""), "{sql}");
     assert!(sql.contains("UPPER(\"orm_bridge_v1\".\"title\") LIKE UPPER(E'%50\\\\%\\\\_\\\\\\\\%') ESCAPE '\\'"), "{sql}");
     assert!(sql.contains("ORDER BY \"shop_shop\".\"type\" DESC NULLS FIRST, \"shop_shop\".\"id\" ASC NULLS LAST"), "{sql}");
     assert!(!sql.contains(" JOIN "), "{sql}");
@@ -112,7 +112,7 @@ async fn the_sql_of_a_query() {
         .order_by([shop::expressions::PRODUCT_COUNT.desc()])
         .unwrap();
     let sql = show("negated nullable field, many-to-many, sphere, member", store.select_sql(q).unwrap().unwrap().to_string());
-    assert!(sql.contains("NOT (\"shop_shop\".\"type\" = 'café' AND \"shop_shop\".\"type\" IS NOT NULL)"), "{sql}");
+    assert!(sql.contains("(NOT ((\"shop_shop\".\"type\" = 'café' AND \"shop_shop\".\"type\" IS NOT NULL)))"), "{sql}");
     assert!(sql.contains("INNER JOIN \"shop_shop_categories\" AS \"orm_bridge_t"), "{sql}");
     assert!(sql.contains("ST_DistanceSphere(\"shop_shop\".\"location\""), "{sql}");
     let q = Query::<place::Model>::all()
@@ -124,6 +124,49 @@ async fn the_sql_of_a_query() {
     assert!(sql.contains("ST_DWithin(\"shapes_place\".\"location\", CAST(ST_GeomFromText("), "{sql}");
     assert!(sql.contains("FALSE"), "{sql}");
     assert!(store.select_sql(Query::<place::Model>::all().none()).unwrap().is_none());
+    // an `in` list is one array parameter, whatever its length
+    let q = Query::<product::Model>::all().filter(product::fields::ID.is_in(1..=70_000)).unwrap();
+    let statement = store.select_sql(q).unwrap().unwrap();
+    assert_eq!(statement.values.as_ref().map(|v| v.0.len()), Some(1));
+    assert!(statement.sql.contains("\"shop_product\".\"id\" = ANY(CAST($1 AS bigint[]))"), "{}", statement.sql);
+}
+
+/// The SQL at the limits of a query (`MAX_NODES`, `MAX_DEPTH`) builds and renders on the default
+/// stack of a test thread in a debug build, and runs.
+#[tokio::test]
+async fn the_sql_at_the_limits() {
+    use django_orm_bridge::{MAX_DEPTH, MAX_NODES, RawQuery};
+    let store = scratch().await;
+    let parts: Vec<serde_json::Value> = (0..MAX_NODES - 1)
+        .map(|i| serde_json::json!({"lookup": {"field": "id", "op": "exact", "value": i}}))
+        .collect();
+    let wide: RawQuery = serde_json::from_value(serde_json::json!({"filter": {"or": parts}})).unwrap();
+    let mut cond = serde_json::json!({"lookup": {"field": "type", "op": "exact", "value": "x"}});
+    for _ in 1..MAX_DEPTH {
+        cond = serde_json::json!({"not": cond});
+    }
+    let deep: RawQuery = serde_json::from_value(serde_json::json!({"filter": cond})).unwrap();
+    for raw in [wide, deep] {
+        let query = raw.validate::<shop::Model>().unwrap();
+        store.list(query).await.unwrap();
+    }
+    store.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn keys_are_not_changed_and_update_sets_auto_now() -> TestResult {
+    let store = scratch().await;
+    let s = shop::Model::objects(&store).create(new_shop()).await?;
+    // `Changes` has no key field; JSON naming one is refused when it is read
+    assert!(serde_json::from_value::<shop::Changes>(serde_json::json!({"id": 5})).is_err());
+    // update(pk) is Django's save(update_fields=...): auto_now set
+    let renamed = store.update::<shop::Model>(s.id, shop::Changes { name: Some("x".into()), ..Default::default() }).await?;
+    assert!(renamed.changed > s.changed);
+    // no changes: nothing written
+    let same = store.update::<shop::Model>(s.id, shop::Changes::default()).await?;
+    assert_eq!(same.changed, renamed.changed);
+    store.rollback().await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -205,13 +248,13 @@ async fn delete_follows_on_delete() -> TestResult {
     product::Model::objects(&store).create(new_product(s.id, "x")).await?;
     let link = django_models::shop::shop_categories::New { id: None, shop_id: s.id, category_id: "food".into() };
     django_models::shop::shop_categories::Model::objects(&store).create(link).await?;
-    assert_eq!(s.clone().delete(&store).await?, 3);
+    assert_eq!(s.clone().delete(&store).await?.total, 3);
     assert_eq!(product::Model::objects(&store).filter(product::fields::SHOP_ID.exact(s.id)).count().await?, 0);
     // SET_NULL: a child category loses its parent
     let parent = category::Model::objects(&store).create(category::New { slug: "p".into(), parent_id: None }).await?;
     let child = category::Model::objects(&store).create(category::New { slug: "c".into(), parent_id: Some("p".into()) }).await?;
     assert_eq!(child.parent(&store).await?.map(|p| p.slug), Some("p".into()));
-    assert_eq!(parent.delete(&store).await?, 1);
+    assert_eq!(parent.delete(&store).await?.total, 1);
     assert_eq!(store.get::<category::Model>("c".into()).await?.expect("the child").parent_id, None);
     // PROTECT: a user who owns a shop cannot go, and nothing is deleted
     let owner = user::Model::objects(&store)

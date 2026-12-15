@@ -162,13 +162,15 @@ async fn values_as_django_compares_them() {
             .unwrap()
             .contains("\"9.501\"")
     );
-    // a null in an `in` list is dropped
+    // a null in an `in` list is refused: Django drops it from a filter, not under negation
     let raw: RawQuery = serde_json::from_value(
         json!({"filter": {"lookup": {"field": "pages", "op": "in", "value": [100, null]}}}),
     )
     .unwrap();
-    let query = raw.validate::<Book>().unwrap();
-    assert_eq!(ids(s.list(query).await.unwrap()), [1]);
+    assert_eq!(
+        raw.validate::<Book>().unwrap_err().to_string(),
+        "library.Book.pages__in: None is not a value to compare with; use isnull"
+    );
 }
 
 #[tokio::test]
@@ -205,7 +207,7 @@ async fn a_querysets_delete_is_one_collector() {
     assert!(s.delete::<Author>(1).await.is_err());
     let both = QuerySet::<Author, _>::new(&s).filter(author::ID.is_in([1, 2]));
     let deleted = both.order_by([author::ID.desc()]).delete().await.unwrap();
-    assert!(deleted >= 2, "{deleted}");
+    assert!(deleted.total >= 2, "{deleted:?}");
     assert_eq!(s.count(Query::<Author>::all()).await.unwrap(), 1);
     // update on a slice is refused as Django refuses it
     let sliced = QuerySet::<Book, _>::new(&s).slice(0, Some(1));
@@ -270,7 +272,8 @@ async fn a_long_cascade_needs_no_deep_stack() {
         (1..=n).map(|i| json!({"id": i, "prev_id": if i == 1 { Value::Null } else { json!(i - 1) }, "meta": null})),
     )
     .unwrap();
-    assert_eq!(s.delete::<Link>(1).await.unwrap(), n as u64);
+    s.mark_all_complete().unwrap();
+    assert_eq!(s.delete::<Link>(1).await.unwrap().total, n as u64);
 }
 
 #[tokio::test]
@@ -324,6 +327,7 @@ async fn twenty_thousand_rows() {
     )
     .unwrap();
     let books = started.elapsed();
+    s.mark_all_complete().unwrap();
     let started = std::time::Instant::now();
     let found = s
         .count(
@@ -339,4 +343,208 @@ async fn twenty_thousand_rows() {
         "20 000 authors loaded in {authors:?}, 20 000 books in {books:?}, a forward step in {step:?}"
     );
     assert!(authors.as_secs_f64() < 1.0 && books.as_secs_f64() < 1.0 && step.as_secs_f64() < 1.0);
+}
+
+// --- the second review: limits, refusals, write semantics
+
+fn deep(depth: usize) -> RawQuery {
+    let mut cond = json!({"lookup": {"field": "id", "op": "gt", "value": 0}});
+    for _ in 1..depth {
+        cond = json!({"not": cond});
+    }
+    serde_json::from_value(json!({"filter": cond})).unwrap()
+}
+
+fn wide(parts: usize) -> RawQuery {
+    let parts: Vec<Value> = (0..parts)
+        .map(|i| json!({"lookup": {"field": "id", "op": "exact", "value": i}}))
+        .collect();
+    serde_json::from_value(json!({"filter": {"or": parts}})).unwrap()
+}
+
+#[test]
+fn limits_of_a_query() {
+    use django_orm_bridge::{MAX_DEPTH, MAX_IN, MAX_NODES};
+    // at the limits: accepted (the `or` and its parts are MAX_NODES nodes)
+    assert!(wide(MAX_NODES - 1).validate::<Author>().is_ok());
+    assert!(deep(MAX_DEPTH).validate::<Author>().is_ok());
+    // beyond: refused, every store alike
+    let err = |q: RawQuery| q.validate::<Author>().unwrap_err().to_string();
+    assert_eq!(
+        err(wide(MAX_NODES)),
+        "the query is too large: more than 1000 condition nodes"
+    );
+    assert_eq!(
+        err(deep(MAX_DEPTH + 1)),
+        "the query is too large: conditions nested deeper than 32"
+    );
+    let many: Vec<i64> = (0..=MAX_IN as i64).collect();
+    let raw: RawQuery = serde_json::from_value(
+        json!({"filter": {"lookup": {"field": "id", "op": "in", "value": many}}}),
+    )
+    .unwrap();
+    assert_eq!(
+        err(raw),
+        "the query is too large: an in list of more than 100000 values"
+    );
+    for slice in [
+        json!({"limit": u64::MAX}),
+        json!({"offset": (i64::MAX as u64) + 1}),
+    ] {
+        let raw: RawQuery = serde_json::from_value(slice).unwrap();
+        assert_eq!(
+            err(raw),
+            "the query is too large: an offset or a limit above 9223372036854775807"
+        );
+    }
+    // ordering by a kind the stores order differently; a NUL in text
+    let raw: RawQuery =
+        serde_json::from_value(json!({"order": [{"field": {"name": "home", "desc": false}}]}))
+            .unwrap();
+    assert!(err(raw).contains("cannot be an ordering key"));
+    let raw: RawQuery = serde_json::from_value(
+        json!({"filter": {"lookup": {"field": "name", "op": "exact", "value": "a\0b"}}}),
+    )
+    .unwrap();
+    assert!(err(raw).contains("is not a Text value"));
+}
+
+/// At the limits, on the default 2 MiB stack of a test thread in a debug build: `canonical`,
+/// `validate` and the in-memory store answer (the SQL store: `tests/e2e/queryset.rs`).
+#[tokio::test]
+async fn at_the_limits_on_a_small_stack() {
+    use django_orm_bridge::{MAX_DEPTH, MAX_NODES};
+    let s = store();
+    for raw in [wide(MAX_NODES - 1), deep(MAX_DEPTH)] {
+        let _ = raw.clone().canonical();
+        let query = raw.validate::<Author>().unwrap();
+        s.list(query).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn bulk_writes_as_django() {
+    let s = store();
+    let books = || QuerySet::<Book, _>::new(&s);
+    let mut title = serde_json::Map::new();
+    title.insert("title".into(), json!("same"));
+    // a slice is refused by the store itself, not only by the queryset
+    let sliced = Query::<Book>::all().slice(0, Some(2));
+    assert_eq!(
+        s.update_where(sliced.clone(), title.clone())
+            .await
+            .unwrap_err()
+            .to_string(),
+        "Cannot update a query once a slice has been taken."
+    );
+    assert_eq!(
+        s.delete_where(sliced).await.unwrap_err().to_string(),
+        "Cannot use 'limit' or 'offset' with delete()."
+    );
+    // no changes: 0, as Django's update()
+    assert_eq!(books().update(serde_json::Map::new()).await.unwrap(), 0);
+    // the key is not changed
+    let mut key = serde_json::Map::new();
+    key.insert("id".into(), json!(77));
+    let refused = s.update::<Book>(1, key.clone()).await.unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("the primary key of a row cannot be changed"),
+        "{refused}"
+    );
+    assert!(books().filter(book::ID.exact(1)).update(key).await.is_err());
+    // a delete counts per model, as Django's (total, {label: n})
+    s.delete::<library::Loan>(1).await.unwrap();
+    let deleted = books().filter(book::ID.exact(1)).delete().await.unwrap();
+    assert_eq!(
+        deleted.by_model,
+        [
+            ("library.Book".into(), 1),
+            ("library.BookTags".into(), 2),
+            ("library.Note".into(), 1)
+        ]
+    );
+    assert_eq!(deleted.total, 4);
+}
+
+#[tokio::test]
+async fn a_partial_store_does_not_guess() {
+    let s = MemoryStore::new(library::REGISTRY);
+    s.load_json(
+        "library.Author",
+        [json!({"id": 1, "name": "a", "born": null, "home": null})],
+    )
+    .unwrap();
+    s.load_json(
+        "library.Book",
+        [json!({"id": 1, "author_id": 1, "title": "t", "pages": null, "price": null})],
+    )
+    .unwrap();
+    s.mark_complete::<Author>().unwrap();
+    // books are not all held: a relation step into them is not answered from what is there
+    let q = Query::<Author>::all()
+        .filter(author::BOOKS.exists())
+        .unwrap();
+    assert!(
+        matches!(s.list(q.clone()).await, Err(StoreError::NotCached { model, .. }) if model == "library.Book")
+    );
+    s.mark_complete::<Book>().unwrap();
+    assert_eq!(s.list(q).await.unwrap().len(), 1);
+    // a cascade needs every referring model in full
+    assert!(matches!(
+        s.delete::<Author>(1).await,
+        Err(StoreError::NotCached { .. })
+    ));
+}
+
+#[tokio::test]
+async fn floats_simple_upper_case_and_the_last_key() {
+    let s = MemoryStore::new(CHAIN);
+    let link = |id: i64, meta: Value| json!({"id": id, "prev_id": null, "meta": meta});
+    s.load_json("chain.Link", [link(i64::MAX, Value::Null)])
+        .unwrap();
+    let mut new = serde_json::Map::new();
+    new.insert("meta".into(), Value::Null);
+    let refused = s.insert::<Link>(new).await.unwrap_err();
+    assert!(refused.to_string().contains("no key above"), "{refused}");
+    // the simple mapping of a Greek letter with ypogegrammeni: ᾳ upper-cases to ᾼ, as in PostgreSQL
+    let st = store();
+    st.load_json(
+        "library.Author",
+        [json!({"id": 9, "name": "ᾳ", "born": null, "home": null})],
+    )
+    .unwrap();
+    let q = Query::<Author>::all()
+        .filter(author::NAME.iexact("ᾼ"))
+        .unwrap();
+    assert_eq!(st.list(q).await.unwrap().len(), 1);
+}
+
+/// 2 000 single deletes among 22 000 rows (2 000 authors with ten books each). Release build:
+/// `cargo test --release --test store_contract -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore]
+async fn two_thousand_deletes() {
+    let s = MemoryStore::new(library::REGISTRY);
+    s.load_json(
+        "library.Author",
+        (1..=2_000).map(|i| json!({"id": i, "name": "a", "born": null, "home": null})),
+    )
+    .unwrap();
+    s.load_json(
+        "library.Book",
+        (1..=20_000).map(|i| json!({"id": i, "author_id": (i - 1) / 10 + 1, "title": "t", "pages": null, "price": null})),
+    )
+    .unwrap();
+    s.mark_all_complete().unwrap();
+    let started = std::time::Instant::now();
+    let mut total = 0;
+    for i in 1..=2_000 {
+        total += s.delete::<Author>(i).await.unwrap().total;
+    }
+    let took = started.elapsed();
+    assert_eq!(total, 22_000);
+    println!("2 000 deletes of 22 000 rows in {took:?}");
+    assert!(took.as_secs_f64() < 1.0);
 }

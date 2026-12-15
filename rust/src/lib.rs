@@ -36,17 +36,18 @@ pub use model::{
 pub use pyfmt::py_float;
 pub use pyops::{PyDivMod, py_floordiv, py_mod, py_strip};
 pub use query::{
-    Cond, Distance, ExactValue, FieldType, IntoValue, Join, Joined, Local, LookupValue, Op, Order,
-    OrderBy, OrderedValue, Q, Query, QueryError, RawQuery, TextValue, Value,
+    Cond, Distance, ExactValue, FieldType, IntoValue, Join, Joined, Local, LookupValue, MAX_DEPTH,
+    MAX_IN, MAX_NODES, MAX_ORDER, MAX_SLICE, Op, Order, OrderBy, OrderedValue, Q, Query,
+    QueryError, RawQuery, TextValue, Value,
 };
 pub use queryset::QuerySet;
 pub use schema::SchemaVersion;
 #[cfg(feature = "seaorm")]
 pub use schema::ensure_schema;
 pub use serde_temporal::{datetime_text, serde_datetime, serde_time};
-pub use store::{MaybeSend, MaybeSync, Store, StoreError};
+pub use store::{Deleted, MaybeSend, MaybeSync, Store, StoreError};
 pub use store_memory::MemoryStore;
 #[cfg(feature = "seaorm")]
 pub use store_seaorm::{SeaOrmModel, SeaOrmOps, SeaOrmStore, db_error};
 #[cfg(feature = "seaorm")]
-pub use write::{CollectFuture, Deletion, WriteFuture, now, time_now, today, uuid4};
+pub use write::{CollectFuture, Deletion, WriteFuture, any_of, now, time_now, today, uuid4};

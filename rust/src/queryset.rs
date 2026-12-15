@@ -7,10 +7,7 @@ use std::fmt;
 
 use crate::model::{BridgeModel, Field};
 use crate::query::{Order, OrderBy, Q, Query, QueryError};
-use crate::store::{Store, StoreError};
-
-const UPDATE_SLICED: &str = "Cannot update a query once a slice has been taken.";
-const DELETE_SLICED: &str = "Cannot use 'limit' or 'offset' with delete().";
+use crate::store::{Deleted, Store, StoreError};
 
 /// A lazy query on the rows of `M` in the store `S`.
 pub struct QuerySet<'s, M, S> {
@@ -219,20 +216,14 @@ impl<'s, M: BridgeModel, S: Store> QuerySet<'s, M, S> {
     /// ([`Store::update_where`]).
     pub async fn update(self, changes: M::Changes) -> Result<u64, StoreError> {
         let (store, query) = self.ready()?;
-        if query.raw().is_sliced() {
-            return Err(QueryError::Sliced(UPDATE_SLICED).into());
-        }
         store.update_where(query, changes).await
     }
 
-    /// `delete()`: deletes every row of the queryset, as `Model.delete()` does each; how many rows
-    /// were deleted in all (cascades included). Refused on a sliced queryset, as Django refuses
+    /// `delete()`: deletes every row of the queryset, as `Model.delete()` does each; what was
+    /// deleted, in all and per model (cascades included), as Django's `(total, {label: n})`. Refused on a sliced queryset, as Django refuses
     /// it. In one transaction in a SQL store ([`Store::delete_where`]).
-    pub async fn delete(self) -> Result<u64, StoreError> {
+    pub async fn delete(self) -> Result<Deleted, StoreError> {
         let (store, query) = self.ready()?;
-        if query.raw().is_sliced() {
-            return Err(QueryError::Sliced(DELETE_SLICED).into());
-        }
         store.delete_where(query).await
     }
 }

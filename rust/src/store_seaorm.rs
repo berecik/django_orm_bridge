@@ -16,6 +16,11 @@
 //!   of `Not`s a lookup on a nullable column is `(<lookup> AND "column" IS NOT NULL)`, so `NOT`
 //!   keeps the rows whose value is NULL. A lookup on an `@expression` member stays three-valued
 //!   (SQL's own logic), as Django leaves annotations.
+//! - An `in` list is ONE array parameter, its values as text cast to the kind's type
+//!   (`col = ANY(CAST($1 AS bigint[]))`), so a list of any length fits PostgreSQL's 65 535
+//!   parameters; the generated deletes bind their keys the same way. `and`/`or`/`not` are written
+//!   flat (`($1) OR ($2) ...`), so building and rendering recurse only as deep as the conditions
+//!   nest.
 //! - `in []` is `FALSE`; `contains`/`startswith`/`endswith` are `LIKE $n ESCAPE '\'` with `\`,
 //!   `%` and `_` escaped; the case-insensitive lookups are Django's on PostgreSQL:
 //!   `UPPER(column) LIKE UPPER($n) ESCAPE '\'` and `UPPER(column) = UPPER($n)`, by the database's
@@ -46,8 +51,9 @@
 //! tx.commit().await?;                                   // or drop it: nothing is written
 //! ```
 //!
-//! Each write runs in a transaction of its own (a savepoint inside a transaction), so a write
-//! that fails half way (a delete refused by `PROTECT`) leaves nothing behind. Django declares its
+//! Reads take no savepoint: a read that fails inside a caller's transaction (a database error)
+//! aborts that transaction, as in Django. Each write runs in a transaction of its own (a
+//! savepoint inside a transaction), so a write that fails half way (a delete refused by `PROTECT`) leaves nothing behind. Django declares its
 //! foreign keys `DEFERRABLE INITIALLY DEFERRED`: a key that points to no row is refused when the
 //! outermost transaction commits ([`StoreError::ForeignKey`]).
 
@@ -55,8 +61,8 @@ use std::future::Future;
 use std::pin::Pin;
 
 use sea_orm::sea_query::{
-    Alias, Condition, Expr, ExprTrait, Func, NullOrdering, Order as SqlOrder, Query as SqlQuery,
-    SelectStatement, SimpleExpr,
+    Alias, ArrayType, Expr, ExprTrait, Func, NullOrdering, Order as SqlOrder, Query as SqlQuery,
+    SelectStatement, SimpleExpr, Value as SeaValue,
 };
 use sea_orm::{
     ActiveModelBehavior, ActiveModelTrait, ConnectionTrait, DatabaseConnection,
@@ -67,7 +73,9 @@ use sea_orm::{
 use crate::BridgeError;
 use crate::model::{BridgeModel, ExpressionMeta, FieldKind, FieldMeta, RelationKind, RelationMeta};
 use crate::query::{Cond, Op, Order, Query, Value, date_of, datetime_of, time_of};
-use crate::store::{Store, StoreError};
+use crate::store::{
+    DELETE_SLICED, Deleted, Store, StoreError, UPDATE_SLICED, key_change, no_changes, unsliced,
+};
 
 /// What [`SeaOrmStore`] needs of a generated model with the `seaorm` feature: its entity and
 /// active model, the conversions of `New` and `Changes`, Django's write-time values, the SQL of
@@ -96,7 +104,7 @@ pub trait SeaOrmModel: BridgeModel + FromQueryResult + IntoActiveModel<Self::Act
     fn delete_cascade(
         db: &DatabaseTransaction,
         pks: Vec<Self::Pk>,
-    ) -> impl Future<Output = Result<u64, BridgeError>> + Send;
+    ) -> impl Future<Output = Result<Deleted, BridgeError>> + Send;
 }
 
 type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -105,7 +113,7 @@ type Write<A, T> = for<'a> fn(&'a DatabaseTransaction, A) -> Fut<'a, T>;
 type Update<M, T> = for<'a> fn(
     &'a DatabaseTransaction,
     <M as BridgeModel>::Changes,
-    Condition,
+    SimpleExpr,
 ) -> Fut<'a, Result<T, DbErr>>;
 
 /// The SeaORM side of a model, reachable from `M: BridgeModel` ([`BridgeModel::SEA_ORM`]): the
@@ -118,7 +126,7 @@ pub struct SeaOrmOps<M: BridgeModel> {
     save: Write<M, Result<M, DbErr>>,
     update_rows: Update<M, Option<Vec<M>>>,
     update_count: Update<M, Option<u64>>,
-    delete: Write<Vec<M::Pk>, Result<u64, BridgeError>>,
+    delete: Write<Vec<M::Pk>, Result<Deleted, BridgeError>>,
 }
 
 impl<M: BridgeModel> Clone for SeaOrmOps<M> {
@@ -178,25 +186,31 @@ fn save_of<M: SeaOrmModel>(db: &DatabaseTransaction, row: M) -> Fut<'_, Result<M
     })
 }
 
-/// The `UPDATE` of `changes` on the rows meeting `cond`, without `auto_now` (Django's
-/// `QuerySet.update()` leaves those fields alone); None when nothing would be set.
+/// The `UPDATE` of `changes` on the rows meeting `cond`; with `auto_now` (Django's
+/// `save(update_fields=...)`) or without (its `QuerySet.update()`); None when `changes` changes
+/// nothing.
 fn changes_update<M: SeaOrmModel>(
     changes: M::Changes,
-    cond: Condition,
+    cond: SimpleExpr,
+    auto_now: bool,
 ) -> Option<sea_orm::UpdateMany<M::Entity>> {
-    let active = M::active_changes(changes);
-    active
-        .is_changed()
-        .then(|| M::Entity::update_many().set(active).filter(cond))
+    let mut active = M::active_changes(changes);
+    if !active.is_changed() {
+        return None;
+    }
+    if auto_now {
+        M::write_defaults(&mut active, false);
+    }
+    Some(M::Entity::update_many().set(active).filter(cond))
 }
 
 fn update_rows_of<M: SeaOrmModel>(
     db: &DatabaseTransaction,
     changes: M::Changes,
-    cond: Condition,
+    cond: SimpleExpr,
 ) -> Fut<'_, Result<Option<Vec<M>>, DbErr>> {
     Box::pin(async move {
-        match changes_update::<M>(changes, cond) {
+        match changes_update::<M>(changes, cond, true) {
             Some(update) => update.exec_with_returning(db).await.map(Some),
             None => Ok(None),
         }
@@ -206,10 +220,10 @@ fn update_rows_of<M: SeaOrmModel>(
 fn update_count_of<M: SeaOrmModel>(
     db: &DatabaseTransaction,
     changes: M::Changes,
-    cond: Condition,
+    cond: SimpleExpr,
 ) -> Fut<'_, Result<Option<u64>, DbErr>> {
     Box::pin(async move {
-        match changes_update::<M>(changes, cond) {
+        match changes_update::<M>(changes, cond, false) {
             Some(update) => Ok(Some(update.exec(db).await?.rows_affected)),
             None => Ok(None),
         }
@@ -219,7 +233,7 @@ fn update_count_of<M: SeaOrmModel>(
 fn delete_of<M: SeaOrmModel>(
     db: &DatabaseTransaction,
     pks: Vec<M::Pk>,
-) -> Fut<'_, Result<u64, BridgeError>> {
+) -> Fut<'_, Result<Deleted, BridgeError>> {
     Box::pin(M::delete_cascade(db, pks))
 }
 
@@ -301,6 +315,21 @@ fn bridge_error(error: BridgeError) -> StoreError {
     }
 }
 
+/// A change of the primary key (other than to its own value) refused.
+fn refuse_key_change<M: BridgeModel>(
+    changes: &M::Changes,
+    pk: Option<&M::Pk>,
+) -> Result<(), StoreError> {
+    let changes = serde_json::to_value(changes).map_err(|e| bad(e.to_string()))?;
+    let Some(new) = changes.get(M::PK) else {
+        return Ok(());
+    };
+    match pk {
+        Some(pk) if serde_json::to_value(pk).ok().as_ref() == Some(new) => Ok(()),
+        _ => Err(key_change(M::LABEL)),
+    }
+}
+
 fn ops<M: BridgeModel>() -> Result<SeaOrmOps<M>, StoreError> {
     M::SEA_ORM.ok_or_else(|| {
         StoreError::Refused(format!(
@@ -358,6 +387,52 @@ fn bind(kind: FieldKind, value: &Value) -> Result<SimpleExpr, StoreError> {
             other => Expr::val(other.clone()).into(),
         },
     })
+}
+
+/// The values of an `in` list as ONE parameter, an array of their texts cast to the kind's
+/// database type (`CAST($1 AS bigint[])`): PostgreSQL takes at most 65 535 parameters in a
+/// statement. None for a kind without one array type (a project type, `Other`), whose values are
+/// bound one by one.
+fn any_array(kind: FieldKind, items: &[Value]) -> Result<Option<SimpleExpr>, StoreError> {
+    use FieldKind as K;
+    let sql_type = match kind {
+        K::Int { .. } => "bigint",
+        K::Float => "double precision",
+        K::Bool => "boolean",
+        K::Text | K::File => "text",
+        K::Decimal { .. } => "numeric",
+        K::DateTime => "timestamptz",
+        K::Date => "date",
+        K::Time => "time",
+        K::Uuid => "uuid",
+        K::Ip => "inet",
+        K::Json => "jsonb",
+        K::Bytes => "bytea",
+        K::Geometry { .. } | K::Other => return Ok(None),
+    };
+    let texts: Result<Vec<SeaValue>, StoreError> = items
+        .iter()
+        .map(|v| {
+            let text = match (kind, v) {
+                (K::Json, v) => v.to_string(),
+                (K::Bytes, v) => {
+                    let bytes: Vec<u8> =
+                        serde_json::from_value(v.clone()).map_err(|e| bad(e.to_string()))?;
+                    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                    format!("\\x{hex}")
+                }
+                (_, Value::String(t)) => t.clone(),
+                (_, Value::Number(n)) => n.to_string(),
+                (_, Value::Bool(b)) => b.to_string(),
+                (_, other) => return Err(bad(format!("{other} is not a {kind:?} value"))),
+            };
+            Ok(SeaValue::from(text))
+        })
+        .collect();
+    Ok(Some(
+        Expr::val(SeaValue::Array(ArrayType::String, Some(Box::new(texts?))))
+            .cast_as(Alias::new(format!("{sql_type}[]"))),
+    ))
 }
 
 /// `contains` and its kin: the text with `\`, `%` and `_` escaped, between the wildcards.
@@ -456,6 +531,9 @@ fn lookup(
             if items.is_empty() {
                 return Ok(Expr::cust("FALSE"));
             }
+            if let Some(array) = any_array(kind, items)? {
+                return Ok(Expr::cust_with_exprs("$1 = ANY($2)", [target, array]));
+            }
             let values: Result<Vec<SimpleExpr>, StoreError> =
                 items.iter().map(|v| bind(kind, v)).collect();
             target.is_in(values?)
@@ -550,21 +628,30 @@ impl Writer {
 
     /// `cond` in `scope`; `negated`: under an odd number of `Not`s, where a field lookup on a NULL
     /// must count as false before the negation (Django's `exclude`). Members stay three-valued.
-    fn cond(&mut self, scope: &Scope, cond: &Cond, negated: bool) -> Result<Condition, StoreError> {
+    ///
+    /// Groups are written flat, as one custom expression of their parts (`($1) OR ($2) OR ...`), so
+    /// building and rendering recurse only as deep as the conditions nest ([`crate::MAX_DEPTH`]),
+    /// not once per part.
+    fn cond(
+        &mut self,
+        scope: &Scope,
+        cond: &Cond,
+        negated: bool,
+    ) -> Result<SimpleExpr, StoreError> {
         Ok(match cond {
             Cond::Lookup { field, op, value } => {
                 let meta = scope.field(field)?;
                 let col = column(&scope.table, meta.column);
                 let found = lookup(col.clone(), meta.kind, *op, value)?;
                 if negated && meta.nullable && *op != Op::Isnull {
-                    Condition::all().add(found).add(col.is_not_null())
+                    Expr::cust_with_exprs("($1 AND $2 IS NOT NULL)", [found, col])
                 } else {
-                    Condition::all().add(found)
+                    found
                 }
             }
             Cond::Member { name, op, value } => {
                 let (sql, kind) = scope.member(name)?;
-                Condition::all().add(lookup(sql, kind, *op, value)?)
+                lookup(sql, kind, *op, value)?
             }
             Cond::Via { relation, cond } => {
                 let meta = scope
@@ -572,25 +659,32 @@ impl Writer {
                     .iter()
                     .find(|r| r.name == relation)
                     .ok_or_else(|| bad(format!("{} has no relation {relation}", scope.label)))?;
-                Condition::all().add(Expr::exists(self.via(scope, meta, cond)?))
+                Expr::exists(self.via(scope, meta, cond)?)
             }
-            Cond::All => Condition::all().add(Expr::cust("TRUE")),
-            Cond::And(parts) => {
-                let mut all = Condition::all();
-                for part in parts {
-                    all = all.add(self.cond(scope, part, negated)?);
-                }
-                all
+            Cond::All => Expr::cust("TRUE"),
+            Cond::And(parts) => self.group(scope, parts, negated, "AND")?,
+            Cond::Or(parts) => self.group(scope, parts, negated, "OR")?,
+            Cond::Not(inner) => {
+                Expr::cust_with_exprs("(NOT ($1))", [self.cond(scope, inner, !negated)?])
             }
-            Cond::Or(parts) => {
-                let mut any = Condition::any();
-                for part in parts {
-                    any = any.add(self.cond(scope, part, negated)?);
-                }
-                any
-            }
-            Cond::Not(inner) => self.cond(scope, inner, !negated)?.not(),
         })
+    }
+
+    fn group(
+        &mut self,
+        scope: &Scope,
+        parts: &[Cond],
+        negated: bool,
+        op: &str,
+    ) -> Result<SimpleExpr, StoreError> {
+        let exprs: Result<Vec<SimpleExpr>, StoreError> =
+            parts.iter().map(|p| self.cond(scope, p, negated)).collect();
+        let exprs = exprs?;
+        let sql = (1..=exprs.len())
+            .map(|i| format!("(${i})"))
+            .collect::<Vec<_>>()
+            .join(&format!(" {op} "));
+        Ok(Expr::cust_with_exprs(format!("({sql})"), exprs))
     }
 
     /// `SELECT 1 FROM <target> WHERE <key matches the row of scope> AND <cond>`: one relation step.
@@ -643,7 +737,7 @@ impl Writer {
             }
         }
         if *cond != Cond::All {
-            select.cond_where(self.cond(&target, cond, false)?);
+            select.and_where(self.cond(&target, cond, false)?);
         }
         Ok(select)
     }
@@ -664,7 +758,7 @@ fn select_statement<M: BridgeModel>(
     let scope = Scope::of(ops);
     let mut select = (ops.select)();
     if let Some(cond) = &raw.filter {
-        select.cond_where(Writer::default().cond(&scope, cond, false)?);
+        select.and_where(Writer::default().cond(&scope, cond, false)?);
     }
     if ordered {
         let mut order = query.effective_order()?;
@@ -710,24 +804,18 @@ fn select_statement<M: BridgeModel>(
 }
 
 /// The condition "the primary key is one of `pks`".
-fn pk_in<M: BridgeModel>(pks: &[M::Pk]) -> Result<Condition, StoreError> {
+fn pk_in<M: BridgeModel>(pks: &[M::Pk]) -> Result<SimpleExpr, StoreError> {
     let meta = M::field_meta(M::PK).ok_or_else(|| bad(format!("{}: no key field", M::LABEL)))?;
-    let values: Result<Vec<SimpleExpr>, StoreError> = pks
+    let values: Result<Vec<Value>, StoreError> = pks
         .iter()
-        .map(|pk| {
-            bind(
-                meta.kind,
-                &serde_json::to_value(pk).map_err(|e| bad(e.to_string()))?,
-            )
-        })
+        .map(|pk| serde_json::to_value(pk).map_err(|e| bad(e.to_string())))
         .collect();
-    let values = values?;
-    let col = column(M::TABLE, meta.column);
-    Ok(Condition::all().add(if values.is_empty() {
-        Expr::cust("FALSE")
-    } else {
-        col.is_in(values)
-    }))
+    lookup(
+        column(M::TABLE, meta.column),
+        meta.kind,
+        Op::In,
+        &Value::Array(values?),
+    )
 }
 
 impl<C> SeaOrmStore<C>
@@ -791,7 +879,7 @@ where
     async fn get<M: BridgeModel>(&self, pk: M::Pk) -> Result<Option<M>, StoreError> {
         let ops = ops::<M>()?;
         let mut select = (ops.select)();
-        select.cond_where(pk_in::<M>(&[pk])?);
+        select.and_where(pk_in::<M>(&[pk])?);
         Ok(self.rows(&ops, &select).await?.into_iter().next())
     }
 
@@ -839,6 +927,7 @@ where
         changes: M::Changes,
     ) -> Result<M, StoreError> {
         let ops = ops::<M>()?;
+        refuse_key_change::<M>(&changes, Some(&pk))?;
         let cond = pk_in::<M>(std::slice::from_ref(&pk))?;
         let changed = self
             .atomic(move |txn| {
@@ -866,7 +955,7 @@ where
         .await
     }
 
-    async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<u64, StoreError> {
+    async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<Deleted, StoreError> {
         let ops = ops::<M>()?;
         self.atomic(move |txn| {
             Box::pin(async move { (ops.delete)(txn, vec![pk]).await.map_err(bridge_error) })
@@ -887,7 +976,7 @@ where
                 Expr::cust_with_exprs("to_jsonb($1)", [sql]),
                 Alias::new("orm_bridge_value"),
             )
-            .cond_where(pk_in::<M>(&pks)?);
+            .and_where(pk_in::<M>(&pks)?);
         let backend = self.db.get_database_backend();
         let rows = self
             .db
@@ -904,20 +993,26 @@ where
     }
 
     /// One `UPDATE … WHERE <the query's condition>`; no `auto_now`, as Django's
-    /// `QuerySet.update()`.
+    /// `QuerySet.update()`; 0 without a statement when `changes` changes nothing; a slice or a key
+    /// change refused.
     async fn update_where<M: BridgeModel>(
         &self,
         query: Query<M>,
         changes: M::Changes,
     ) -> Result<u64, StoreError> {
         let ops = ops::<M>()?;
+        unsliced(&query, UPDATE_SLICED)?;
+        if no_changes(&changes)? {
+            return Ok(0);
+        }
+        refuse_key_change::<M>(&changes, None)?;
         let query = query.canonical()?;
         if query.raw().empty {
             return Ok(0);
         }
         let cond = match &query.raw().filter {
             Some(cond) => Writer::default().cond(&Scope::of(&ops), cond, false)?,
-            None => Condition::all(),
+            None => Expr::cust("TRUE"),
         };
         let changed = self
             .atomic(move |txn| {
@@ -936,10 +1031,11 @@ where
 
     /// The rows of the query collected and deleted as Django's `QuerySet.delete()`: one collector,
     /// in one transaction.
-    async fn delete_where<M: BridgeModel>(&self, query: Query<M>) -> Result<u64, StoreError> {
+    async fn delete_where<M: BridgeModel>(&self, query: Query<M>) -> Result<Deleted, StoreError> {
         let ops = ops::<M>()?;
+        unsliced(&query, DELETE_SLICED)?;
         let Some(select) = select_statement(&ops, query, false)? else {
-            return Ok(0);
+            return Ok(Deleted::default());
         };
         let backend = self.db.get_database_backend();
         let statement = backend.build(&select);
@@ -952,7 +1048,7 @@ where
                     .collect();
                 let pks = pks?;
                 if pks.is_empty() {
-                    return Ok(0);
+                    return Ok(Deleted::default());
                 }
                 (ops.delete)(txn, pks).await.map_err(bridge_error)
             })

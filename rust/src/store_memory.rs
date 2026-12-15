@@ -19,7 +19,9 @@ use crate::model::{
     RelationMeta,
 };
 use crate::query::{Cond, Op, Order, Query, Value, date_of, datetime_of, time_of};
-use crate::store::{Store, StoreError};
+use crate::store::{
+    DELETE_SLICED, Deleted, Store, StoreError, UPDATE_SLICED, key_change, no_changes, unsliced,
+};
 use crate::types::Decimal;
 
 /// The mean radius of the earth (IUGG), for great-circle distances.
@@ -27,11 +29,16 @@ pub const EARTH_RADIUS_M: f64 = 6_371_008.8;
 
 type Row = Map<String, Value>;
 
-/// The rows of one model, with the position of each by its key.
+/// The rows of one model, with the position of each by its key, and, built on first use and kept
+/// up to date, the keys of its rows by the value of a foreign key (for cascades).
 #[derive(Default)]
 struct Table {
     rows: Vec<Row>,
+    keys: Vec<String>,
     index: HashMap<String, usize>,
+    /// By the field of a foreign key: the kind its values are keyed by, and the keys of the rows
+    /// holding each value.
+    refs: HashMap<&'static str, (FieldKind, HashMap<String, HashSet<String>>)>,
 }
 
 impl Table {
@@ -39,44 +46,73 @@ impl Table {
         self.index.get(key).map(|&i| &self.rows[i])
     }
 
-    fn find_mut(&mut self, key: &str) -> Option<&mut Row> {
-        self.index.get(key).map(|&i| &mut self.rows[i])
+    fn link(&mut self, at: usize, add: bool) {
+        let (row, key) = (&self.rows[at], &self.keys[at]);
+        for (field, (kind, by_value)) in self.refs.iter_mut() {
+            let Some(value) = row.get(*field).filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let value = key_of(*kind, value);
+            if add {
+                by_value.entry(value).or_default().insert(key.clone());
+            } else if let Some(keys) = by_value.get_mut(&value) {
+                keys.remove(key);
+            }
+        }
     }
 
     /// Puts a row, replacing the one with the same key.
     fn put(&mut self, key: String, row: Row) {
         match self.index.get(&key) {
-            Some(&i) => self.rows[i] = row,
+            Some(&i) => {
+                self.link(i, false);
+                self.rows[i] = row;
+                self.link(i, true);
+            }
             None => {
-                self.index.insert(key, self.rows.len());
+                let at = self.rows.len();
+                self.index.insert(key.clone(), at);
                 self.rows.push(row);
+                self.keys.push(key);
+                self.link(at, true);
             }
         }
     }
 
-    /// Removes the rows whose keys are in `keys`; how many.
-    fn remove(&mut self, keys: &HashSet<String>) -> u64 {
-        let before = self.rows.len();
-        let mut i = 0;
-        let mut kept = Vec::with_capacity(before);
-        let mut index = HashMap::with_capacity(before);
-        let old = std::mem::take(&mut self.rows);
-        let mut position: Vec<Option<&String>> = vec![None; old.len()];
-        for (key, &at) in &self.index {
-            position[at] = Some(key);
+    /// Removes the row `key` (the last row takes its place); whether there was one.
+    fn remove(&mut self, key: &str) -> bool {
+        let Some(at) = self.index.get(key).copied() else {
+            return false;
+        };
+        self.link(at, false);
+        self.index.remove(key);
+        self.rows.swap_remove(at);
+        self.keys.swap_remove(at);
+        if at < self.rows.len() {
+            self.index.insert(self.keys[at].clone(), at);
         }
-        for (at, row) in old.into_iter().enumerate() {
-            let key = position[at].cloned().unwrap_or_default();
-            if keys.contains(&key) {
-                continue;
+        true
+    }
+
+    /// The keys of the rows whose `field` holds each value (of `kind`), built on first use.
+    fn referring(
+        &mut self,
+        field: &'static str,
+        kind: FieldKind,
+    ) -> &HashMap<String, HashSet<String>> {
+        if !self.refs.contains_key(field) {
+            let mut by_value: HashMap<String, HashSet<String>> = HashMap::new();
+            for (row, key) in self.rows.iter().zip(&self.keys) {
+                if let Some(value) = row.get(field).filter(|v| !v.is_null()) {
+                    by_value
+                        .entry(key_of(kind, value))
+                        .or_default()
+                        .insert(key.clone());
+                }
             }
-            index.insert(key, i);
-            kept.push(row);
-            i += 1;
+            self.refs.insert(field, (kind, by_value));
         }
-        self.rows = kept;
-        self.index = index;
-        (before - self.rows.len()) as u64
+        &self.refs[field].1
     }
 }
 
@@ -86,6 +122,25 @@ struct State {
     tables: HashMap<String, Table>,
     /// By (model label, member): the member's value by row key.
     members: HashMap<(String, String), HashMap<String, Value>>,
+    /// The models whose every row the store holds (`mark_complete`): a relation step or a cascade
+    /// reads only those.
+    complete: HashSet<String>,
+}
+
+impl State {
+    /// The rows of `label`, which a relation step or a cascade needs in full: `NotCached` unless
+    /// the store was told it holds every row of that model.
+    fn full(&self, label: &str, needed_by: &str) -> Result<(), StoreError> {
+        if self.complete.contains(label) {
+            return Ok(());
+        }
+        Err(StoreError::NotCached {
+            model: label.to_owned(),
+            what: format!(
+                "every row (needed by {needed_by}; mark the model complete once it is loaded)"
+            ),
+        })
+    }
 }
 
 /// A store holding rows in memory. Its registry (a generated crate's `registry()`) gives the
@@ -124,7 +179,14 @@ fn key_of(kind: FieldKind, value: &Value) -> String {
     }
     let found = match kind {
         K::Int { .. } => value.as_i64().map(|n| n.to_string()),
-        K::Float => value.as_f64().map(|f| format!("{f:?}")),
+        // -0.0 and 0.0 are one key, as PostgreSQL compares them
+        K::Float => value.as_f64().map(|f| {
+            if f == 0.0 {
+                "0.0".to_owned()
+            } else {
+                format!("{f:?}")
+            }
+        }),
         K::Decimal { .. } => decimal(value).map(|d| d.normalize().to_string()),
         K::DateTime => datetime_of(value).map(|d| d.naive_utc().to_string()),
         K::Uuid => value
@@ -240,7 +302,29 @@ impl MemoryStore {
         Ok(())
     }
 
-    /// The rows of a model as JSON, in order of loading.
+    /// Tells the store it holds every row of `M` (after loading them): a relation step or a
+    /// cascade reads the rows only of such models, and answers `NotCached` for the others.
+    pub fn mark_complete<M: BridgeModel>(&self) -> Result<(), StoreError> {
+        self.mark_complete_label(M::LABEL)
+    }
+
+    /// The same by label.
+    pub fn mark_complete_label(&self, label: &str) -> Result<(), StoreError> {
+        let meta = self.meta(label)?;
+        self.write()?.complete.insert(meta.label.to_owned());
+        Ok(())
+    }
+
+    /// Every model of the registry: the store holds all their rows (a whole `parity --rows`, say).
+    pub fn mark_all_complete(&self) -> Result<(), StoreError> {
+        let mut state = self.write()?;
+        state
+            .complete
+            .extend(self.registry.iter().map(|m| m.label.to_owned()));
+        Ok(())
+    }
+
+    /// The rows of a model as JSON (in no particular order).
     pub fn rows_json(&self, label: &str) -> Result<Vec<Value>, StoreError> {
         Ok(self
             .read()?
@@ -360,9 +444,7 @@ impl Ord for SortKey {
             (SortKey::Null, SortKey::Null) => Ordering::Equal,
             (SortKey::Null, _) => Ordering::Greater,
             (_, SortKey::Null) => Ordering::Less,
-            (SortKey::Value(Sortable::Float(a)), SortKey::Value(Sortable::Float(b))) => {
-                a.total_cmp(b)
-            }
+            // floats are finite here (`check` refuses others): -0.0 equals 0.0, as in PostgreSQL
             (SortKey::Value(a), SortKey::Value(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
         }
     }
@@ -449,6 +531,11 @@ fn related_keys(
         fields: rel.target_fields,
         expressions: &[],
     };
+    let needed_by = format!("{}.{}", model.label, rel.name);
+    state.full(rel.target, &needed_by)?;
+    if let (RelationKind::ManyToMany, Some(through)) = (&rel.kind, &rel.through) {
+        state.full(through.label, &needed_by)?;
+    }
     let target_kind = kind_of(rel.target_fields, rel.target_field);
     let none = Steps::default();
     let mut keys = HashSet::new();
@@ -524,8 +611,7 @@ impl Ctx<'_> {
             .cloned()
             .ok_or_else(|| StoreError::NotCached {
                 model: self.label.to_owned(),
-                member: name.to_owned(),
-                pk,
+                what: format!("the member {name} of the row {pk}"),
             })
     }
 
@@ -705,15 +791,31 @@ fn text(value: &Value) -> Option<&str> {
 /// lookups: each code point by Unicode's simple mapping, kept when its upper case is not one
 /// code point.
 pub(crate) fn upper(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            let mut upper = c.to_uppercase();
-            match (upper.next(), upper.next()) {
-                (Some(u), None) => u,
-                _ => c,
-            }
-        })
-        .collect()
+    text.chars().map(simple_upper).collect()
+}
+
+/// Unicode's simple upper-case mapping of a code point (the tables of the Rust toolchain:
+/// Unicode 17.0 on Rust 1.94 to 1.96): `char::to_uppercase` where it gives one code point; where it
+/// gives several (the full, special-casing mapping), the simple mapping of `UnicodeData.txt`,
+/// which is one code point for the Greek letters with ypogegrammeni and none (the code point
+/// itself) for every other.
+fn simple_upper(c: char) -> char {
+    let mut upper = c.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(u), None) => u,
+        _ => {
+            let code = c as u32;
+            let mapped = match code {
+                // ᾀ..ᾇ, ᾐ..ᾗ, ᾠ..ᾧ: their capital with prosgegrammeni, 8 further on
+                0x1F80..=0x1F87 | 0x1F90..=0x1F97 | 0x1FA0..=0x1FA7 => code + 8,
+                0x1FB3 => 0x1FBC,
+                0x1FC3 => 0x1FCC,
+                0x1FF3 => 0x1FFC,
+                _ => code,
+            };
+            char::from_u32(mapped).unwrap_or(c)
+        }
+    }
 }
 
 /// A lookup of the column value `actual` against `wanted`.
@@ -788,14 +890,11 @@ impl MemoryStore {
     /// unless the row goes too.
     fn collect(
         &self,
-        state: &State,
+        state: &mut State,
         label: &'static str,
         keys: Vec<String>,
         plan: &mut Plan,
     ) -> Result<(), StoreError> {
-        // per (referring model, relation): the keys of its rows by the value of their key column
-        let mut pointing: HashMap<(&'static str, &'static str), HashMap<String, Vec<String>>> =
-            HashMap::new();
         let mut work = vec![(label, keys)];
         while let Some((label, keys)) = work.pop() {
             let meta = self.meta(label)?;
@@ -811,42 +910,41 @@ impl MemoryStore {
             if fresh.is_empty() {
                 continue;
             }
-            let table = state.tables.get(label);
-            let rows: Vec<&Row> = fresh
-                .iter()
-                .filter_map(|k| table.and_then(|t| t.find(k)))
-                .collect();
             for model in self.registry {
                 for rel in model.relations {
                     if rel.target != label
                         || !matches!(rel.kind, RelationKind::ForeignKey | RelationKind::OneToOne)
+                        || rel.on_delete == OnDelete::DoNothing
                     {
                         continue;
                     }
+                    state.full(
+                        model.label,
+                        &format!("deleting {label} ({}.{})", model.label, rel.name),
+                    )?;
                     let kind = kind_of(meta.fields, rel.target_field);
-                    let by_value = pointing.entry((model.label, rel.name)).or_insert_with(|| {
-                        let pk_kind = kind_of(model.fields, model.pk);
-                        let mut found: HashMap<String, Vec<String>> = HashMap::new();
-                        for r in state
-                            .tables
-                            .get(model.label)
-                            .into_iter()
-                            .flat_map(|t| &t.rows)
-                        {
-                            if let Some(v) = r.get(rel.field).filter(|v| !v.is_null()) {
-                                found
-                                    .entry(key_of(kind, v))
-                                    .or_default()
-                                    .push(key_of(pk_kind, r.get(model.pk).unwrap_or(&Value::Null)));
-                            }
-                        }
-                        found
-                    });
-                    let their: Vec<String> = rows
+                    // the values the referring rows point to: the deleted rows' target field
+                    let pointed: Vec<String> = {
+                        let table = state.tables.get(label);
+                        fresh
+                            .iter()
+                            .filter_map(|k| table.and_then(|t| t.find(k)))
+                            .filter_map(|r| r.get(rel.target_field).filter(|v| !v.is_null()))
+                            .map(|v| key_of(kind, v))
+                            .collect()
+                    };
+                    let Some(referring) = state.tables.get_mut(model.label) else {
+                        continue;
+                    };
+                    let by_value = referring.referring(rel.field, kind);
+                    let mut their: Vec<String> = pointed
                         .iter()
-                        .filter_map(|r| r.get(rel.target_field).filter(|v| !v.is_null()))
-                        .flat_map(|v| by_value.get(&key_of(kind, v)).cloned().unwrap_or_default())
+                        .filter_map(|v| by_value.get(v))
+                        .flatten()
+                        .cloned()
                         .collect();
+                    their.sort();
+                    their.dedup();
                     if their.is_empty() {
                         continue;
                     }
@@ -889,18 +987,18 @@ impl MemoryStore {
         Ok(())
     }
 
-    /// Deletes the rows `keys` of `label` in one collector; the number of rows deleted in all.
-    fn delete_keys(&self, label: &'static str, keys: Vec<String>) -> Result<u64, StoreError> {
+    /// Deletes the rows `keys` of `label` in one collector; what was deleted, per model.
+    fn delete_keys(&self, label: &'static str, keys: Vec<String>) -> Result<Deleted, StoreError> {
         let mut state = self.write()?;
         let keys: Vec<String> = keys
             .into_iter()
             .filter(|k| state.tables.get(label).is_some_and(|t| t.find(k).is_some()))
             .collect();
         if keys.is_empty() {
-            return Ok(0);
+            return Ok(Deleted::default());
         }
         let mut plan = Plan::default();
-        self.collect(&state, label, keys, &mut plan)?;
+        self.collect(&mut state, label, keys, &mut plan)?;
         if let Some((model, key, relation, of)) = plan
             .restricted
             .iter()
@@ -915,17 +1013,42 @@ impl MemoryStore {
             if plan.is_deleted(model, key) {
                 continue;
             }
-            if let Some(row) = state.tables.get_mut(*model).and_then(|t| t.find_mut(key)) {
+            if let Some(table) = state.tables.get_mut(*model)
+                && let Some(mut row) = table.find(key).cloned()
+            {
                 row.insert((*field).to_owned(), value.clone());
+                table.put(key.clone(), row);
             }
         }
-        let mut deleted = 0;
+        let mut counts = Vec::new();
         for (label, keys) in &plan.deleted {
             if let Some(table) = state.tables.get_mut(*label) {
-                deleted += table.remove(keys);
+                let n = keys.iter().filter(|k| table.remove(k)).count() as u64;
+                counts.push(((*label).to_owned(), n));
             }
         }
-        Ok(deleted)
+        Ok(Deleted::from_counts(counts))
+    }
+
+    fn changes_of<M: BridgeModel>(changes: M::Changes) -> Result<Row, StoreError> {
+        match serde_json::to_value(changes).map_err(backend)? {
+            Value::Object(changes) => Ok(changes),
+            _ => Err(refused(format!(
+                "{}: Changes is not a JSON object",
+                M::LABEL
+            ))),
+        }
+    }
+
+    /// The row `key` with `changes` applied; a change of its key refused.
+    fn changed<M: BridgeModel>(key: &str, mut row: Row, changes: &Row) -> Result<Row, StoreError> {
+        if let Some(pk) = changes.get(M::PK)
+            && key_of(kind_of(M::FIELDS, M::PK), pk) != key
+        {
+            return Err(key_change(M::LABEL));
+        }
+        row.extend(changes.clone());
+        Ok(row)
     }
 
     fn pk_key<M: BridgeModel>(pk: &M::Pk) -> Result<String, StoreError> {
@@ -982,7 +1105,8 @@ impl Store for MemoryStore {
                     .filter_map(|r| r.get(M::PK)?.as_i64())
                     .max()
                     .unwrap_or(0)
-                    + 1;
+                    .checked_add(1)
+                    .ok_or_else(|| refused(format!("{}: no key above {}", M::LABEL, i64::MAX)))?;
                 row.insert(field.name.to_owned(), Value::from(next));
             } else if field.nullable {
                 row.insert(field.name.to_owned(), Value::Null);
@@ -1013,24 +1137,21 @@ impl Store for MemoryStore {
         changes: M::Changes,
     ) -> Result<M, StoreError> {
         let key = Self::pk_key::<M>(&pk)?;
-        let Value::Object(changes) = serde_json::to_value(changes).map_err(backend)? else {
-            return Err(refused(format!(
-                "{}: Changes is not a JSON object",
-                M::LABEL
-            )));
-        };
+        let changes = Self::changes_of::<M>(changes)?;
         let mut state = self.write()?;
-        let row = state
-            .tables
-            .get_mut(M::LABEL)
-            .and_then(|t| t.find_mut(&key))
+        let table = state.tables.get_mut(M::LABEL);
+        let row = table
+            .as_ref()
+            .and_then(|t| t.find(&key))
+            .cloned()
             .ok_or_else(|| StoreError::DoesNotExist {
                 model: M::LABEL.to_owned(),
             })?;
-        let mut changed = row.clone();
-        changed.extend(changes);
+        let changed = Self::changed::<M>(&key, row, &changes)?;
         let model: M = typed(changed.clone())?;
-        *row = changed;
+        if let Some(table) = table {
+            table.put(key, changed);
+        }
         Ok(model)
     }
 
@@ -1039,7 +1160,7 @@ impl Store for MemoryStore {
         Ok(row)
     }
 
-    async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<u64, StoreError> {
+    async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<Deleted, StoreError> {
         let label = self.meta(M::LABEL)?.label;
         self.delete_keys(label, vec![Self::pk_key::<M>(&pk)?])
     }
@@ -1068,43 +1189,41 @@ impl Store for MemoryStore {
     }
 
     /// Every row of the query changed at once (all checked before any is written); no
-    /// `auto_now`, as Django's `QuerySet.update()`.
+    /// `auto_now`, as Django's `QuerySet.update()`; 0 for no changes; a slice or a key change
+    /// refused.
     async fn update_where<M: BridgeModel>(
         &self,
         query: Query<M>,
         changes: M::Changes,
     ) -> Result<u64, StoreError> {
+        unsliced(&query, UPDATE_SLICED)?;
+        if no_changes(&changes)? {
+            return Ok(0);
+        }
+        let changes = Self::changes_of::<M>(changes)?;
         let keys = Self::row_keys::<M>(&self.select(&query, false)?);
-        let Value::Object(changes) = serde_json::to_value(changes).map_err(backend)? else {
-            return Err(refused(format!(
-                "{}: Changes is not a JSON object",
-                M::LABEL
-            )));
-        };
         let mut state = self.write()?;
         let Some(table) = state.tables.get_mut(M::LABEL) else {
             return Ok(0);
         };
         let mut changed = Vec::with_capacity(keys.len());
-        for key in &keys {
-            if let Some(row) = table.find(key) {
-                let mut row = row.clone();
-                row.extend(changes.clone());
+        for key in keys {
+            if let Some(row) = table.find(&key).cloned() {
+                let row = Self::changed::<M>(&key, row, &changes)?;
                 typed::<M>(row.clone())?;
                 changed.push((key, row));
             }
         }
         let n = changed.len() as u64;
         for (key, row) in changed {
-            if let Some(old) = table.find_mut(key) {
-                *old = row;
-            }
+            table.put(key, row);
         }
         Ok(n)
     }
 
-    /// Every row of the query in one collector, as Django's `QuerySet.delete()`.
-    async fn delete_where<M: BridgeModel>(&self, query: Query<M>) -> Result<u64, StoreError> {
+    /// Every row of the query in one collector, as Django's `QuerySet.delete()`; a slice refused.
+    async fn delete_where<M: BridgeModel>(&self, query: Query<M>) -> Result<Deleted, StoreError> {
+        unsliced(&query, DELETE_SLICED)?;
         let label = self.meta(M::LABEL)?.label;
         let keys = Self::row_keys::<M>(&self.select(&query, false)?);
         self.delete_keys(label, keys)

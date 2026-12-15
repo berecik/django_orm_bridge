@@ -5,9 +5,9 @@
 
 #![allow(dead_code)]
 
-use django_models::shapes::{defaults, mod_, place, reading};
+use django_models::shapes::{account, defaults, mod_, person, place, reading, token};
 use django_models::shop::{category, product, shop};
-use django_orm_bridge::{BridgeModel, Field, Query, QuerySet, Store, StoreError};
+use django_orm_bridge::{BridgeModel, Field, Query, QueryError, QuerySet, Store, StoreError};
 use serde_json::{Value, json};
 
 /// A JSON file named by an environment variable.
@@ -37,10 +37,23 @@ async fn answer<M: BridgeModel, S: Store>(store: &S, query: &Value, call: &str) 
             Err(e) => return Err(e.to_string()),
         },
         "delete" => match set.delete().await {
-            Ok(n) => json!(n),
+            Ok(deleted) => {
+                let by_model: serde_json::Map<String, Value> =
+                    deleted.by_model.into_iter().map(|(label, n)| (label, json!(n))).collect();
+                json!({"total": deleted.total, "by_model": by_model})
+            }
             Err(StoreError::Refused(_)) => json!({"error": "Refused"}),
+            Err(StoreError::Query(QueryError::Sliced(_))) => json!({"error": "Sliced"}),
             Err(e) => return Err(e.to_string()),
         },
+        "update_empty" => {
+            let nothing: M::Changes = serde_json::from_value(json!({})).map_err(|e| e.to_string())?;
+            match set.update(nothing).await {
+                Ok(n) => json!(n),
+                Err(StoreError::Query(QueryError::Sliced(_))) => json!({"error": "Sliced"}),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
         other => match other.strip_prefix("values_list:") {
             Some(field) => Value::Array(set.values_list(Field::<M, Value>::new(leak(field))).await.map_err(err)?),
             None => return Err(format!("no call {other}")),
@@ -63,6 +76,9 @@ pub async fn ask<S: Store>(store: &S, case: &Value) -> Result<Value, String> {
         "shapes.Place" => answer::<place::Model, S>(store, query, call).await,
         "shapes.Defaults" => answer::<defaults::Model, S>(store, query, call).await,
         "shapes.Mod" => answer::<mod_::Model, S>(store, query, call).await,
+        "shapes.Person" => answer::<person::Model, S>(store, query, call).await,
+        "shapes.Account" => answer::<account::Model, S>(store, query, call).await,
+        "shapes.Token" => answer::<token::Model, S>(store, query, call).await,
         other => Err(format!("no model {other} in this test")),
     }
 }

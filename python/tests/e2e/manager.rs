@@ -14,6 +14,7 @@ fn store() -> Option<MemoryStore> {
     let rows: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(path).expect("the rows")).expect("JSON");
     let store = MemoryStore::new(django_models::registry());
     store.load_parity_rows(&rows).expect("the rows load");
+    store.mark_all_complete().expect("every row is loaded");
     Some(store)
 }
 
@@ -40,7 +41,7 @@ async fn relations_through_the_interface() {
     // a forward relation to a char key, and the reverse of a relation to the same model
     assert_eq!(food.parent(&store).await.unwrap().map(|c| c.slug), Some("drinks".to_owned()));
     // a symmetrical many-to-many to itself (no rows): an empty queryset, not an error
-    let nobody = person::Model { id: 1, name: "x".into() };
+    let nobody = person::Model { id: 4, name: "x".into() };
     assert_eq!(nobody.friends(&store).count().await.unwrap(), 0);
 }
 
@@ -73,7 +74,7 @@ async fn new_changes_save_delete_refresh() {
     assert_eq!(product::Model::objects(&store).get(only_this.clone()).await.unwrap().title, "saved");
     // delete, then the row is gone
     let id = made.id;
-    assert_eq!(made.clone().delete(&store).await.unwrap(), 1);
+    assert_eq!(made.clone().delete(&store).await.unwrap().total, 1);
     assert_eq!(
         made.refresh_from_db(&store).await.unwrap_err(),
         StoreError::DoesNotExist { model: "shop.Product".into() }

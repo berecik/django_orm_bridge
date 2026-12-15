@@ -141,7 +141,7 @@ def test_delete_cascade(crate):
 def test_protect_is_checked_before_anything_else(crate):
     src = (crate / "src/generated/rules/holder.rs").read_text()
     assert src.index("// rules.X.b: PROTECT") < src.index("// rules.X.a: CASCADE")
-    assert "state.delete(move |db| {" in src   # nothing is written while collecting
+    assert 'state.delete_of("rules.Holder", move |db| {' in src   # nothing is written while collecting
 
 
 def test_a_relation_to_a_model_that_is_not_exported_stops():

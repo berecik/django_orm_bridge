@@ -7,7 +7,8 @@ use std::future::Future;
 use std::pin::Pin;
 
 use sea_orm::prelude::{Date, DateTimeWithTimeZone, Time, Uuid};
-use sea_orm::{DatabaseTransaction, DbErr};
+use sea_orm::sea_query::{ArrayType, Expr, SimpleExpr, Value};
+use sea_orm::{ColumnTrait, DatabaseTransaction, DbErr};
 
 use crate::BridgeError;
 
@@ -51,7 +52,7 @@ pub struct Deletion {
     seen: HashSet<(&'static str, String)>,
     restricted: Vec<Restricted>,
     updates: Vec<Write>,
-    deletes: Vec<Write>,
+    deletes: Vec<(&'static str, Write)>,
 }
 
 struct Restricted {
@@ -100,12 +101,29 @@ impl Deletion {
     where
         F: for<'a> FnOnce(&'a DatabaseTransaction) -> WriteFuture<'a> + Send + 'static,
     {
-        self.deletes.push(Box::new(write));
+        self.deletes.push(("", Box::new(write)));
+    }
+
+    /// The same, of rows of the model `model` (an `app.Model` label), counted for it in
+    /// [`Deletion::finish_counted`].
+    pub fn delete_of<F>(&mut self, model: &'static str, write: F)
+    where
+        F: for<'a> FnOnce(&'a DatabaseTransaction) -> WriteFuture<'a> + Send + 'static,
+    {
+        self.deletes.push((model, Box::new(write)));
     }
 
     /// Refused when a restricting row is not deleted as well; otherwise the updates, then the
     /// deletes. The number of rows deleted.
     pub async fn finish(self, db: &DatabaseTransaction) -> Result<u64, BridgeError> {
+        Ok(self.finish_counted(db).await?.total)
+    }
+
+    /// [`Deletion::finish`], with the rows deleted per model, as Django's `delete()` returns them.
+    pub async fn finish_counted(
+        self,
+        db: &DatabaseTransaction,
+    ) -> Result<crate::Deleted, BridgeError> {
         if let Some(r) = self
             .restricted
             .iter()
@@ -119,12 +137,33 @@ impl Deletion {
         for update in self.updates {
             update(db).await?;
         }
-        let mut deleted = 0;
-        for delete in self.deletes {
-            deleted += delete(db).await?;
+        let mut counts = Vec::new();
+        for (model, delete) in self.deletes {
+            counts.push((model.to_owned(), delete(db).await?));
         }
-        Ok(deleted)
+        Ok(crate::Deleted::from_counts(counts))
     }
+}
+
+/// `column = ANY(CAST($1 AS <sql_type>[]))`: one array parameter whatever the number of values
+/// (PostgreSQL takes at most 65 535 parameters in a statement), each value bound as its text.
+/// `sql_type` is the column's database type, from generated code.
+pub fn any_of<C, T>(column: C, values: impl IntoIterator<Item = T>, sql_type: &str) -> SimpleExpr
+where
+    C: ColumnTrait,
+    T: ToString,
+{
+    let texts: Vec<Value> = values
+        .into_iter()
+        .map(|v| Value::from(v.to_string()))
+        .collect();
+    Expr::cust_with_exprs(
+        format!("$1 = ANY(CAST($2 AS {sql_type}[]))"),
+        [
+            Expr::col((column.entity_name(), column)).into(),
+            Expr::val(Value::Array(ArrayType::String, Some(Box::new(texts)))).into(),
+        ],
+    )
 }
 
 #[cfg(test)]

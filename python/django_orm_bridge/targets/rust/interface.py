@@ -451,8 +451,8 @@ def manager(entity) -> str:
         "    /// `save()`: writes the whole row, inserting it when its key is not in the store yet.\n"
         f"    pub async fn save<{s}>(&self, store: &S) -> Result<Model, {error}> {{\n"
         "        store.save(self.clone()).await\n    }\n\n"
-        "    /// `delete()`: as Django deletes, following `on_delete`; how many rows went in all.\n"
-        f"    pub async fn delete<{s}>(self, store: &S) -> Result<u64, {error}> {{\n"
+        "    /// `delete()`: as Django deletes, following `on_delete`; what went, in all and per model.\n"
+        f"    pub async fn delete<{s}>(self, store: &S) -> Result<{SUPPORT}::Deleted, {error}> {{\n"
         f"        store.delete::<Model>({SUPPORT}::BridgeModel::pk(&self)).await\n    }}\n\n"
         "    /// `refresh_from_db()`: the row as the store holds it now.\n"
         f"    pub async fn refresh_from_db<{s}>(&mut self, store: &S) -> Result<(), {error}> {{\n"
@@ -484,7 +484,10 @@ def seaorm_model(entity, pk_type: str) -> str:
             new.append(f"            {rust}: new.{rust}.map_or({not_set}, |v| {set_}(Some(v))),")
         else:
             new.append(f"            {rust}: new.{rust}.map_or({not_set}, {set_}),")
-        changes.append(f"            {rust}: changes.{rust}.map_or({not_set}, {set_}),")
+        if f["name"] == entity.desc["pk"]:   # `Changes` has no key: a key is not changed
+            changes.append(f"            {rust}: {not_set},")
+        else:
+            changes.append(f"            {rust}: changes.{rust}.map_or({not_set}, {set_}),")
     arms = [f"            {_string(m['name'])} => Some({types.rust_name(m['name'] + '_expr', entity.label)}()),"
             for m in entity.desc["members"] if m["kind"] == "expression"]
     if arms:
@@ -504,7 +507,7 @@ def seaorm_model(entity, pk_type: str) -> str:
         "        }",
         "    }",
         "",
-        "    fn active_changes(changes: Changes) -> ActiveModel {",
+        f"    fn active_changes({'changes' if len(entity.desc['fields']) > 1 else '_changes'}: Changes) -> ActiveModel {{",
         "        ActiveModel {",
         *changes,
         "        }",
@@ -521,7 +524,7 @@ def seaorm_model(entity, pk_type: str) -> str:
         "    fn delete_cascade(",
         "        db: &sea_orm::DatabaseTransaction,",
         f"        pks: Vec<{pk_type}>,",
-        f"    ) -> impl std::future::Future<Output = Result<u64, {SUPPORT}::BridgeError>> + Send {{",
+        f"    ) -> impl std::future::Future<Output = Result<{SUPPORT}::Deleted, {SUPPORT}::BridgeError>> + Send {{",
         "        delete_cascade_many(db, pks)",
         "    }",
         "}",
@@ -543,6 +546,8 @@ def write_structs(entity) -> list[str]:
             new.append(_serde_line(types.serde_attrs(fd, rust)) + f"    pub {rust}: {inner},")
         else:
             new.append(_serde_line(absent + optional) + f"    pub {rust}: Option<{inner}>,")
+        if f["name"] == entity.desc["pk"]:
+            continue   # the key of a row is not changed (insert a new row, delete the old one)
         if not f["null"]:
             changes.append(_serde_line(absent + optional) + f"    pub {rust}: Option<{inner}>,")
             continue
@@ -572,7 +577,10 @@ def write_structs(entity) -> list[str]:
         f"{derive}\npub struct New {{\n" + "\n".join(new) + "\n}",
         f"/// The fields of {entity.label} to change (`queryset.update(changes)`): None leaves a field as it is;\n"
         "/// a nullable field is `Option<Option<T>>`, `Some(None)` setting it NULL.\n"
-        f"#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]\npub struct Changes {{\n"
+        "/// It has no field for the primary key: a row's key is not changed (an unknown key in JSON is an\n"
+        "/// error).\n"
+        f"#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]\n"
+        f"#[serde(deny_unknown_fields)]\npub struct Changes {{\n"
         + "\n".join(changes) + "\n}",
     ]
     if helpers:

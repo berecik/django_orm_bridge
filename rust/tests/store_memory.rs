@@ -238,8 +238,7 @@ async fn expression_members_answer_from_what_was_loaded() {
         s.list(busy).await.unwrap_err(),
         StoreError::NotCached {
             model: "library.Author".into(),
-            member: "book_count".into(),
-            pk: "3".into()
+            what: "the member book_count of the row 3".into()
         }
     );
     s.load_expression_values::<Author>("book_count", [(3, json!(0))])
@@ -310,7 +309,7 @@ async fn delete_follows_on_delete() {
     );
     assert_eq!(s.count(Query::<Book>::all()).await.unwrap(), 4); // nothing changed
     // SET_NULL, CASCADE through the through table
-    assert_eq!(s.delete::<Book>(1).await.unwrap(), 4); // the book, two tag links, the note
+    assert_eq!(s.delete::<Book>(1).await.unwrap().total, 4); // the book, two tag links, the note
     let review: Review = s.get(1).await.unwrap().unwrap();
     assert_eq!(review.book_id, None);
     assert_eq!(s.count(Query::<Tag>::all()).await.unwrap(), 3); // tags stay
@@ -334,7 +333,7 @@ async fn delete_follows_on_delete() {
         [json!({"id": 2, "author_id": 1, "book_id": 2})],
     )
     .unwrap();
-    assert_eq!(s.delete::<Author>(1).await.unwrap(), 3); // the author, book 2, the note
+    assert_eq!(s.delete::<Author>(1).await.unwrap().total, 3); // the author, book 2, the note
     // SET_DEFAULT: deleting author 2 sets the badge to author 1
     s.delete::<library::Loan>(1).await.unwrap();
     s.load_json(
@@ -345,7 +344,7 @@ async fn delete_follows_on_delete() {
     s.delete::<Author>(2).await.unwrap();
     let badge: Badge = s.get(1).await.unwrap().unwrap();
     assert_eq!(badge.author_id, 1);
-    assert_eq!(s.delete::<Author>(42).await.unwrap(), 0);
+    assert_eq!(s.delete::<Author>(42).await.unwrap().total, 0);
 }
 
 #[tokio::test]

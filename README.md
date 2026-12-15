@@ -373,20 +373,34 @@ can differ from the SQL store by up to about 0.5 % near a threshold.
 a lookup on a NULL field is false and its negation true (Django's two-valued `exclude`), while a
 lookup on a NULL `@expression` member is unknown, through `not`/`and`/`or` as in SQL (Django leaves
 annotations three-valued, so `exclude(member=x)` drops the rows where it is NULL); `in []`
-matches nothing and a `null` in an `in` list is dropped; the case-insensitive lookups compare as
-Django does on PostgreSQL, `UPPER(a)` with `UPPER(b)`, by Unicode's simple per-code-point upper
-case (a SQL store by the database's locale: with an ICU collation `upper('ß')` is `SS`, and the
-stores differ); `contains`/`startswith`/`endswith` take `%`, `_` and `\` literally; datetimes
-compare as instants, decimals as numbers (never rounded to the field's scale), a JSON field's
-`exact` as `jsonb` does (`1` equals `1.0`); NULLs come last ascending and first descending, and
-every store orders by the primary key last, so ties and an unordered slice come in one order;
+matches nothing and a `null` in an `in` list is refused (Django drops it from a filter but not
+under `exclude`: see the table below); text `exact` is a binary comparison; the case-insensitive
+lookups compare as Django does on PostgreSQL, `UPPER(a)` with `UPPER(b)`, by Unicode's simple
+upper-case mapping (`UnicodeData.txt`, Unicode 17.0 as in the Rust toolchain; a SQL store by the
+database's locale and C library: an older library's Unicode tables differ on recently added
+letters, and with an ICU collation `upper('ß')` is `SS`); `contains`/`startswith`/`endswith`
+take `%`, `_` and `\` literally; datetimes compare as instants, decimals as numbers (never
+rounded to the field's scale; beyond 28 significant digits refused), `-0.0` equals `0.0`, a JSON
+field's `exact` as `jsonb` does (`1` equals `1.0`); `range`, `dwithin` and `distance_lte` are
+inclusive. Ordering: values by kind, booleans `false` first, UUIDs by their text; an address,
+JSON, a geometry, bytes or a project type cannot be an ordering key; NULLs come last ascending
+and first descending, and every store orders by the primary key last, so ties and an unordered
+slice come in one order;
 `get`, `count` and `exists` of an unsliced query do not order (as Django), so a `Meta.ordering`
 that is not carried does not stop them. A `via` is existential: a row comes once, `distinct()`
 changes nothing, and **`count()` across a multi-valued relation is Django's
 `distinct().count()`**; a row with no related row meets no `via`. Text ordering and `gt`/`lt` on
 text follow the store's collation (the database's, or code point order in memory), **which can
 differ**. A store calls `query.check()` before it runs a typed query: a value no builder should
-give (a non-finite float, a point in another SRID) is refused there.
+give (a non-finite float, a point in another SRID, a NUL character in text) is refused there.
+
+**Limits**, the same for every store (`QueryError::TooLarge`): at most 1 000 condition nodes
+(`MAX_NODES`; an `in` list is one), nested at most 32 deep (`MAX_DEPTH`), an `in` list of at most
+100 000 values (`MAX_IN`), at most 1 000 ordering keys, an offset and a limit at most 2^63-1. A
+store that holds only part of the rows (a cache) answers `StoreError::NotCached`, naming the
+model, when a relation step or a cascade needs every row of a model it does not hold
+(`MemoryStore::mark_complete::<M>()` says it holds them all; `mark_all_complete()` after loading a
+whole `parity --rows`).
 
 **Django's lookups across a relation, as conditions** (Django joins with a LEFT JOIN, where a
 missing related row can match, and splits a negated lookup across a multi-valued relation into
@@ -402,6 +416,9 @@ subqueries; checked against Django by the end-to-end test):
 | `filter(rel__isnull=False)` | `REL.exists()` |
 | `exclude(rel__f=v)` | `!REL.via(F.exact(v))` |
 | `exclude(rel__a=x, rel__b=y)`, multi-valued `rel` | `!(REL.via(A.exact(x)) & REL.via(B.exact(y)))`, not `!REL.via(A & B)` |
+| `filter(f__in=[None, a])` | `F.is_in([a])` (Django drops the None) |
+| `exclude(f__in=[None, a])` | `!(F.is_in([a]) \| F.isnull(true))` (Django: `NOT (f IN (a) OR f IS NULL)`) |
+| `exclude(f__in=[None])` | `!F.isnull(true)` |
 
 A Django queryset across a multi-valued relation repeats a row per matching related row unless it
 is `distinct()`; the stores answer as its `distinct()` form, so code translated from Django should
@@ -423,7 +440,7 @@ value out of an integer's width; deserialising a `Query<M>` validates it. `valid
 `canonical()` give the canonical form a cache key is made from: an empty query is just
 `{"empty": true}`, groups of one and double negations are folded, nested groups flattened, values
 written one way per kind (a datetime at UTC, a decimal at the field's scale or its own when it has
-more places, a float as a float; a `null` in an `in` list dropped). `{"via": {"relation": ..., "cond":
+more places, a float as a float). `{"via": {"relation": ..., "cond":
 "all"}}` is `REL.exists()`.
 The order of an `and`'s operands, and equivalent conditions written differently, are not
 normalised. A condition or an ordering may name an `@expression` member
@@ -484,14 +501,19 @@ let made = product::Model::objects(&store)
   compile rather than delete with the other semantics. They are inherent methods of `Model`: a
   shared member written against `<Model>Like` cannot call them yet.
 - `New` (to insert): the fields without a default plain, the others `Option` (None: not given).
-  `Changes` (to update): every field `Option` (None: unchanged), a nullable one `Option<Option<T>>`
-  (`Some(None)`: set NULL); `Changes::default()` changes nothing. Both serialise in the JSON form of
+  `Changes` (to update): every field but the primary key `Option` (None: unchanged), a nullable one
+  `Option<Option<T>>` (`Some(None)`: set NULL); `Changes::default()` changes nothing. A row's key
+  is not changed: `Changes` has no key field (JSON naming one is an error), and a store refuses a
+  key change (`Refused`: insert a new row and delete the old one). Both serialise in the JSON form of
   the model, leaving out what is not given.
 - `StoreError`: `DoesNotExist`, `MultipleObjectsReturned`, `Backend`, `Conflict` (a unique
   constraint, the key included: a conflict, not a failure), `ForeignKey` (a key pointing to no
   row; with Django's deferred keys, at commit), `Refused` (a protected row, a write the store
-  cannot apply), `NotCached` (an `@expression` value the store does not hold), `Query` (a query
-  that does not fit the model, a `Meta.ordering` not carried, what Django refuses on a slice).
+  cannot apply, a key change), `NotCached` (an `@expression` value, or every row of a model, that
+  the store does not hold), `Query` (a query that does not fit the model, a `Meta.ordering` not
+  carried, what Django refuses on a slice, a query beyond the limits), and, reserved for the remote
+  and offline stores, `Unavailable` (the store cannot be reached) and `Stale { model, pk }` (a
+  write based on an outdated row).
 
 ### Stores
 
@@ -499,7 +521,14 @@ let made = product::Model::objects(&store)
 `update`, `save`, `delete` and `expression_values`, each generic over the model, and the bulk
 `update_where(query, changes)` and `delete_where(query)`, whose default bodies go row by row
 through the others (so a store need not write them; the SQL store makes them one statement and one
-transaction). They return
+transaction). Each write is a Django operation: `insert` is `objects.create` (a SQL store applies
+the defaults, `auto_now_add` and `auto_now`); `save` is `save()` (`auto_now` set); `update(pk,
+changes)` is `save(update_fields=...)` (`auto_now` set; no changes, nothing written);
+`update_where` is `QuerySet.update` (no `auto_now`, no defaults; no changes: 0, nothing touched);
+`delete`/`delete_where` are `delete()` and return `Deleted { total, by_model }`, Django's `(total,
+{label: n})`. `update_where` and `delete_where` refuse a sliced query with Django's messages.
+`MemoryStore` has no clock and no defaults: it applies none of them (a cache in front of a server
+gets those values from the server's answer). They return
 futures that are `Send` except on `wasm32` (`MaybeSend`), so code generic over `S: Store` can be
 spawned on a multi-threaded Tokio runtime and still builds for the browser; an implementation
 writes them as `async fn`. A store implements the query contract of `django_orm_bridge::query`
@@ -560,6 +589,11 @@ code that knows only `M: BridgeModel`.
 store gets the database's error); stores read and write whole rows only (a remote store that hides
 a column has no partial form yet), and keys `MemoryStore` assigns offline (the largest plus one)
 will collide with keys the server assigns.
+
+**Planned additions** (additive, so not breaking): an atomic batch of write operations on the
+`Store` trait (with a default that runs them in sequence), idempotency keys and row versions on
+writes (for retries and offline `save`), and subscriptions as a separate trait (`WatchStore:
+Store`), keyed by the canonical query.
 
 ## Cookbook
 
@@ -651,6 +685,8 @@ directory; the commands run in the Django project unless they start with `cargo`
      `BridgeModel` needs `type New` and `type Changes`.
    - A `FileField` saved through the generated writes without a value is now stored as `""`, as
      Django stores it (0.2 left it NULL).
+   - `delete_cascade` binds the keys it follows as one array parameter (`= ANY($1)`), so a delete
+     reaching more than 65 535 rows works; `delete_cascade_many` returns `Deleted` (per model).
 5. **Verify**: `generate --check`, then in the crate `cargo test`, `cargo test --features seaorm`,
    `cargo check --target wasm32-unknown-unknown`.
 
@@ -985,7 +1021,15 @@ would not catch a lossy parse, nor tell `-0.0` from `0.0`.
 - Signals and model validation (`clean`, `full_clean`, validators) do not run for writes from Rust.
 - SeaORM's own `Entity::insert_many` / `Entity::update_many` skip the write defaults; use the
   generated `insert_many` / `update_many`.
-- The generated `update_many` refreshes `auto_now` columns, where Django's `QuerySet.update` does not.
+- The generated `update_many` refreshes `auto_now` columns, where Django's `QuerySet.update` does not
+  (a queryset's `update` through a store does as Django: no `auto_now`).
+- A store's `count()` across a multi-valued relation counts each row once: Django's
+  `distinct().count()`, not its plain `count()`.
+- A `None` in an `in` list is refused (Django drops it, or under `exclude` matches NULL); a
+  decimal beyond 28 significant digits is refused (Django accepts it); ordering by an address,
+  JSON, a geometry or bytes is refused.
+- A row's primary key cannot be changed through `update` (Django's `filter(pk=..).update(pk=..)`
+  can).
 - Django's implicit `""` for a non-null text field without a default is not applied: an insert
   that leaves it `NotSet` fails on the `NOT NULL` constraint.
 - `DateField` / `TimeField` `auto_now(_add)` take the date or time in the process's local time
@@ -996,9 +1040,6 @@ would not catch a lossy parse, nor tell `-0.0` from `0.0`.
   True division converts both integers to `f64` first, so above 2^53 it can differ from Python,
   which divides the exact integers, and Python raises `OverflowError` for an integer too large for
   a float where Rust's `i64` never is.
-- `delete_cascade` finds the rows to follow with one `IN (...)` list per relation and step, not in
-  batches as Django does: a delete that reaches more than 65,535 rows through one relation fails
-  on PostgreSQL's limit of bind parameters.
 - `delete_cascade` reports only the first refusal, uses one error variant
   (`BridgeError::Protected`) for both `PROTECT` and `RESTRICT`, and does not mirror signals,
   multi-table inheritance parents or generic relations.

@@ -3,6 +3,32 @@
 //! ([`crate::MemoryStore`]), a remote service. A store implements the semantics documented in
 //! [`crate::query`'s contract](crate::Query).
 //!
+//! # What each write means (Django's operation it is)
+//!
+//! - [`Store::insert`] is `Model.objects.create(**new)`: a SQL store applies Django's defaults,
+//!   `auto_now_add` and `auto_now`; [`crate::MemoryStore`] applies none of them (it has no
+//!   clock and no defaults: a field `New` leaves out is NULL when nullable, an integer key the
+//!   largest plus one, anything else refused). A cache in front of a server gets those values
+//!   from the server's answer.
+//! - [`Store::save`] is `instance.save()`: every field written, `auto_now` set, inserted when the
+//!   key is new.
+//! - [`Store::update`] is `instance.save(update_fields=[...])` of the fields `changes` changes:
+//!   `auto_now` set (by a SQL store; the in-memory store has no clock and sets nothing); no
+//!   changes, nothing written.
+//! - [`Store::update_where`] is `queryset.update(**changes)`: no `auto_now`, no defaults; no
+//!   changes, 0 and nothing touched; a sliced query refused, with Django's message.
+//! - [`Store::delete`] and [`Store::delete_where`] are `instance.delete()` and
+//!   `queryset.delete()`: one collector over every row, `on_delete` followed, [`Deleted`] as
+//!   Django's `(total, {label: n})`; a sliced query refused.
+//! - The primary key of a row cannot be changed through `update`/`update_where`: refused (insert a
+//!   new row and delete the old one).
+//!
+//! # A store that holds part of the rows
+//!
+//! A cache may hold only some rows of a model. When a relation step or a cascade needs the rows of
+//! a model the store does not hold in full, it answers [`StoreError::NotCached`] naming that model
+//! (never a result computed from incomplete data); a member value it does not hold likewise.
+//!
 //! The methods return futures that are `Send` (except on `wasm32`, which has no threads), so code
 //! generic over `S: Store` can be spawned on a multi-threaded runtime: they are written
 //! `fn … -> impl Future<Output = …> + MaybeSend` rather than `async fn`, whose futures a generic
@@ -35,6 +61,48 @@ pub trait MaybeSync {}
 #[cfg(target_arch = "wasm32")]
 impl<T: ?Sized> MaybeSync for T {}
 
+/// What a delete removed, as Django's `delete()` returns it: the total and the count per model
+/// label (labels in order, models with no row deleted left out).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Deleted {
+    pub total: u64,
+    pub by_model: Vec<(String, u64)>,
+}
+
+impl Deleted {
+    /// From counts per label, in any order and with repeats.
+    pub fn from_counts(counts: impl IntoIterator<Item = (String, u64)>) -> Deleted {
+        let mut by: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+        for (label, n) in counts {
+            *by.entry(label).or_default() += n;
+        }
+        let by_model: Vec<(String, u64)> = by.into_iter().filter(|(_, n)| *n > 0).collect();
+        Deleted {
+            total: by_model.iter().map(|(_, n)| n).sum(),
+            by_model,
+        }
+    }
+}
+
+/// Django's messages for a write on a sliced queryset.
+pub(crate) const UPDATE_SLICED: &str = "Cannot update a query once a slice has been taken.";
+pub(crate) const DELETE_SLICED: &str = "Cannot use 'limit' or 'offset' with delete().";
+
+/// Refuses a sliced query for a bulk write.
+pub(crate) fn unsliced<M>(query: &Query<M>, message: &'static str) -> Result<(), StoreError> {
+    if query.raw().is_sliced() {
+        return Err(QueryError::Sliced(message).into());
+    }
+    Ok(())
+}
+
+/// The message of a key change.
+pub(crate) fn key_change(model: &str) -> StoreError {
+    StoreError::Refused(format!(
+        "{model}: the primary key of a row cannot be changed; insert a new row and delete the old one"
+    ))
+}
+
 /// Why a store did not answer.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 #[non_exhaustive]
@@ -60,14 +128,19 @@ pub enum StoreError {
     /// The store will not do it: a protected row, a write it cannot apply, a query it cannot run.
     #[error("{0}")]
     Refused(String),
-    /// An `@expression` member's value that the store does not hold for a row (the in-memory
-    /// store has only the values loaded into it).
-    #[error("{model}.{member} of the row {pk} is not cached")]
-    NotCached {
-        model: String,
-        member: String,
-        pk: String,
-    },
+    /// What the store does not hold: an `@expression` member's value for a row (the in-memory
+    /// store has only the values loaded into it), or every row of a model that a relation step or
+    /// a cascade needs (a store holding part of the rows).
+    #[error("{model}: {what} is not cached")]
+    NotCached { model: String, what: String },
+    /// The store cannot be reached (a remote store offline). Reserved for the remote and offline
+    /// stores; retry later.
+    #[error("unavailable: {0}")]
+    Unavailable(String),
+    /// A write based on an outdated row: the row changed since it was read. Reserved for the
+    /// remote and offline stores.
+    #[error("{model} {pk}: the row changed since it was read")]
+    Stale { model: String, pk: String },
     /// The query does not fit the model.
     #[error(transparent)]
     Query(#[from] QueryError),
@@ -99,7 +172,8 @@ pub trait Store: MaybeSend + MaybeSync {
         new: M::New,
     ) -> impl Future<Output = Result<M, StoreError>> + MaybeSend;
 
-    /// Changes fields of the row `pk`; the row as stored. `DoesNotExist` when there is none.
+    /// Changes fields of the row `pk` (Django's `save(update_fields=...)`: `auto_now` set by a SQL
+    /// store); the row as stored. `DoesNotExist` when there is none; a key change refused.
     fn update<M: BridgeModel>(
         &self,
         pk: M::Pk,
@@ -112,12 +186,12 @@ pub trait Store: MaybeSend + MaybeSync {
         row: M,
     ) -> impl Future<Output = Result<M, StoreError>> + MaybeSend;
 
-    /// Deletes the row `pk` as Django's `Model.delete()` does (its `on_delete` rules); the number
-    /// of rows deleted in all, 0 when there is no row `pk`.
+    /// Deletes the row `pk` as Django's `Model.delete()` does (its `on_delete` rules); what was
+    /// deleted in all, nothing when there is no row `pk`.
     fn delete<M: BridgeModel>(
         &self,
         pk: M::Pk,
-    ) -> impl Future<Output = Result<u64, StoreError>> + MaybeSend;
+    ) -> impl Future<Output = Result<Deleted, StoreError>> + MaybeSend;
 
     /// The values of the `@expression` member `name` for the rows `pks` (those that exist), as JSON.
     fn expression_values<M: BridgeModel>(
@@ -126,8 +200,8 @@ pub trait Store: MaybeSend + MaybeSync {
         pks: Vec<M::Pk>,
     ) -> impl Future<Output = Result<Vec<(M::Pk, Value)>, StoreError>> + MaybeSend;
 
-    /// `queryset.update(changes)`: changes every row of the query (not sliced); how many rows
-    /// matched. The default goes row by row through [`Store::list`] and [`Store::update`] (not
+    /// `queryset.update(changes)`: changes every row of the query (a sliced one refused); how many
+    /// rows matched, 0 when `changes` changes nothing; no `auto_now`. The default goes row by row through [`Store::list`] and [`Store::update`] (not
     /// one statement, nor one transaction); a SQL store writes one `UPDATE`.
     fn update_where<M: BridgeModel>(
         &self,
@@ -135,6 +209,10 @@ pub trait Store: MaybeSend + MaybeSync {
         changes: M::Changes,
     ) -> impl Future<Output = Result<u64, StoreError>> + MaybeSend {
         async move {
+            unsliced(&query, UPDATE_SLICED)?;
+            if no_changes(&changes)? {
+                return Ok(0);
+            }
             let rows = self.list(query).await?;
             for row in &rows {
                 self.update::<M>(row.pk(), changes.clone()).await?;
@@ -150,14 +228,25 @@ pub trait Store: MaybeSend + MaybeSync {
     fn delete_where<M: BridgeModel>(
         &self,
         query: Query<M>,
-    ) -> impl Future<Output = Result<u64, StoreError>> + MaybeSend {
+    ) -> impl Future<Output = Result<Deleted, StoreError>> + MaybeSend {
         async move {
+            unsliced(&query, DELETE_SLICED)?;
             let rows = self.list(query).await?;
-            let mut deleted = 0;
+            let mut counts = Vec::new();
             for row in rows {
-                deleted += self.delete::<M>(row.pk()).await?;
+                counts.extend(self.delete::<M>(row.pk()).await?.by_model);
             }
-            Ok(deleted)
+            Ok(Deleted::from_counts(counts))
         }
+    }
+}
+
+/// Whether `changes` changes nothing (its JSON form is empty); a change of the key is refused by
+/// the store that writes it.
+pub(crate) fn no_changes<C: serde::Serialize>(changes: &C) -> Result<bool, StoreError> {
+    match serde_json::to_value(changes) {
+        Ok(Value::Object(map)) => Ok(map.is_empty()),
+        Ok(_) => Ok(false),
+        Err(e) => Err(StoreError::Backend(e.to_string())),
     }
 }

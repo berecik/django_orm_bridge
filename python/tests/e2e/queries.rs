@@ -15,6 +15,7 @@ use serde_json::Value;
 fn store(rows: &[Value], expressions: &[Value]) -> MemoryStore {
     let store = MemoryStore::new(django_models::registry());
     store.load_parity_rows(rows).expect("the rows load");
+    store.mark_all_complete().expect("every row is loaded");
     for member in ["product_count", "cheap_count", "top_price"] {
         let values = expressions.iter().map(|e| (e["pk"].clone(), e[member].clone()));
         store.load_expression_json("shop.Shop", member, values).expect("the values load");
@@ -44,6 +45,6 @@ async fn the_memory_store_answers_as_django() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    assert!(queries.len() > 80);
+    assert!(queries.len() > 170);
     println!("queries: {} queries answered as Django", queries.len());
 }

@@ -27,21 +27,39 @@
 //!   whose condition is unknown is not returned (`exclude(member=x)` drops the rows where the
 //!   member is NULL).
 //! - **`in`.** `in []` matches nothing; `Not(in [])` matches every row; a `null` in the list is
-//!   dropped (as Django drops `None`).
-//! - **Text.** The case-insensitive lookups compare as Django does on PostgreSQL, `UPPER(a)` with
-//!   `UPPER(b)`: each code point by Unicode's *simple* upper-case mapping (a code point whose
-//!   upper case is not one code point stays as it is; no context: a final sigma is a sigma). A SQL
-//!   store uses the database's `UPPER`, which follows its locale: with a libc collation
-//!   (`en_US.utf8`) that is the simple mapping; with an ICU collation `upper('ß')` is `SS` and
-//!   the stores differ. `contains`/`startswith`/`endswith` match literally: `%`, `_` and `\` are
+//!   refused (`validate`: use `isnull`), because Django gives it two meanings (see the table
+//!   below).
+//! - **Text.** `exact` (and `in`, `gt`...) compare text as it is, code point by code point (no
+//!   collation, no normalisation). The case-insensitive lookups compare as Django does on
+//!   PostgreSQL, `UPPER(a)` with `UPPER(b)`: each code point by Unicode's *simple* upper-case
+//!   mapping (`UnicodeData.txt`; one code point to one; a code point without one stays; no
+//!   context: a final sigma is a sigma), in the Unicode version of the Rust toolchain's tables
+//!   (17.0 on Rust 1.94 to 1.96). A SQL store uses the database's `UPPER`, which follows its
+//!   locale and its C library's tables: with a libc collation (`en_US.utf8`) that is the simple
+//!   mapping of the library's Unicode version, so letters added in recent versions (Unicode 16
+//!   and 17) can differ; with an ICU collation `upper('ß')` is `SS` and the stores differ. `contains`/`startswith`/`endswith` match literally: `%`, `_` and `\` are
 //!   no wildcards. Ordering text and `gt`/`lt` on text follow the store's collation: a SQL store
 //!   the database's, the in-memory store code point order. **These can differ** (accents, case),
 //!   so a query that orders or compares text gives the same rows everywhere only where both
 //!   orders agree.
 //! - **Values.** Datetimes compare as instants whatever their offset; decimals numerically, and a
-//!   decimal value is never rounded to the field's scale (`price="0.001"` does not match `0.00`);
-//!   a JSON field's `exact` compares numbers numerically (`1` equals `1.0`), as `jsonb` does.
-//! - **Ordering.** NULLs come last ascending and first descending, as PostgreSQL orders them. The
+//!   decimal value is never rounded to the field's scale (`price="0.001"` does not match `0.00`;
+//!   a value beyond 28 significant digits, which Django would accept, is refused); a float `-0.0`
+//!   equals `0.0`; a JSON field's `exact` compares numbers numerically (`1` equals `1.0`), as
+//!   `jsonb` does. `range` is inclusive at both ends (reversed bounds match nothing); `dwithin` and
+//!   `distance_lte` are inclusive (`<=`).
+//! - **Refused values.** A NUL character in text (or in a JSON value), which PostgreSQL cannot
+//!   store; a non-finite float; `null` as a value (`isnull` instead); a value not of the field's
+//!   kind or out of an integer's width.
+//! - **Limits.** At most [`MAX_NODES`] condition nodes (an `in` list is one node), nesting at
+//!   most [`MAX_DEPTH`] deep, an `in` list of at most [`MAX_IN`] values, at most [`MAX_ORDER`]
+//!   ordering keys, an offset and a limit at most [`MAX_SLICE`] (2^63-1). Every store refuses the
+//!   same queries ([`QueryError::TooLarge`]).
+//! - **Ordering.** Numbers, decimals, dates, times and datetimes by value (instants), booleans
+//!   `false` before `true`, text by the store's collation (below), UUIDs by their canonical
+//!   lower-case text (PostgreSQL's byte order). A field holding an address, JSON, a geometry, bytes
+//!   or a project type cannot be an ordering key ([`QueryError::NotOrderable`]): the stores order
+//!   them differently. NULLs come last ascending and first descending, as PostgreSQL orders them. The
 //!   keys are the query's, else the model's `Meta.ordering` ([`Query::effective_order`]); every
 //!   store then orders by the primary key as the last key, so rows equal on every key, and the
 //!   slice of an unordered query, come in the same order in every store and on every run.
@@ -62,6 +80,10 @@
 //!   `dwithin` in metres on a geometry column in SRID 4326 is an extension: Django refuses it. The
 //!   in-memory store computes on the sphere for both, so on a geography column it can differ from
 //!   a SQL store by up to about 0.5 % near a threshold.
+//! - **A store that holds part of the rows** (a cache) answers [`crate::StoreError::NotCached`],
+//!   naming the model, when a relation step or a cascade needs every row of a model it does not
+//!   hold in full; never a result computed from incomplete data.
+//! - **Writes.** See [`crate::Store`]: each write is a named Django operation.
 //! - **Checks.** A store calls [`Query::check`] before it runs a typed query (a non-finite float,
 //!   say, is refused there) and [`RawQuery::validate`] on a query read from JSON.
 //!
@@ -80,6 +102,9 @@
 //! | `filter(rel__isnull=False)` | `via(rel, All)` |
 //! | `exclude(rel__f=v)` | `Not(via(rel, f = v))` |
 //! | `exclude(rel__a=x, rel__b=y)` (multi-valued `rel`) | `Not(via(rel, a = x) & via(rel, b = y))`, **not** `Not(via(rel, a = x & b = y))` |
+//! | `filter(f__in=[None, a, ...])` | `f in [a, ...]` (Django drops the None) |
+//! | `exclude(f__in=[None, a, ...])` | `Not(f in [a, ...] \| f isnull)` (Django: `NOT (f IN (...) OR f IS NULL)`) |
+//! | `exclude(f__in=[None])` | `Not(f isnull)` |
 //!
 //! A Django queryset that filters across a multi-valued relation repeats a row per matching related
 //! row unless it is `distinct()`; the stores answer as its `distinct()` form. The translator of
@@ -400,6 +425,82 @@ pub enum QueryError {
         "{model}: the query is ordered by Meta.ordering, which is not carried to Rust ({reason}); order it explicitly"
     )]
     OrderingNotCarried { model: String, reason: String },
+    /// Beyond a limit of the contract ([`MAX_NODES`], [`MAX_DEPTH`], [`MAX_IN`], [`MAX_ORDER`],
+    /// [`MAX_SLICE`]): every store refuses the same queries.
+    #[error("the query is too large: {0}")]
+    TooLarge(String),
+    /// Ordering by a field whose order the stores do not share (an address, JSON, a geometry,
+    /// bytes, a project type).
+    #[error("{model}.{name}: a {kind:?} field cannot be an ordering key")]
+    NotOrderable {
+        model: String,
+        name: String,
+        kind: FieldKind,
+    },
+}
+
+/// The most condition nodes a query may have (every lookup, `via`, `and`, `or`, `not` and `all`
+/// counts one; an `in` list is one node).
+pub const MAX_NODES: usize = 1_000;
+/// The deepest nesting of conditions (`not`, `and`, `or` and `via` each add a level).
+pub const MAX_DEPTH: usize = 32;
+/// The most values in one `in` list.
+pub const MAX_IN: usize = 100_000;
+/// The most ordering keys.
+pub const MAX_ORDER: usize = 1_000;
+/// The largest offset and limit: PostgreSQL's `bigint`.
+pub const MAX_SLICE: u64 = i64::MAX as u64;
+
+/// The size limits, checked without recursion, so a query of any shape is refused before
+/// anything walks it.
+fn check_size(raw: &RawQuery) -> Result<(), QueryError> {
+    if raw.offset > MAX_SLICE || raw.limit.is_some_and(|l| l > MAX_SLICE) {
+        return Err(QueryError::TooLarge(format!(
+            "an offset or a limit above {MAX_SLICE}"
+        )));
+    }
+    if raw.order.len() > MAX_ORDER {
+        return Err(QueryError::TooLarge(format!(
+            "more than {MAX_ORDER} ordering keys"
+        )));
+    }
+    let Some(cond) = &raw.filter else {
+        return Ok(());
+    };
+    let mut stack = vec![(cond, 1usize)];
+    let mut nodes = 0;
+    while let Some((cond, depth)) = stack.pop() {
+        nodes += 1;
+        if nodes > MAX_NODES {
+            return Err(QueryError::TooLarge(format!(
+                "more than {MAX_NODES} condition nodes"
+            )));
+        }
+        if depth > MAX_DEPTH {
+            return Err(QueryError::TooLarge(format!(
+                "conditions nested deeper than {MAX_DEPTH}"
+            )));
+        }
+        match cond {
+            Cond::And(parts) | Cond::Or(parts) => {
+                stack.extend(parts.iter().map(|p| (p, depth + 1)))
+            }
+            Cond::Not(inner) => stack.push((inner, depth + 1)),
+            Cond::Via { cond, .. } => stack.push((cond, depth + 1)),
+            Cond::Lookup {
+                op: Op::In, value, ..
+            }
+            | Cond::Member {
+                op: Op::In, value, ..
+            } if value.as_array().is_some_and(|v| v.len() > MAX_IN) => {
+                return Err(QueryError::TooLarge(format!(
+                    "an in list of more than {MAX_IN} values"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
@@ -641,6 +742,7 @@ impl RawQuery {
             relations: M::RELATIONS,
             expressions: M::EXPRESSIONS,
         };
+        check_size(&self)?;
         let mut raw = self.canonical();
         if let Some(cond) = raw.filter.take() {
             raw.filter = Some(model.check(cond, None)?);
@@ -759,7 +861,21 @@ impl Model<'_> {
 
     fn check_order(&self, key: &Order) -> Result<(), QueryError> {
         match key {
-            Order::Field { name, .. } => self.field(name).map(|_| ()),
+            Order::Field { name, .. } => {
+                let meta = self.field(name)?;
+                use FieldKind as K;
+                if matches!(
+                    meta.kind,
+                    K::Ip | K::Json | K::Geometry { .. } | K::Bytes | K::Other
+                ) {
+                    return Err(QueryError::NotOrderable {
+                        model: self.label.to_owned(),
+                        name: name.clone(),
+                        kind: meta.kind,
+                    });
+                }
+                Ok(())
+            }
             Order::Member { name, .. } => self.member(name).map(|_| ()),
             Order::Distance { field, point, .. } => {
                 let meta = self.field(field)?;
@@ -844,11 +960,11 @@ fn check_lookup(
             Value::Bool(_) => Ok(value),
             other => Err(bad(&other, "true or false")),
         },
-        // Django drops None from an `in` list
+        // a None in an `in` list is refused: Django drops it from a filter but not under
+        // negation (see the module documentation), so the condition says which it means
         Op::In => match &value {
             Value::Array(items) => items
                 .iter()
-                .filter(|v| !v.is_null())
                 .map(one)
                 .collect::<Result<_, _>>()
                 .map(Value::Array),
@@ -911,7 +1027,8 @@ fn canonical_value(kind: FieldKind, value: &Value) -> Option<Value> {
         }
         K::Float => Value::from(value.as_f64().filter(|f| f.is_finite())?),
         K::Bool => Value::Bool(value.as_bool()?),
-        K::Text | K::File => Value::String(text?.to_owned()),
+        // PostgreSQL cannot store a NUL character in text
+        K::Text | K::File => Value::String(text.filter(|t| !t.contains('\0'))?.to_owned()),
         // never rounded: a value with more places than the field's scale keeps them (Django
         // compares the value as given)
         K::Decimal { scale } => {
@@ -932,6 +1049,7 @@ fn canonical_value(kind: FieldKind, value: &Value) -> Option<Value> {
             time.to_value(kind)
         }
         K::Uuid => Value::String(text?.parse::<Uuid>().ok()?.to_string()),
+        K::Json | K::Other if has_nul(value) => return None,
         K::Json | K::Other => value.clone(),
         K::Bytes => {
             let bytes = value.as_array()?;
@@ -943,6 +1061,25 @@ fn canonical_value(kind: FieldKind, value: &Value) -> Option<Value> {
         K::Geometry { .. } => json(&serde_json::from_value::<Geometry>(value.clone()).ok()?),
         K::Ip => Value::String(text?.parse::<std::net::IpAddr>().ok()?.to_string()),
     })
+}
+
+/// Whether a JSON value holds a NUL character in a string (or a key), which PostgreSQL refuses.
+fn has_nul(value: &Value) -> bool {
+    let mut stack = vec![value];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::String(t) if t.contains('\0') => return true,
+            Value::Array(items) => stack.extend(items),
+            Value::Object(map) => {
+                if map.keys().any(|k| k.contains('\0')) {
+                    return true;
+                }
+                stack.extend(map.values());
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// A datetime, date or time value read as the model's fields read them.

@@ -41,7 +41,7 @@ RUST_VERSION = "1.94"
 # The SeaORM line and features of the support crate (`rust/Cargo.toml`), plus decimals.
 SEA_ORM_VERSION = "1.1.20"
 SEA_ORM_FEATURES = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-chrono", "with-json", "with-uuid",
-                    "with-ipnetwork", "with-rust_decimal"]
+                    "with-ipnetwork", "postgres-array", "with-rust_decimal"]
 
 # The crate's own top-level modules, which an app module must not shadow.
 _CRATE_MODULES = (GENERATED_DIR.removeprefix("src/"), CUSTOM_DIR.removeprefix("src/"))

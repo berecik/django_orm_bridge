@@ -444,5 +444,6 @@ pub fn store() -> django_orm_bridge::MemoryStore {
         [serde_json::json!({"id": 1, "author_id": 2})],
     )
     .unwrap();
+    s.mark_all_complete().unwrap();
     s
 }
