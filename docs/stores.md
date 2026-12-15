@@ -45,7 +45,13 @@ work: its writes are kept when it succeeds and undone when it fails (`SeaOrmStor
 a savepoint inside one; `MemoryStore`: a journal of the unit's writes, undone when it fails,
 panics or is dropped; units run one at a time, and every write waits while a unit is open, so an
 undo overwrites nothing). A unit nested in a unit (on the store the outer unit is given) is a
-savepoint on both stores: its failure undoes its own writes and the outer unit goes on. The default refuses, so a store of
+savepoint on both stores: its failure undoes its own writes and the outer unit goes on.
+`MemoryStore` has no isolation: a read during a unit sees the unit's writes, which are undone if
+the unit fails. Inside a unit, write through the store the unit is given: a write on the store
+itself would wait for the unit to end, so it is refused (`StoreError::Refused`). A write that
+panics inside a unit is undone with the unit and the store works on. `Query::select_for_update()`
+locks the rows a `list` reads until the end of the transaction (`SeaOrmStore`: `FOR UPDATE`;
+`MemoryStore` needs no lock: units run one at a time). The default refuses, so a store of
 0.4 builds unchanged; `serve` needs it for every write. They return
 futures that are `Send` except on `wasm32` (`MaybeSend`), so code generic over `S: Store` can be
 spawned on a multi-threaded Tokio runtime and still builds for the browser; an implementation

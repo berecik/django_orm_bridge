@@ -137,7 +137,8 @@ The policy of the example's server (an author reads the catalogue and writes the
 
 <!-- from: examples/library/app/src/bin/server.rs -->
 ```rust
-/// Every author reads the catalogue; an author writes their own books, and only those.
+/// Every author reads the catalogue; an author writes their own books, and only those. A book's
+/// key is the database's (an `AutoField`): a client may not choose it, by default.
 fn policy() -> Policy<Caller> {
     let own = |me: &Caller| Some(book::fields::AUTHOR_ID.exact(me.author));
     Policy::deny_all()
@@ -182,8 +183,11 @@ The front: the same models and calls, on a `RemoteStore` (spawn its driver;
   cascades into.
 - Name an `@expression` member (`.expression::<M>("name")`) only if its value over all rows may
   be seen. Secret fields never cross, whatever the policy.
-- A field `New` holds plainly cannot be `set_on_insert` for a typed client: check it with the
-  insert rule instead.
+- `set_on_insert` forces the server's value on an insert; a field `New` holds plainly cannot be
+  `readonly_fields` alone for a typed client: check it with the insert rule instead.
+- Keys the database assigns are the service's: a typed client inserts with `id: None`; a key it
+  chooses is refused unless the policy says `.client_keys::<M>()`. Bulk writes act only on rows
+  the caller may read.
 
 The protocol, every builder method, the limits and the security checklist:
 `${CLAUDE_PLUGIN_ROOT}/docs/remote.md`; a server and a client that run:

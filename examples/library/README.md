@@ -216,7 +216,8 @@ their own books only:
 
 <!-- from: examples/library/app/src/bin/server.rs -->
 ```rust
-/// Every author reads the catalogue; an author writes their own books, and only those.
+/// Every author reads the catalogue; an author writes their own books, and only those. A book's
+/// key is the database's (an `AutoField`): a client may not choose it, by default.
 fn policy() -> Policy<Caller> {
     let own = |me: &Caller| Some(book::fields::AUTHOR_ID.exact(me.author));
     Policy::deny_all()

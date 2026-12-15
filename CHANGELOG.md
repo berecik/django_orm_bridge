@@ -59,23 +59,33 @@ features that are off by default.
     `delete` rules per model as narrowing conditions of the caller's context, `expression`,
     `readonly_fields`, `set_on_insert`, `max_rows`, `allow_all` for tests and trusted callers);
     `Policy::apply`, the pure plan of a request: reads narrowed (ANDed), the target's read rule
-    inside every relation step (a rule that itself crosses a relation composes: `serve` resolves
-    the inner step to keys first), `@expression` members only when named. Fields the server
-    owns: `set_on_insert` forces its value on an insert; a read-only field (or one set on insert)
-    may be sent unchanged on an update but not changed, and only on a row the caller may read;
-    on an insert a read-only field is the store's. `Q::all()`;
+    inside every relation step (a rule that itself crosses a relation composes as a step inside
+    the step, which the store evaluates in the same query: no row fetched, no cap on rows; each
+    model's rule built once per request), `@expression` members only when named; `update_where`
+    and `delete_where` narrowed by the write rule and the read rule, so a bulk write's condition
+    cannot probe rows the caller may not read. Fields the server owns: `set_on_insert` forces its
+    value on an insert; a read-only field (or one set on insert) may be sent unchanged on an
+    update but not changed, and only on a row the caller may read; on an insert a read-only
+    field is the store's. Keys the database assigns are the service's: an insert naming one, or
+    a `save` that does not update, is refused (`<label>: the key is assigned by the service`)
+    unless `client_keys::<M>()` allows it. `Q::all()`;
   - `serve(transport, &store, &models, &policy, ctx, Limits)`: one connection. The handshake;
     requests planned by the policy and carried out concurrently (32 at once, counting the
     answers the peer has not taken, then back-pressure; the requests already started run on
     while an answer waits); a peer that takes no answer within `Limits::send_timeout` (30 s)
     loses the connection; when a connection ends, its requests still running fail at their next
     store call and their units are rolled back. Writes in one atomic unit, checked on the stored
-    rows and undone on refusal; a write's answer shows the row only when the caller may read it,
-    checked in that unit (`{"row":null}` otherwise, `NotCached` on the client), and
+    rows (locked, `FOR UPDATE` on `SeaOrmStore`; a `save` decides between update and insert on
+    the locked row and inserts with an `INSERT`) and undone on refusal; a write's answer shows the
+    row only when the caller may read it, checked in that unit (`{"row":null}` otherwise,
+    `StoreError::NotShown` on the client), and
     `update_where` and deletes count only rows the caller may read; a row outside the narrowing
     answered as a missing one; a `list` over `max_rows` refused; a message over 1 MiB closing the
-    connection with the reason (`{"closing": ...}`); `Limits::on_error`, the operator's hook for
-    every error whole, before it is reduced for the wire. A delete
+    connection with the reason (`{"closing": ...}`); `Limits::relation_steps` (16) bounding the
+    relation steps of one request, the policy's included, before any store call;
+    `Limits::hello_timeout` (30 s) and `Limits::idle_timeout` (none); `Limits::on_error`, the
+    operator's hook for every error whole, before it is reduced for the wire (`ErrorEvent`: the
+    connection's number, the request's id, the error). A delete
     checks, in the same unit and before it deletes, every row its `on_delete` rules reach
     (CASCADE: within that model's delete rule; SET_NULL/SET_DEFAULT: its update rule before and
     after, the field not fixed; the link rows of a many-to-many table Django created follow
@@ -88,9 +98,18 @@ features that are off by default.
 - **Support crate**: `Store::atomic(unit)` and the trait `AtomicUnit`, one atomic unit of work
   (`SeaOrmStore`: a transaction; `MemoryStore`: a journal of the unit's writes, undone on
   failure, panic or drop, every write waiting while a unit is open; a unit nested in a unit is a
-  savepoint on both); the default refuses, so a store of 0.4 builds unchanged.
+  savepoint on both); the default refuses, so a store of 0.4 builds unchanged. On `MemoryStore`
+  a write on the store itself inside one of its units is refused (it would wait forever), and a
+  write that panics in a unit is undone with it. `Query::select_for_update` (`RawQuery::for_update`,
+  never on the wire). A relation step inside a step in a store's own query (`Query::check`; a
+  query read from data still crosses one relation): `RelationMeta::target_relations`, which the
+  generator writes. `FieldMeta::generated`, a key the database assigns, which the generator
+  writes. `StoreError::NotShown`.
 - **The generated crate**: `src/remote.rs` behind its feature `remote` (`dispatch`, `Models`,
-  `SCHEMA`, `models()`); a new `Cargo.toml` has the features `remote`, `remote-tokio` and
+  `SCHEMA`, `MIGRATIONS`, `models()`): `SCHEMA`, which the handshake compares, is a sha256 of the
+  description the crate was generated from and of the support crate's minor version, so crates
+  whose generated code means anything different refuse each other; `MIGRATIONS` is the
+  migrations' hash `ensure_schema` checks; a new `Cargo.toml` has the features `remote`, `remote-tokio` and
   `remote-web`, an existing one is told the line to add. The generated parity test has a second
   test through a `RemoteStore` with the feature `remote`. A new crate's `AGENTS.md` describes the
   data API.

@@ -62,14 +62,24 @@ that does not use it needs steps 1, 4 and 5; the others say what changed around 
    ([types-and-settings.md](types-and-settings.md#secret-fields)); it then goes into the JSON form
    and onto the wire.
 5. **Regenerate** (`generate`, then `generate --check` in CI). The generated files change: each
-   field with Django's `max_length` gets `.max_length(n)` in its model's `FIELDS`, `lib.rs` calls
-   `remote_module!()`, and `src/remote.rs` is new. No created-once file is touched.
+   field with Django's `max_length` gets `.max_length(n)` in its model's `FIELDS`, a key the
+   database assigns `.generated()`, each relation `.target_relations(|| <target>::RELATIONS)`,
+   `lib.rs` calls `remote_module!()`, and `src/remote.rs` is new. No created-once file is touched.
+   `src/remote.rs` has two hashes: `remote::SCHEMA`, which the data API's handshake compares, is
+   a hash of the whole description (it changes with any member, setting or generator release, not
+   only with a migration); `remote::MIGRATIONS` is `SCHEMA_VERSION.hash`, the migrations' names,
+   which `ensure_schema` compares with the database, as in 0.4.
 6. **A query read from data** (`RawQuery::validate`, a `Query<M>` deserialised: a query a client
    sent) cannot order by a secret field any more (`QueryError::Secret`); and `validate` checks the
    condition before folding it, so a part the folding drops (`or` with `all`) must be valid too.
    A store's own typed query is unchanged.
 7. **A store of your own** builds unchanged: `Store::atomic` has a default that refuses. To serve
-   the store through `serve`, implement `atomic` (every write runs in one unit).
+   the store through `serve`, implement `atomic` (every write runs in one unit), lock the rows a
+   `list` reads when its query says `for_update` (`Query::select_for_update`) if the store has
+   concurrent transactions, and evaluate a relation step inside a step (a server's narrowing:
+   `RelationMeta::target_relations` gives the target's relations). Hand-written models give
+   `.target_relations(...)` to the relations a policy's narrowing crosses and `.generated()` to a
+   key the database assigns.
 8. **A script that read `generate`'s output** for `kept: ... (its model is gone)` reads the
    warning on stderr now (step 3).
 9. **To use the data API**: add the features (step 2), write a server with `serve` and a
