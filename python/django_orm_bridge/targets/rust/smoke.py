@@ -24,6 +24,9 @@ def _value(entity, f: dict, place: str) -> str:
 
 
 def _sample(entity, f: dict, n: int) -> str:
+    """The field's sample: the one `ORM_BRIDGE['SAMPLES']` gives, else the n-th of its type."""
+    if f.get("sample") is not None:
+        return types.sample_override({**f, "model": entity.label}, f["sample"])
     return types.sample({**f, "model": entity.label}, n)
 
 
@@ -64,12 +67,18 @@ def _order(entities: dict, skipped: set[str]) -> list[str]:
 
 
 def _skipped(entities: dict) -> tuple[set[str], list[str]]:
-    """The models not inserted, and the comments saying why."""
+    """The models not inserted, and the comments saying why (and a line the test prints naming
+    what `ORM_BRIDGE['SMOKE_SKIP']` left out)."""
     unmanaged = sorted(label for label, e in entities.items() if not e.desc["managed"])
     skipped, comments = set(unmanaged), []
     if unmanaged:
         comments += [f"// Not inserted: {', '.join(unmanaged)}. Their models say managed = False:",
                      "// Django does not create their tables, which may not take inserts."]
+    asked = sorted(label for label, e in entities.items() if e.desc.get("smoke_skip") and label not in skipped)
+    comments += [f"// Not inserted: {label} (ORM_BRIDGE['SMOKE_SKIP'])." for label in asked]
+    skipped |= set(asked)
+    before = set(skipped)
+    order = list(asked)
     changed = True
     while changed:
         changed = False
@@ -77,8 +86,18 @@ def _skipped(entities: dict) -> tuple[set[str], list[str]]:
             missing = sorted(t for t in _required(entity) if t in skipped and t != label)
             if label not in skipped and missing:
                 skipped.add(label)
+                order.append(label)
                 comments.append(f"// Not inserted: {label}, which needs a row of {', '.join(missing)}.")
                 changed = True
+    if asked:
+        named = ", ".join(label for label in order if label in asked or label not in before)
+        comments.append(f'println!("smoke: skipped {named} (ORM_BRIDGE[\'SMOKE_SKIP\'] and what needs them)");')
+    for label, entity in sorted(entities.items()):
+        checks = entity.desc.get("check_constraints") or []
+        if checks and label not in skipped and not any(f.get("sample") is not None for f in entity.desc["fields"]):
+            comments.append(f"// {label} has check constraints ({', '.join(c['name'] for c in checks)}) and no sample "
+                            "in ORM_BRIDGE['SAMPLES']: the invented values may break them (set SAMPLES, or SMOKE_SKIP "
+                            "the model).")
     return skipped, comments
 
 
@@ -145,7 +164,7 @@ def _block(entity, entities: dict, row: dict[str, str], inserted: set[str], poin
         lines.append(f'    assert_eq!(&found.{name}, {values}.{name}.as_ref(), "{label}.{f["name"]}");')
     plain = [(n, f) for n, f in enumerate(entity.desc["fields"], start=1)
              if f is not pk and f["column"] not in relations and not f["auto_now"] and not f["auto_now_add"]
-             and not f["unique"] and f["name"] not in pointed]
+             and not f["unique"] and f["name"] not in pointed and f.get("sample") is None]
     plain.sort(key=lambda p: _sample(entity, p[1], p[0]) == _sample(entity, p[1], p[0] + 1))
     if not plain:
         lines.append("    // no column but keys to update")

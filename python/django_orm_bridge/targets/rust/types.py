@@ -5,8 +5,11 @@ the model builds without SeaORM; the full path also keeps SeaORM's derive from g
 from the name (it would take `DateTime` for a timestamp without a time zone)."""
 
 import datetime
+import decimal
 import ipaddress
+import json
 import re
+import uuid
 from dataclasses import dataclass
 from typing import Callable
 
@@ -411,6 +414,87 @@ def serde_attrs(field: dict, rust_name_: str) -> list[str]:
     else:
         attrs.append(f"with = {rust_string(with_)}")
     return attrs
+
+
+_INT_BITS = {"i16": 16, "i32": 32, "i64": 64}
+_PY_NAMES = {"i16": "an int", "i32": "an int", "i64": "an int", "f64": "a float", "bool": "a bool", "String": "a str",
+             DECIMAL: "a decimal", DATE: "a date", DATETIME: "a datetime", TIME: "a time", UUID: "a UUID",
+             JSON: "a JSON value"}
+
+
+def _override(field: dict, constant: dict) -> str:
+    """The Rust value of a sample given in `ORM_BRIDGE['SAMPLES']`, checked against the field's type."""
+    rust = entry(field).rust
+    value, typed = constant.get("value"), constant.get("type")
+    name = _PY_NAMES.get(rust)
+    if name is None or _find(field)[1] is not _BUILT_IN.get(_find(field)[0]) and not field.get("target_class"):
+        raise TargetError(f"{where(field)}: no sample override for a {field['class']} field")
+
+    def wrong():
+        shown = repr(value) if typed is None else f"{typed} {value}"
+        return TargetError(f"{where(field)}: the sample {shown} is not {name}")
+
+    if rust in _INT_BITS:
+        if typed or not isinstance(value, int) or isinstance(value, bool):
+            raise wrong()
+        bits = _INT_BITS[rust]
+        if not -(2 ** (bits - 1)) <= value < 2 ** (bits - 1):
+            raise TargetError(f"{where(field)}: the sample {value} does not fit {rust}")
+        return str(value)
+    if rust == "f64":
+        if typed or not isinstance(value, (int, float)) or isinstance(value, bool):
+            raise wrong()
+        return repr(float(value))
+    if rust == "bool":
+        if typed or not isinstance(value, bool):
+            raise wrong()
+        return "true" if value else "false"
+    if rust == "String":
+        if typed or not isinstance(value, str):
+            raise wrong()
+        limit = field.get("max_length")
+        if limit is not None and len(value) > limit:
+            raise TargetError(f"{where(field)}: the sample {value!r} does not fit max_length {limit}")
+        return f"{rust_string(value)}.to_string()"
+    if rust == DECIMAL:
+        try:
+            number = decimal.Decimal(value) if typed in (None, "decimal") and isinstance(value, str) else None
+        except decimal.InvalidOperation:
+            number = None
+        if number is None or not number.is_finite():
+            raise wrong()
+        places = decimal_places(field)
+        if -number.as_tuple().exponent > places:
+            raise TargetError(f"{where(field)}: the sample {value} has more than {places} decimal places")
+        return f"Decimal::new({int(number.scaleb(places))}, {places})"
+    if rust == DATE and typed == "date":
+        d = datetime.date.fromisoformat(value)
+        return f"Date::from_ymd_opt({d.year}, {d.month}, {d.day}).unwrap()"
+    if rust == DATETIME and typed == "datetime":
+        moment = datetime.datetime.fromisoformat(value)
+        if moment.tzinfo is None:
+            raise TargetError(f"{where(field)}: the sample {value} has no time zone")
+        return f"{DATETIME}::parse_from_rfc3339({rust_string(moment.isoformat())}).unwrap()"
+    if rust == TIME and typed == "time":
+        t = datetime.time.fromisoformat(value)
+        return f"Time::from_hms_micro_opt({t.hour}, {t.minute}, {t.second}, {t.microsecond}).unwrap()"
+    if rust == UUID and typed == "uuid":
+        return f"Uuid::from_u128({uuid.UUID(value).int})"
+    if rust == JSON and not typed:
+        return f"serde_json::json!({json.dumps(value, ensure_ascii=False)})"
+    raise wrong()
+
+
+def sample_override(field: dict, constant: dict) -> str:
+    """A field's sample from `ORM_BRIDGE['SAMPLES']` (the description's `"sample"`), `Some(...)`
+    for a nullable field; None only where the field may be NULL."""
+    if constant.get("value") is None and "type" not in constant:
+        if not field["null"]:
+            name = _PY_NAMES.get(entry(field).rust, "a value")
+            raise TargetError(f"{where(field)}: the sample None is not {name} (the field is not nullable)")
+        return "None"
+    value = _override(field, constant)
+    return f"Some({value})" if field["null"] else value
 
 
 def sample(field: dict, n: int) -> str:

@@ -38,6 +38,17 @@ would not catch a lossy parse, nor tell `-0.0` from `0.0`.
   advance). Unmanaged models are not inserted.
   A model that needs a row of itself, or a cycle of non-nullable relations, stops generation:
   `smoke test: cycle of required relations through <models>`.
+  The invented samples (`1`, `"1"`, a date in 2000, ...) know nothing of a model's
+  `CheckConstraint`s: a model with check constraints and no sample given carries a comment saying
+  so (the description lists them as `"check_constraints"`). Give a field its sample with
+  `ORM_BRIDGE["SAMPLES"] = {"app.Model.field": value}` (an `int`, `float`, `bool`, `str`,
+  `Decimal` or decimal text, `date`, aware `datetime`, `time`, `UUID`, a JSON value, or `None` for
+  a nullable field), checked against the field's Rust type at generation
+  (`<app.Model>.<field>: the sample 'x' is not an int`, `... does not fit i32`, `... does not fit
+  max_length 64`, `... has more than 2 decimal places`); a field with a given sample is not the
+  column the test updates. Leave a model out with `ORM_BRIDGE["SMOKE_SKIP"] = ["app.Model"]`: the
+  test says so in a comment and prints `smoke: skipped <models> (...)`, the models that need a row
+  of it included.
 - **`tests/parity.rs`** checks that the generated bodies compute what Python computes. Write the
   Python values with `manage.py orm_bridge parity --out parity.json` on a database with rows, then
   run `BRIDGE_PARITY_FILE=parity.json BRIDGE_MEDIA_URL=<MEDIA_URL> DATABASE_URL=<same database>

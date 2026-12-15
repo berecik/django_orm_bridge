@@ -65,3 +65,13 @@ class X(models.Model):
     that an X protects even when the same delete would remove that X through `a`."""
     a = models.ForeignKey(Holder, on_delete=models.CASCADE, related_name="as_a")
     b = models.ForeignKey(Holder, on_delete=models.PROTECT, related_name="as_b")
+
+
+class Limited(models.Model):
+    """A check constraint the smoke test's invented values break (its `level` sample would be 1):
+    the example settings give the field a sample (`ORM_BRIDGE['SAMPLES']`)."""
+    level = models.IntegerField()
+    note = models.CharField(max_length=16, default="")
+
+    class Meta:
+        constraints = [models.CheckConstraint(condition=models.Q(level__gte=10), name="level_at_least_10")]

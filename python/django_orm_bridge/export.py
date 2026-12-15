@@ -43,6 +43,8 @@ def describe(using: str = "default") -> dict:
     exported = _exported_models()
     labels = {m._meta.label for m in exported}
     # checked even when no exported model has one
+    _samples()
+    model_entries("SMOKE_SKIP")
     for label, name in sorted(field_entries("SECRET_FIELDS").keys() & field_entries("NOT_SECRET_FIELDS").keys()):
         raise ExportError(f"{_model_named(label)._meta.label}.{name} is in both ORM_BRIDGE['SECRET_FIELDS'] and "
                           "ORM_BRIDGE['NOT_SECRET_FIELDS']")
@@ -142,6 +144,12 @@ def model_entries(key: str) -> set[str]:
             raise ExportError(f"ORM_BRIDGE['{key}'] names '{entry}', which is not an installed model")
         found.add(model._meta.label_lower)
     return found
+
+
+def _samples() -> dict[tuple[str, str], object]:
+    """`ORM_BRIDGE['SAMPLES']` by (model label in lower case, field name)."""
+    given = config().get("SAMPLES", {})
+    return {key: given[entry] for key, entry in field_entries("SAMPLES").items()}
 
 
 SECRET_ATTRIBUTE = "ORM_BRIDGE_SECRET_FIELDS"
@@ -387,11 +395,40 @@ def _migrated_pk(model, migrated):
         return None
 
 
+def _check_constraints(model) -> list[dict]:
+    """The model's `CheckConstraint`s: name, and the fields its condition names (sorted; every
+    field of the model when the condition is not a `Q`)."""
+    found = []
+    for constraint in model._meta.constraints:
+        if not isinstance(constraint, models.CheckConstraint):
+            continue
+        condition = getattr(constraint, "condition", None) or getattr(constraint, "check", None)
+        if isinstance(condition, models.Q):
+            fields = sorted(condition.referenced_base_fields)
+        else:
+            fields = sorted(f.name for f in model._meta.concrete_fields)
+        found.append({"name": constraint.name, "fields": fields})
+    return found
+
+
+def _sample(field, value, where: str) -> dict:
+    """A sample of `ORM_BRIDGE['SAMPLES']`, as a constant (the target checks it against the type)."""
+    typed = _typed(field, value)
+    if typed is not None:
+        return typed
+    try:
+        json.dumps(value)
+    except (TypeError, ValueError):
+        raise ExportError(f"{where}: the sample {value!r} of ORM_BRIDGE['SAMPLES'] has no JSON form") from None
+    return {"kind": "constant", "value": value}
+
+
 def _model(model, connection, labels, migrated) -> dict:
     meta = model._meta
     pk = _migrated_pk(model, migrated)
     own = [pk if pk is not None and f.primary_key else f for f in meta.local_fields]
     secrets = secret_fields(model)
+    samples = {name: value for (label, name), value in _samples().items() if label == meta.label_lower}
     return {
         "app": meta.app_label,
         "name": meta.object_name,
@@ -400,7 +437,13 @@ def _model(model, connection, labels, migrated) -> dict:
         "table": meta.db_table,
         "managed": meta.managed,
         "pk": meta.pk.attname,
-        "fields": [_field(f, connection, f"{meta.label}.{f.name}", f.name in secrets) for f in own],
+        "fields": [{**_field(f, connection, f"{meta.label}.{f.name}", f.name in secrets),
+                    # the smoke test's sample of ORM_BRIDGE['SAMPLES'], None for the invented one
+                    "sample": _sample(f, samples[f.name], f"{meta.label}.{f.name}") if f.name in samples else None}
+                   for f in own],
+        # the smoke test leaves the model out (ORM_BRIDGE['SMOKE_SKIP'])
+        "smoke_skip": meta.label_lower in model_entries("SMOKE_SKIP"),
+        "check_constraints": _check_constraints(model),
         "relations": [_relation(model, f, labels) for f in own if f.is_relation and f.remote_field],
         "many_to_many": [_many_to_many(model, f, labels) for f in meta.local_many_to_many],
         "reverse": _reverse(model, labels),

@@ -25,6 +25,10 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
   nullable only); `Debug` prints `<secret>` on `Model`, `New` and `Changes`; `FieldMeta::secret`
   and `Field::is_secret`. The stores still hold and filter by them; `save()` of an existing row
   leaves them as they are (`django_orm_bridge::secret`).
+- **Smoke test samples**: `ORM_BRIDGE["SAMPLES"]` gives a field's sample (checked against its
+  type at generation), `ORM_BRIDGE["SMOKE_SKIP"]` leaves a model out (named in the test's output),
+  and a model with check constraints and no sample carries a comment. The description lists a
+  model's `"check_constraints"`, its `"smoke_skip"` and a field's `"sample"`.
 - The description marks a model `"shared": true` (additive: format 2 stays; an older description
   reads as `false`); `explain --format json` has `"shared"`.
 

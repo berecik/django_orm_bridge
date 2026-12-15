@@ -228,7 +228,7 @@ def test_module_names(crate):
         "gis/mod.rs", "gis/post_gis_geometry_columns.rs", "gis/post_gis_spatial_ref_sys.rs",
         "mod.rs",
         "rules/album.rs", "rules/artist.rs", "rules/city.rs", "rules/country.rs", "rules/holder.rs",
-        "rules/keeper.rs", "rules/mod.rs", "rules/node.rs", "rules/passport.rs", "rules/person.rs", "rules/pet.rs",
+        "rules/keeper.rs", "rules/limited.rs", "rules/mod.rs", "rules/node.rs", "rules/passport.rs", "rules/person.rs", "rules/pet.rs",
         "rules/region.rs", "rules/song.rs", "rules/x.rs",
         "shapes/account.rs", "shapes/account_groups.rs", "shapes/account_user_permissions.rs", "shapes/area.rs",
         "shapes/base.rs", "shapes/child.rs", "shapes/club.rs", "shapes/defaults.rs", "shapes/membership.rs",
@@ -756,7 +756,9 @@ def test_the_custom_files_of_0_2_build_unchanged_in_both_builds(tmp_path):
                                manifest.read_text()))
     custom_before = {rel: text for rel, text in files_of(tmp_path).items() if rel.startswith("src/custom/")}
     generate(tmp_path)
-    assert {rel: text for rel, text in files_of(tmp_path).items() if rel.startswith("src/custom/")} == custom_before
+    # the custom files 0.2 created are unchanged (a model added since gets its own, new one)
+    after = files_of(tmp_path)
+    assert {rel: after[rel] for rel in custom_before} == custom_before
     (tmp_path / "tests/legacy.rs").write_text(LEGACY_TEST)
     for features in ((), SEAORM):
         result = cargo(tmp_path, "test", *features, "--test", "legacy", bridge_path=REPO / "rust", merged=True)
