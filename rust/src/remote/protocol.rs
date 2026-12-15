@@ -418,6 +418,14 @@ impl TryFrom<ResponseWire> for Response {
 /// the row, `Key (email)=(ada@example.com) already exists`, and the text is free: the constraint's
 /// name is not a separate, value-free part of it). The client reads them as fixed texts naming the
 /// request.
+///
+/// **The rule for a server** (and every text that crosses): the texts of
+/// [`WireError::Refused`], [`WireError::Unavailable`], [`WireError::NotCached`] (`what`),
+/// [`WireError::Stale`] (`pk`) and [`WireError::Query`] may quote only the caller's own request
+/// (a label, a field, a lookup, a value the caller sent), never a stored value, a value the
+/// server set (a default, a policy's narrowing) or a row the caller may not read. A refusal never
+/// says whether a row exists. The stores of this crate keep that rule today, since the values
+/// their messages quote come from the request; a server that adds its own refusals keeps it too.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
