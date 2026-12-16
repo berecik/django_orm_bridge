@@ -453,6 +453,24 @@ async fn nulls_and_stale_rows_on_the_database() {
     assert_eq!(raw(&memory, &allow_all(), frames()).await, expected);
     assert_eq!(memory.get::<shop::Model>(id).await.unwrap(), Some(first.clone()));
 
+    // the JSON value null of a NOT NULL JSONField is a value: a typed client saves it, on both
+    // stores, and the row reads back the same (what 0.5.0 did)
+    let mut nulled = through(&store, &allow_all(), (), async |r| r.get::<shop::Model>(id).await).await.unwrap().unwrap();
+    nulled.meta = serde_json::Value::Null;
+    assert!(serde_json::to_string(&nulled).unwrap().contains(r#""meta":null"#));
+    let saved = through(&store, &allow_all(), (), async |r| r.save(nulled.clone()).await).await.expect("JSON null is saved");
+    assert_eq!(saved.meta, serde_json::Value::Null);
+    let back = through(&store, &allow_all(), (), async |r| r.get::<shop::Model>(id).await).await.unwrap().unwrap();
+    assert_eq!((back.meta.clone(), back.name.clone()), (serde_json::Value::Null, first.name.clone()));
+    // read with its null, saved back unchanged
+    let again = through(&store, &allow_all(), (), async |r| r.save(back.clone()).await).await.expect("saved back");
+    assert_eq!(again.meta, serde_json::Value::Null);
+    let on_memory = through(&memory, &allow_all(), (), async |r| {
+        let saved = r.save(nulled.clone()).await?;
+        Ok::<_, StoreError>((saved.meta, r.get::<shop::Model>(id).await?.map(|s| s.meta)))
+    }).await;
+    assert_eq!(on_memory, Ok((serde_json::Value::Null, Some(serde_json::Value::Null))));
+
     // J: read, changed elsewhere (the store sets `changed`), then the first copy saved
     let policy = Policy::<()>::deny_all()
         .read::<shop::Model, _>(|_| Some(Q::all()))
@@ -477,7 +495,7 @@ async fn nulls_and_stale_rows_on_the_database() {
     assert!(again.changed < forged.changed);
     assert_eq!(store.get::<shop::Model>(id).await.unwrap(), Some(again));
     store.rollback().await.unwrap();
-    println!("0.5.1: a null for a NOT NULL field refused on both stores; a stale row saved, its auto fields the store's");
+    println!("0.5.1: a null for a NOT NULL field refused on both stores, the JSON null of a JSON field saved; a stale row saved, its auto fields the store's");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -166,8 +166,8 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert result.returncode == 0, result.stdout
     assert "warning" not in result.stdout, result.stdout
     assert ran_tests(result.stdout) == {"remote_serve": 7, "parity": 2}, result.stdout
-    assert ("0.5.1: a null for a NOT NULL field refused on both stores; a stale row saved, its auto fields the "
-            "store's") in result.stdout, result.stdout
+    assert ("0.5.1: a null for a NOT NULL field refused on both stores, the JSON null of a JSON field saved; a "
+            "stale row saved, its auto fields the store's") in result.stdout, result.stdout
     assert (f"remote serve: {n_queries} queries answered as Django through RemoteStore, serve and SeaOrmStore"
             in result.stdout), result.stdout
     assert f"websocket: {n_queries} queries answered as Django over a WebSocket on localhost" in result.stdout

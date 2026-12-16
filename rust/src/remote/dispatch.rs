@@ -129,8 +129,9 @@ fn query<M: BridgeModel>(raw: RawQuery) -> Result<Query<M>, StoreError> {
 /// A `New`, `Changes` or row of the request, read as `T` from a JSON object only, refused when it
 /// names a secret field (even as null): a secret never enters through a request (a row without
 /// it keeps the stored one). A `null` for a field that is not nullable is refused too
-/// ([`QueryError::BadJson`], naming the field), except for a key the database assigns
-/// ([`crate::FieldMeta::generated`]), where it asks for the next one.
+/// ([`QueryError::BadJson`], naming the field), except where `null` means something: a key the
+/// database assigns ([`crate::FieldMeta::generated`]) is asked for, and the JSON value `null` is a
+/// value of a JSON field.
 ///
 /// Only an object: serde reads a struct from an array too, by position, which would set a secret
 /// without naming its key. The keys checked are the ones serde accepts: a generated struct names
@@ -173,10 +174,9 @@ pub(crate) fn write_part<M: BridgeModel, T: DeserializeOwned>(
     // `Changes` holds each field as an `Option`, and so do the fields of a `New` with a default:
     // serde would read the null as `None`, and the request would be answered `ok` with nothing
     // written). A typed client leaves a field it does not give out of the JSON form.
-    // (A key the database assigns is the exception: null for it is "assign it", as before.)
     if let Some(field) = M::FIELDS
         .iter()
-        .find(|f| !f.nullable && !f.generated && map.get(f.name).is_some_and(Value::is_null))
+        .find(|f| null_is_absent(f) && map.get(f.name).is_some_and(Value::is_null))
     {
         return Err(QueryError::BadJson {
             model: M::LABEL.to_owned(),
@@ -185,6 +185,26 @@ pub(crate) fn write_part<M: BridgeModel, T: DeserializeOwned>(
         .into());
     }
     read::<M, T>(part, Value::Object(map))
+}
+
+/// Whether a `null` for `field` in a write can only mean "no value", so that it is refused: the
+/// field is not nullable and `null` is no value of its kind.
+///
+/// By kind, for a column that is NOT NULL:
+/// - [`FieldKind::Json`]: **the JSON value `null` is a value** of a `JSONField()` (a row holds
+///   `serde_json::Value::Null`, a typed client sends `"meta":null`, the database stores it): never
+///   refused.
+/// - [`FieldKind::Other`]: a class the project maps to a Rust type of its own, whose JSON form
+///   this crate does not know (it may be `null`): never refused.
+/// - a key the database assigns ([`FieldMeta::generated`]): `null` asks for the next one.
+/// - every other kind (integers, floats, booleans, text, decimals, dates and times, UUIDs, bytes,
+///   geometries, addresses, files): its JSON form is a number, a boolean, a string or an object,
+///   never `null`. (A float that is not finite has no JSON form and is written as `null` by
+///   `serde_json`: no value of the column, refused like any other `null`.)
+fn null_is_absent(field: &crate::model::FieldMeta) -> bool {
+    use crate::model::FieldKind;
+
+    !field.nullable && !field.generated && !matches!(field.kind, FieldKind::Json | FieldKind::Other)
 }
 
 /// The operation on the model `M` through `store`, as its typed call ([`RawQuery::validate`],

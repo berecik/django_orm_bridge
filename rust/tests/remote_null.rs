@@ -29,6 +29,8 @@ struct Todo {
     title: String,
     done: bool,
     note: Option<String>,
+    /// A `JSONField()`: not nullable, and the JSON value `null` is one of its values.
+    meta: serde_json::Value,
 }
 
 /// As the generator writes it: a field with a default is optional, and left out when not given.
@@ -42,6 +44,8 @@ struct NewTodo {
     done: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    meta: Option<serde_json::Value>,
 }
 
 /// As the generator writes it: every field optional, a nullable one `Option<Option<T>>`.
@@ -61,6 +65,8 @@ struct TodoChanges {
         deserialize_with = "note_de"
     )]
     note: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    meta: Option<serde_json::Value>,
 }
 
 fn note_ser<S: serde::Serializer>(value: &Option<Option<String>>, s: S) -> Result<S::Ok, S::Error> {
@@ -87,6 +93,7 @@ impl BridgeModel for Todo {
         FieldMeta::new("title", "title", FieldKind::Text, false),
         FieldMeta::new("done", "done", FieldKind::Bool, false),
         FieldMeta::new("note", "note", FieldKind::Text, true),
+        FieldMeta::new("meta", "meta", FieldKind::Json, false),
     ];
     const RELATIONS: &'static [RelationMeta] = &[];
     const ORDERING: DefaultOrdering = DefaultOrdering::Keys(&[]);
@@ -120,7 +127,8 @@ impl Dispatch for Todos {
 }
 
 fn stored() -> Value {
-    json!({"id": 1, "list_id": 3, "title": "milk", "done": false, "note": "two litres"})
+    json!({"id": 1, "list_id": 3, "title": "milk", "done": false, "note": "two litres",
+           "meta": {"a": 1}})
 }
 
 fn store() -> Arc<MemoryStore> {
@@ -203,7 +211,8 @@ fn refused_frames() -> Vec<(&'static str, &'static str, Value)> {
         "the row",
         "done",
         json!({"id": 1, "op": "save", "model": "todos.Todo",
-               "row": {"id": 1, "list_id": 3, "title": "milk", "done": null, "note": null}}),
+               "row": {"id": 1, "list_id": 3, "title": "milk", "done": null, "note": null,
+                       "meta": {}}}),
     ));
     frames
 }
@@ -259,11 +268,12 @@ async fn serve_refuses_a_null_for_a_field_that_is_not_nullable() {
     let answer = ask(
         &mut peer,
         json!({"id": 4, "op": "insert", "model": "todos.Todo",
-               "new": {"id": null, "list_id": 3, "title": "eggs", "done": false}}),
+               "new": {"id": null, "list_id": 3, "title": "eggs", "done": false, "meta": []}}),
     )
     .await
     .unwrap();
-    let made = json!({"id": 2, "list_id": 3, "title": "eggs", "done": false, "note": null});
+    let made = json!({"id": 2, "list_id": 3, "title": "eggs", "done": false, "note": null,
+                      "meta": []});
     assert_eq!(answer, Answer::Row(Some(made.clone())));
     assert_eq!(rows(&store).await, [cleared, made]);
 }
@@ -307,7 +317,8 @@ async fn a_null_for_a_read_only_field_on_an_insert_is_still_left_out() {
     let answer = ask(
         &mut near,
         json!({"id": 2, "op": "save", "model": "todos.Todo",
-               "row": {"id": 9, "list_id": 3, "title": "eggs", "done": null, "note": null}}),
+               "row": {"id": 9, "list_id": 3, "title": "eggs", "done": null, "note": null,
+                       "meta": {}}}),
     )
     .await;
     // the row of a save must read as the model, on 0.5.0 as now: not nullable, so not a row
@@ -355,6 +366,7 @@ async fn a_typed_client_never_sends_one() {
         title: "eggs".into(),
         done: Some(false),
         note: None,
+        meta: Some(json!({})),
     };
     assert!(
         !serde_json::to_string(&new).unwrap().contains("null"),
@@ -390,4 +402,102 @@ async fn a_typed_client_never_sends_one() {
     assert_eq!(row.note, None);
     row.done = true;
     assert!(remote.save(row).await.unwrap().done);
+}
+
+/// The frame a typed 0.5.0 `RemoteStore` sends for `save` of the row 1 read from the service when
+/// its JSON field holds the JSON value `null` (the published crate's text: a row's keys in
+/// alphabetical order, the request's `id` first). 0.5.0 answered it `ok`.
+const SAVE_OF_A_ROW_WHOSE_JSON_IS_NULL: &str = r#"{"id":2,"op":"save","model":"todos.Todo","row":{"done":false,"id":1,"list_id":3,"meta":null,"note":"two litres","title":"milk"}}"#;
+
+/// The JSON value `null` of a `JSONField()` that is not nullable is a value, not an absent one:
+/// a typed client sends it (`"meta":null`), 0.5.0 accepted it, and so does 0.5.1. (The first
+/// 0.5.1 refused it with every other null: a row read from the service could not be saved back.)
+#[tokio::test]
+async fn the_json_value_null_of_a_json_field_is_a_value() {
+    let store = MemoryStore::new(REGISTRY);
+    let mut held = stored();
+    held["meta"] = Value::Null;
+    store.load_json("todos.Todo", [held.clone()]).unwrap();
+    store.mark_all_complete().unwrap();
+    let store = Arc::new(store);
+
+    // what a 0.5.0 client sends, to the letter
+    let mut raw = peer(store.clone()).await;
+    let fixture: Value = serde_json::from_str(SAVE_OF_A_ROW_WHOSE_JSON_IS_NULL).unwrap();
+    raw.send(SAVE_OF_A_ROW_WHOSE_JSON_IS_NULL.to_owned())
+        .await
+        .unwrap();
+    let answer = raw.recv().await.unwrap().expect("an answer");
+    assert_eq!(
+        serde_json::from_str::<Response>(&answer).unwrap(),
+        Response {
+            id: 2,
+            result: Ok(Answer::Row(Some(held.clone())))
+        }
+    );
+
+    // and through the typed client: the row read, saved back unchanged, reads back the same
+    let (near, far) = loopback();
+    let served = store.clone();
+    tokio::spawn(async move {
+        let policy = Policy::<()>::allow_all(&Todos, MODELS);
+        serve(far, &*served, &Todos, &policy, (), Limits::default()).await
+    });
+    let (remote, driver) = RemoteStore::connect(near, "todos").await.unwrap();
+    tokio::spawn(driver);
+    let row: Todo = remote.get::<Todo>(1).await.unwrap().unwrap();
+    assert_eq!(row.meta, Value::Null);
+    // the request it makes is the fixture's
+    let sent = Request {
+        id: 2,
+        op: Op::Save {
+            model: "todos.Todo".to_owned(),
+            row: serde_json::to_value(&row).unwrap(),
+        },
+    };
+    assert_eq!(serde_json::to_value(&sent).unwrap(), fixture);
+    assert_eq!(remote.save(row.clone()).await, Ok(row.clone()));
+    assert_eq!(remote.get::<Todo>(1).await.unwrap(), Some(row.clone()));
+    assert_eq!(rows(&store).await, [held.clone()]);
+
+    // a row whose JSON was something else, saved with the JSON null: stored
+    let other = Todo {
+        id: 5,
+        meta: json!({"a": 1}),
+        ..row.clone()
+    };
+    store
+        .load_json("todos.Todo", [serde_json::to_value(&other).unwrap()])
+        .unwrap();
+    let nulled = Todo {
+        meta: Value::Null,
+        ..other.clone()
+    };
+    assert_eq!(remote.save(nulled.clone()).await, Ok(nulled.clone()));
+    assert_eq!(store.get::<Todo>(5).await.unwrap(), Some(nulled.clone()));
+
+    // in `Changes` and in `New` the generated types read a null as "not given", as in 0.5.0: the
+    // request is not refused; the update changes nothing, and the insert is the store's to answer
+    let changes = TodoChanges {
+        meta: Some(Value::Null),
+        ..TodoChanges::default()
+    };
+    assert_eq!(serde_json::to_string(&changes).unwrap(), r#"{"meta":null}"#);
+    assert_eq!(remote.update::<Todo>(1, changes.clone()).await, Ok(row));
+    let all = Query::<Todo>::all();
+    assert_eq!(remote.update_where(all, changes).await, Ok(0));
+    let new = NewTodo {
+        id: None,
+        list_id: 3,
+        title: "eggs".into(),
+        done: Some(false),
+        note: None,
+        meta: Some(Value::Null),
+    };
+    assert_eq!(
+        remote.insert::<Todo>(new).await,
+        Err(StoreError::Refused(
+            "todos.Todo.meta: no value given, and the in-memory store applies no default".into()
+        ))
+    );
 }
