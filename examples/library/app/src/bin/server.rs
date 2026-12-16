@@ -4,8 +4,9 @@
 //!
 //! `DATABASE_URL=postgres://... cargo run --features remote --bin server [-- 127.0.0.1:8765]`
 //!
-//! The caller is an author, known from the token on the upgrade request; the policy lets every
-//! author read the catalogue and write their own books only.
+//! The caller is an author, known from the token on the upgrade request (the `Authorization`
+//! header, or for a front in a browser, which sets none, a subprotocol `bearer.<token>`); the
+//! policy lets every author read the catalogue and write their own books only.
 
 use std::sync::Arc;
 
@@ -16,8 +17,11 @@ use library_models::library::{author, book, tag};
 use library_models::remote::Models;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
-use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+
+/// The subprotocol a browser front offers beside its token, and the server selects.
+const PROTOCOL: &str = "library.v1";
 
 /// Who is on the other end of a connection: what the policy's rules read.
 struct Caller {
@@ -66,14 +70,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(async move {
             // the token is checked on the upgrade request: no token, no WebSocket
             let mut found = None;
-            let check = |request: &Request, response: Response| {
-                let token = request
-                    .headers()
-                    .get("authorization")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.strip_prefix("Bearer "));
+            let check = |request: &Request, mut response: Response| {
+                let header = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok());
+                // a browser sets no header on a WebSocket: a front there offers the subprotocols
+                // `library.v1` and `bearer.<token>`, and the server selects the first
+                let offered = header("sec-websocket-protocol").unwrap_or_default();
+                let mut offered = offered.split(',').map(str::trim);
+                let token = header("authorization")
+                    .and_then(|v| v.strip_prefix("Bearer "))
+                    .or_else(|| offered.clone().find_map(|p| p.strip_prefix("bearer.")));
                 found = token.and_then(caller);
                 if found.is_some() {
+                    if offered.any(|p| p == PROTOCOL) {
+                        let selected = HeaderValue::from_static(PROTOCOL);
+                        response
+                            .headers_mut()
+                            .insert("sec-websocket-protocol", selected);
+                    }
                     Ok(response)
                 } else {
                     let mut refused = ErrorResponse::new(Some("unknown token".to_owned()));

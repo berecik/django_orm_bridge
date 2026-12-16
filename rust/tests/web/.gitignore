@@ -1,0 +1,4 @@
+# the wasm-bindgen command, Playwright, and what the run builds
+.tools/
+node_modules/
+pkg/

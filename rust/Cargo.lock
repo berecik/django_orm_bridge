@@ -459,6 +459,7 @@ dependencies = [
  "geo-types",
  "geozero",
  "ipnetwork",
+ "js-sys",
  "rust_decimal",
  "sea-orm",
  "serde",

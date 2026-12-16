@@ -1,0 +1,27 @@
+# The browser front of the support crate's browser proof (`rust/tests/web/run.mjs`): the example
+# library's generated models on a `RemoteStore` over `remote::web`, built for
+# wasm32-unknown-unknown and run in a real browser against the example's server. Not a part of
+# the published crate (`exclude = ["tests/"]`).
+
+[package]
+name = "bridge_web_front"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+django_orm_bridge = { path = "../../..", features = ["remote-web"] }
+library_models = { path = "../../../../examples/library/models_rs", features = ["remote"] }
+js-sys = "0.3.77"
+serde_json = "1"
+# the exact release `rust/tests/web/run.mjs` installs the `wasm-bindgen` command of
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4.50"
+web-sys = { version = "0.3.77", features = ["WebSocket"] }
+
+# a crate of its own, not a member of any workspace above it
+[workspace]

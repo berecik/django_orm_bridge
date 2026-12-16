@@ -30,7 +30,7 @@ remote = ["dep:futures-timer"]
 # WebSocket transports on Tokio (tokio-tungstenite): `remote::tokio::{connect, accept}`.
 remote-tokio = ["remote", "dep:tokio-tungstenite", "dep:futures-util", "dep:tokio"]
 # The browser's WebSocket (web-sys), for a front built for wasm32: `remote::web::connect`.
-remote-web = ["remote", "dep:web-sys", "dep:wasm-bindgen"]
+remote-web = ["remote", "dep:web-sys", "dep:wasm-bindgen", "dep:js-sys"]
 
 [dependencies]
 chrono = { version = "0.4.46", default-features = false, features = ["serde"] }
@@ -59,6 +59,8 @@ futures-timer = { version = "3.0.3", optional = true, features = ["wasm-bindgen"
 # `remote-web`: the browser's WebSocket.
 web-sys = { version = "0.3.77", optional = true, features = ["WebSocket", "MessageEvent", "CloseEvent", "Event", "BinaryType"] }
 wasm-bindgen = { version = "0.2.100", optional = true }
+# the list of subprotocols of `remote::web::connect_with_protocols`
+js-sys = { version = "0.3.77", optional = true }
 
 # The tests run natively; nothing runs them on wasm32 (where tokio's `net` cannot build).
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

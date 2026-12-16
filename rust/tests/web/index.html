@@ -1,0 +1,8 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>django_orm_bridge: remote-web in a browser</title>
+<script type="module">
+  import init, { run } from "./pkg/bridge_web_front.js";
+  // the runner calls it once the module is ready
+  window.bridge = init().then(() => run);
+</script>
