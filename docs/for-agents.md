@@ -90,6 +90,11 @@ unless that is what the user wants.
 - The whole documentation: [docs/README.md](README.md); for tools, `llms.txt` (an index with raw
   URLs) and `llms-full.txt` (everything in one file) at the repository root.
 - A complete, tested program: [`examples/library`](../examples/library/README.md).
+- Building an application with several layers (Django, a Rust service, a front): read
+  [family_todo](https://github.com/berecik/family_todo) as the reference layout first
+  ([README, "Example application"](../README.md#example-application)): `backend/` (Django, the
+  schema), `models_rs/` (generated), `api/` (`src/data.rs` serves the models, `src/policy.rs` is
+  the `Policy`), `front/provider` (the `RemoteStore`, one crate for the web and the Flutter app).
 - The rules of a generated crate, inside the crate: its `AGENTS.md`.
 - Claude Code: the skill `django-orm-bridge` carries these workflows; install it with
   `/plugin marketplace add berecik/django_orm_bridge`, then

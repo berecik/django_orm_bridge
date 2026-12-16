@@ -4,6 +4,14 @@ All notable changes. The format follows [Keep a Changelog](https://keepachangelo
 versions follow [Semantic Versioning](https://semver.org/). Before 1.0 a minor version may
 break; every break is listed here and has a section in [docs/upgrading.md](docs/upgrading.md).
 
+## [Unreleased]
+
+### Added
+- Docs: the example application [family_todo](https://github.com/berecik/family_todo) (Django, a
+  Rust service on the data API, one front provider crate for a React and a Flutter app) in the
+  README ("Example application"), the docs index, `layers.md`, `remote.md` and `quickstart.md`,
+  and for agents in `AGENTS.md`, `docs/for-agents.md`, the skill, `llms.txt` and `context7.json`.
+
 ## [0.5.1] - 2026-12-16
 
 Fixes from the first application on the data API. Protocol 1, the same schema hashes, and a crate
@@ -501,6 +509,7 @@ Rust) and `@expression` (a Django expression as SQL); generated and custom files
 Django's write-time defaults and `on_delete` in Rust; `ensure_schema`; generated smoke and
 parity tests.
 
+[Unreleased]: https://github.com/berecik/django_orm_bridge/compare/v0.5.1...HEAD
 [0.5.1]: https://github.com/berecik/django_orm_bridge/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/berecik/django_orm_bridge/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/berecik/django_orm_bridge/compare/v0.3.0...v0.4.0

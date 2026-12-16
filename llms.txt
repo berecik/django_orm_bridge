@@ -40,6 +40,7 @@ Each page below is one topic and can be read alone. All of them in one file: [ll
 - [examples/library](https://raw.githubusercontent.com/berecik/django_orm_bridge/main/examples/library/README.md): a Django project, its generated crate and a Rust program querying it on `MemoryStore`, `SeaOrmStore` and a `RemoteStore` (a data API server and client over a WebSocket), with the commands and the expected output; checked by the test suite
 - [The example's data API server](https://raw.githubusercontent.com/berecik/django_orm_bridge/main/examples/library/app/src/bin/server.rs) and [client](https://raw.githubusercontent.com/berecik/django_orm_bridge/main/examples/library/app/src/bin/client.rs): `serve` on `SeaOrmStore` under a `Policy`, the caller authenticated on the WebSocket upgrade; `RemoteStore` running the same calls
 - [The example's Rust calls](https://raw.githubusercontent.com/berecik/django_orm_bridge/main/examples/library/app/src/lib.rs): `objects`, `filter`, `order_by`, relation accessors, `get` and `DoesNotExist`, generic over the store
+- [family_todo](https://github.com/berecik/family_todo): a complete application on 0.5 in three layers: Django (`backend/`, the schema), the generated crate (`models_rs/`), a Rust service (`api/`: authentication, `serve` under a `Policy` in `api/src/data.rs` and `api/src/policy.rs`), one front provider crate holding the `RemoteStore` (`front/provider`) for a React (WebAssembly) and a Flutter app; the reference layout for a multi-layer application
 
 ## Commands
 
