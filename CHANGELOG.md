@@ -4,6 +4,12 @@ All notable changes. The format follows [Keep a Changelog](https://keepachangelo
 versions follow [Semantic Versioning](https://semver.org/). Before 1.0 a minor version may
 break; every break is listed here and has a section in [docs/upgrading.md](docs/upgrading.md).
 
+## [Unreleased]
+
+### Fixed
+- The end-to-end policy test (`python/tests/e2e/remote_serve.rs`) works on rows it makes itself
+  and never commits, so it can no longer deadlock with the proof running beside it.
+
 ## [0.5.1] - 2026-12-16
 
 Fixes from the first application on the data API. Protocol 1, the same schema hashes, and a crate

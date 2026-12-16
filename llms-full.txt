@@ -3726,10 +3726,6 @@ methods are `strip`, `lower`, `upper`, `startswith` and `endswith`.
   (`remote::tokio::CLOSE_WAIT`) while the peer keeps sending or does not answer the close frame;
   0.5.0 dropped it at once, with a reset. Bounded, with no memory held, and no longer than an idle
   connection lives; a limit of connections (above) is what bounds a flood of them.
-- Two of the end-to-end tests can deadlock on each other (`python/tests/e2e/remote_serve.rs`: the
-  policy test keeps one transaction, and its row locks, across its requests, beside a case that
-  locks every product in key order). The library answers `conflict`, as it should, and the proof
-  then fails: the two tests should be made independent.
 - The browser proof (`rust/tests/web/`) is run by hand: the CI images have no browser.
 
 ====================================================================================================

@@ -1,9 +1,9 @@
 //! The data API end to end on the database (features `seaorm` and `remote-tokio`): Django against
 //! `RemoteStore` → `serve` → `SeaOrmStore`, under an allow-all policy, over a loopback and over a
-//! real WebSocket on localhost, every case of `tests/e2e/queries.py`; then the policy on real rows:
-//! a condition across a relation is no oracle, a write that leaves the writer's rows is undone (on
-//! `SeaOrmStore` and on `MemoryStore`), an `@expression` member not named is refused, and
-//! `deny_all` refuses every operation on every model.
+//! real WebSocket on localhost, every case of `tests/e2e/queries.py`; then the policy on rows the
+//! test makes itself: a condition across a relation is no oracle, a write that leaves the writer's
+//! rows is undone (on `SeaOrmStore` and on `MemoryStore`), an `@expression` member not named is
+//! refused, and `deny_all` refuses every operation on every model.
 //!
 //! Copied into a generated crate's `tests/` by `tests/test_e2e.py`, which passes `DATABASE_URL`,
 //! `BRIDGE_QUERIES_FILE` and `BRIDGE_QUERY_ROWS_FILE`. Every server runs on a transaction rolled
@@ -121,7 +121,7 @@ async fn over_a_websocket_too() {
     println!("websocket: {} queries answered as Django over a WebSocket on localhost", queries.len());
 }
 
-// --- the policy on real rows ---------------------------------------------------------------------
+// --- the policy on rows of its own ---------------------------------------------------------------
 
 /// The caller: a member of one shop.
 #[derive(Clone)]
@@ -145,6 +145,35 @@ async fn two_shops<S: Store>(store: &S) -> (i64, i64, product::Model) {
     (first, other.shop_id, other)
 }
 
+/// A row inserted on `store` from its JSON form.
+async fn made<M: django_orm_bridge::BridgeModel, S: Store>(store: &S, new: serde_json::Value) -> M {
+    store.insert::<M>(serde_json::from_value(new).unwrap()).await.unwrap()
+}
+
+/// Two shops of its own with two products each, and a product of the second; the second shop is
+/// on a category of its own (a link row of a many-to-many).
+async fn two_shops_of_its_own<S: Store>(store: &S) -> (i64, i64, product::Model) {
+    use django_models::shop::{category, shop_categories};
+    let location = django_orm_bridge::Geometry::point(1.0, 2.0, 4326);
+    let mut ids = Vec::new();
+    for name in ["mine", "theirs"] {
+        let shop: shop::Model = made(store, json!({"name": format!("policy: {name}"), "location": location})).await;
+        for n in 1..=2 {
+            let _: product::Model = made(store, json!({"shop_id": shop.id, "title": format!("policy: {name} {n}")})).await;
+        }
+        ids.push(shop.id);
+    }
+    let shelf: category::Model = made(store, json!({"slug": "policy: shelf"})).await;
+    let _: shop_categories::Model = made(store, json!({"shop_id": ids[1], "category_id": shelf.slug})).await;
+    let other = store.list(Query::<product::Model>::all().filter(product::fields::SHOP_ID.exact(ids[1])).unwrap().order_by([product::fields::ID.asc()]).unwrap()).await.unwrap()[0].clone();
+    (ids[0], ids[1], other)
+}
+
+/// The policy on the database, on rows the test makes in its own transaction and never commits: it
+/// writes, and so locks, no row but those. Its transaction spans many requests (a `serve` never
+/// holds one across a client's requests), and the proofs beside it lock every product, delete
+/// shops and categories: on the rows Django wrote, the two took the same row locks in opposite
+/// orders, and the database broke the deadlock by refusing one of them.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_policy_on_the_database() {
     if std::env::var("BRIDGE_QUERIES_FILE").is_err() {
@@ -154,7 +183,7 @@ async fn the_policy_on_the_database() {
     let _serial = WRITERS.lock().await;
     let base = SeaOrmStore::new(connect().await);
     let store = base.begin().await.unwrap();
-    let (mine, theirs, other) = two_shops(&store).await;
+    let (mine, theirs, other) = two_shops_of_its_own(&store).await;
     let me = Staff { shop: mine };
     let policy = shop_staff();
 
@@ -226,9 +255,12 @@ async fn the_policy_on_the_database() {
     let memory = MemoryStore::new(django_models::registry());
     memory.load_parity_rows(&rows).unwrap();
     memory.mark_all_complete().unwrap();
+    let (mine_there, theirs_there, _) = two_shops(&memory).await;
+    let a_product = memory.list(Query::<product::Model>::all().filter(product::fields::SHOP_ID.exact(mine_there)).unwrap()).await.unwrap()[0].clone();
     let held = memory.get::<product::Model>(a_product.id).await.unwrap();
-    let moved = through(&memory, &policy, me.clone(), async |r| {
-        r.update::<product::Model>(a_product.id, serde_json::from_value(json!({"shop_id": theirs})).unwrap()).await
+    assert!(held.is_some());
+    let moved = through(&memory, &policy, Staff { shop: mine_there }, async |r| {
+        r.update::<product::Model>(a_product.id, serde_json::from_value(json!({"shop_id": theirs_there})).unwrap()).await
     })
     .await;
     assert_eq!(moved.map(|p| p.id), refused);
@@ -261,19 +293,20 @@ async fn the_policy_on_the_database() {
     // the answer counts the models the caller may read: not the products, not the links
     assert_eq!(deleted, django_orm_bridge::Deleted::from_counts([("shop.Shop".to_owned(), 1)]));
     assert_eq!(store.count(products_of(theirs)).await.unwrap(), 0);
+    use django_models::shop::shop_categories;
+    let links = Query::<shop_categories::Model>::all().filter(shop_categories::fields::SHOP_ID.exact(theirs)).unwrap();
+    assert_eq!(store.count(links).await.unwrap(), 0);
 
     // a SET_NULL that moves a row out of the caller's update rule is refused and rolled back: a
     // category's children get their parent set to NULL by its delete
     use django_models::shop::category;
-    let parent = store
-        .list(Query::<category::Model>::all().filter(category::fields::PARENT_ID.isnull(false)).unwrap())
-        .await
-        .unwrap()[0]
-        .parent_id
-        .clone()
-        .expect("a child category");
+    let parent = made::<category::Model, _>(&store, json!({"slug": "policy: parent"})).await.slug;
+    for child in ["policy: child 1", "policy: child 2"] {
+        let _: category::Model = made(&store, json!({"slug": child, "parent_id": parent})).await;
+    }
     let children = || Query::<category::Model>::all().filter(category::fields::PARENT_ID.exact(parent.as_str())).unwrap();
     let held = store.count(children()).await.unwrap();
+    assert_eq!(held, 2);
     let categories = Policy::<()>::deny_all()
         .delete::<category::Model, _>(|_| Some(Q::all()))
         .update::<category::Model, _>(|_| Some(category::fields::PARENT_ID.isnull(false)));
@@ -284,21 +317,31 @@ async fn the_policy_on_the_database() {
 
     // an explicit model pointing with CASCADE (a membership) needs its delete rule; the link rows
     // of a many-to-many Django made (a club's fans) follow the club
-    use django_models::shapes::{club, membership};
-    let memberships = store.list(Query::<membership::Model>::all()).await.unwrap();
-    if let Some(member) = memberships.first() {
-        let of_club = || Query::<membership::Model>::all().filter(membership::fields::CLUB_ID.exact(member.club_id)).unwrap();
-        let held = store.count(of_club()).await.unwrap();
-        let clubs = || Policy::<()>::deny_all().delete::<club::Model, _>(|_| Some(Q::all()));
-        let deleted = through(&store, &clubs(), (), async |r| r.delete::<club::Model>(member.club_id).await).await;
-        assert_eq!(deleted, Err(StoreError::Refused("shapes.Club: not allowed".into())));
-        assert_eq!(store.count(of_club()).await.unwrap(), held);
-        let with_members = clubs().delete::<membership::Model, _>(|_| Some(Q::all()));
-        through(&store, &with_members, (), async |r| r.delete::<club::Model>(member.club_id).await).await.unwrap();
-        assert_eq!(store.count(of_club()).await.unwrap(), 0);
-    } else {
-        panic!("the rows have a membership");
+    use django_models::shapes::{account, club, club_fans, membership, person};
+    let club_id = made::<club::Model, _>(&store, json!({"name": "policy: club"})).await.id;
+    for name in ["policy: Ann", "policy: Bo"] {
+        let person: person::Model = made(&store, json!({"name": name})).await;
+        let _: membership::Model = made(&store, json!({"person_id": person.id, "club_id": club_id})).await;
     }
+    let fan: account::Model = made(
+        &store,
+        json!({"username": "policy: fan", "password": "", "first_name": "", "last_name": "", "email": "policy.fan@example.com"}),
+    )
+    .await;
+    let _: club_fans::Model = made(&store, json!({"club_id": club_id, "account_id": fan.id})).await;
+    let of_club = || Query::<membership::Model>::all().filter(membership::fields::CLUB_ID.exact(club_id)).unwrap();
+    let fans_of_club = || Query::<club_fans::Model>::all().filter(club_fans::fields::CLUB_ID.exact(club_id)).unwrap();
+    let held = store.count(of_club()).await.unwrap();
+    assert_eq!(held, 2);
+    let clubs = || Policy::<()>::deny_all().delete::<club::Model, _>(|_| Some(Q::all()));
+    let deleted = through(&store, &clubs(), (), async |r| r.delete::<club::Model>(club_id).await).await;
+    assert_eq!(deleted, Err(StoreError::Refused("shapes.Club: not allowed".into())));
+    assert_eq!(store.count(of_club()).await.unwrap(), held);
+    assert_eq!(store.count(fans_of_club()).await.unwrap(), 1);
+    let with_members = clubs().delete::<membership::Model, _>(|_| Some(Q::all()));
+    through(&store, &with_members, (), async |r| r.delete::<club::Model>(club_id).await).await.unwrap();
+    assert_eq!(store.count(of_club()).await.unwrap(), 0);
+    assert_eq!(store.count(fans_of_club()).await.unwrap(), 0);
     store.rollback().await.unwrap();
     println!("remote policy: the via oracle, a moved row on both stores, an unnamed member, cascades");
 }
