@@ -33,7 +33,13 @@ The features, all off by default:
 | `remote-tokio`, `remote-web` | generated crate | forward to the support crate's (a new `Cargo.toml` has them; [upgrading.md](upgrading.md#upgrading-from-04) for an old one) |
 
 A complete server and client are in [`examples/library`](../examples/library/README.md#the-data-api-a-server-and-a-client),
-run by the test suite.
+run by the test suite. An application on the data API is
+[family_todo](https://github.com/berecik/family_todo): the service's upgrade (the token checked,
+limits per user and per connection) and `serve` in
+[`api/src/data.rs`](https://github.com/berecik/family_todo/blob/main/api/src/data.rs), its
+`Policy` in [`api/src/policy.rs`](https://github.com/berecik/family_todo/blob/main/api/src/policy.rs),
+and the fronts' `RemoteStore` in one provider crate,
+[`front/provider`](https://github.com/berecik/family_todo/tree/main/front/provider).
 
 ## The handshake
 

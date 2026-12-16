@@ -173,6 +173,35 @@ feature `seaorm` ([quickstart, step 8](docs/quickstart.md#8-query-postgresql)). 
 a `RemoteStore` connected to a service that serves the same models
 ([the example's server and client](examples/library/README.md#the-data-api-a-server-and-a-client)).
 
+## Example application
+
+[family_todo](https://github.com/berecik/family_todo) is a complete application on
+django_orm_bridge 0.5, in a repository of its own: a family shares todo lists. It has the three
+layers of [docs/layers.md](docs/layers.md), one per folder:
+
+- **`backend/`, Django**: the only schema. Families, memberships, invitations, lists, todos and
+  login tokens are `SharedModel`s, with `@shared` members (`Todo.label`, `Todo.is_assigned`) and
+  an `@expression` member (`TodoList.open_count`); the password and token hashes are secret
+  fields (`ORM_BRIDGE` in
+  [`backend/family_todo/settings.py`](https://github.com/berecik/family_todo/blob/main/backend/family_todo/settings.py)).
+- **`models_rs/`** and **`contract/models.json`**: the crate `generate` writes and the description
+  `export` writes (`make bridge`; `make bridge-check` runs both with `--check`).
+- **`api/`, Rust (axum)**: authenticates against the password hashes Django stored, refuses a
+  database whose migrations differ (`ensure_schema`), and serves the models with `serve` on
+  `SeaOrmStore` under a `Policy` built from `Policy::deny_all()`
+  ([`api/src/data.rs`](https://github.com/berecik/family_todo/blob/main/api/src/data.rs),
+  [`api/src/policy.rs`](https://github.com/berecik/family_todo/blob/main/api/src/policy.rs)), on a
+  WebSocket at `GET /ws`: the token in the `Authorization` header natively, in a subprotocol in
+  the browser, with limits per user and per connection.
+- **`front/provider`**: one Rust crate holding the `RemoteStore` on the same generated crate,
+  built for WebAssembly for the React app (`front/web`) and through flutter_rust_bridge for the
+  Flutter app (`front/mobile`).
+
+`make demo` runs the Django admin and the service on demo data; `make demo-check` checks Django,
+the generated models on `SeaOrmStore` and `MemoryStore`, and the data API on the same rows. Its
+[README](https://github.com/berecik/family_todo/blob/main/README.md) has the commands, the fronts
+included.
+
 ## What you get
 
 - **A generated crate** with one struct per model, plain or with SeaORM, regenerated files kept

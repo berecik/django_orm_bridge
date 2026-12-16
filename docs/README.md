@@ -2,7 +2,10 @@
 
 One page per topic; each starts with a two-line summary and can be read alone. The project's
 overview is the [README](../README.md); a complete, tested program is
-[`examples/library`](../examples/library/README.md).
+[`examples/library`](../examples/library/README.md). A complete application in three layers
+(Django, a Rust service, a React and a Flutter front) is
+[family_todo](https://github.com/berecik/family_todo)
+([README, "Example application"](../README.md#example-application)).
 
 | Page | What it covers |
 |---|---|
