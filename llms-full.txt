@@ -184,6 +184,35 @@ feature `seaorm` ([quickstart, step 8](docs/quickstart.md#8-query-postgresql)). 
 a `RemoteStore` connected to a service that serves the same models
 ([the example's server and client](examples/library/README.md#the-data-api-a-server-and-a-client)).
 
+## Example application
+
+[family_todo](https://github.com/berecik/family_todo) is a complete application on
+django_orm_bridge 0.5, in a repository of its own: a family shares todo lists. It has the three
+layers of [docs/layers.md](docs/layers.md), one per folder:
+
+- **`backend/`, Django**: the only schema. Families, memberships, invitations, lists, todos and
+  login tokens are `SharedModel`s, with `@shared` members (`Todo.label`, `Todo.is_assigned`) and
+  an `@expression` member (`TodoList.open_count`); the password and token hashes are secret
+  fields (`ORM_BRIDGE` in
+  [`backend/family_todo/settings.py`](https://github.com/berecik/family_todo/blob/main/backend/family_todo/settings.py)).
+- **`models_rs/`** and **`contract/models.json`**: the crate `generate` writes and the description
+  `export` writes (`make bridge`; `make bridge-check` runs both with `--check`).
+- **`api/`, Rust (axum)**: authenticates against the password hashes Django stored, refuses a
+  database whose migrations differ (`ensure_schema`), and serves the models with `serve` on
+  `SeaOrmStore` under a `Policy` built from `Policy::deny_all()`
+  ([`api/src/data.rs`](https://github.com/berecik/family_todo/blob/main/api/src/data.rs),
+  [`api/src/policy.rs`](https://github.com/berecik/family_todo/blob/main/api/src/policy.rs)), on a
+  WebSocket at `GET /ws`: the token in the `Authorization` header natively, in a subprotocol in
+  the browser, with limits per user and per connection.
+- **`front/provider`**: one Rust crate holding the `RemoteStore` on the same generated crate,
+  built for WebAssembly for the React app (`front/web`) and through flutter_rust_bridge for the
+  Flutter app (`front/mobile`).
+
+`make demo` runs the Django admin and the service on demo data; `make demo-check` checks Django,
+the generated models on `SeaOrmStore` and `MemoryStore`, and the data API on the same rows. Its
+[README](https://github.com/berecik/family_todo/blob/main/README.md) has the commands, the fronts
+included.
+
 ## What you get
 
 - **A generated crate** with one struct per model, plain or with SeaORM, regenerated files kept
@@ -620,6 +649,9 @@ suite builds and runs both programs and compares their output with this page
 (`python/tests/test_example_library.py`). Next: the interface ([django-interface.md](django-interface.md)),
 the lookups ([queries.md](queries.md)), choosing a store ([stores.md](stores.md)).
 
+A complete application: [family_todo](https://github.com/berecik/family_todo), Django, a Rust
+service on the data API and a React and a Flutter front ([README](../README.md#example-application)).
+
 ====================================================================================================
 docs/layers.md
 ====================================================================================================
@@ -666,6 +698,10 @@ once in each layer, what 0.5 gives, and what is still written by hand on a front
   is written by hand.
 - Written by hand: the `Policy` (who may read and write what), the authentication on the
   WebSocket's upgrade, and the endpoints that are not data (login, sending a mail).
+- In [family_todo](https://github.com/berecik/family_todo): the upgrade and `serve` are
+  [`api/src/data.rs`](https://github.com/berecik/family_todo/blob/main/api/src/data.rs), the
+  `Policy` is
+  [`api/src/policy.rs`](https://github.com/berecik/family_todo/blob/main/api/src/policy.rs).
 
 **The front**: one provider crate on the same generated crate, plain build.
 
@@ -675,6 +711,10 @@ once in each layer, what 0.5 gives, and what is still written by hand on a front
   `MemoryStore`), and exported to each front: to the browser through wasm-bindgen, to Flutter
   through flutter_rust_bridge.
 - A row read from the service has no secret field: it is not in its JSON form.
+- In [family_todo](https://github.com/berecik/family_todo): the provider crate is
+  [`front/provider`](https://github.com/berecik/family_todo/tree/main/front/provider) (the
+  `RemoteStore` in `src/remote.rs`, the connection in `src/connect.rs`), used by the React app
+  (`front/web`) and the Flutter app (`front/mobile`).
 
 ## What 0.5 gives, and what is planned
 
@@ -2069,7 +2109,13 @@ The features, all off by default:
 | `remote-tokio`, `remote-web` | generated crate | forward to the support crate's (a new `Cargo.toml` has them; [upgrading.md](upgrading.md#upgrading-from-04) for an old one) |
 
 A complete server and client are in [`examples/library`](../examples/library/README.md#the-data-api-a-server-and-a-client),
-run by the test suite.
+run by the test suite. An application on the data API is
+[family_todo](https://github.com/berecik/family_todo): the service's upgrade (the token checked,
+limits per user and per connection) and `serve` in
+[`api/src/data.rs`](https://github.com/berecik/family_todo/blob/main/api/src/data.rs), its
+`Policy` in [`api/src/policy.rs`](https://github.com/berecik/family_todo/blob/main/api/src/policy.rs),
+and the fronts' `RemoteStore` in one provider crate,
+[`front/provider`](https://github.com/berecik/family_todo/tree/main/front/provider).
 
 ## The handshake
 
@@ -4174,6 +4220,11 @@ unless that is what the user wants.
 - The whole documentation: [docs/README.md](README.md); for tools, `llms.txt` (an index with raw
   URLs) and `llms-full.txt` (everything in one file) at the repository root.
 - A complete, tested program: [`examples/library`](../examples/library/README.md).
+- Building an application with several layers (Django, a Rust service, a front): read
+  [family_todo](https://github.com/berecik/family_todo) as the reference layout first
+  ([README, "Example application"](../README.md#example-application)): `backend/` (Django, the
+  schema), `models_rs/` (generated), `api/` (`src/data.rs` serves the models, `src/policy.rs` is
+  the `Policy`), `front/provider` (the `RemoteStore`, one crate for the web and the Flutter app).
 - The rules of a generated crate, inside the crate: its `AGENTS.md`.
 - Claude Code: the skill `django-orm-bridge` carries these workflows; install it with
   `/plugin marketplace add berecik/django_orm_bridge`, then

@@ -40,6 +40,10 @@ once in each layer, what 0.5 gives, and what is still written by hand on a front
   is written by hand.
 - Written by hand: the `Policy` (who may read and write what), the authentication on the
   WebSocket's upgrade, and the endpoints that are not data (login, sending a mail).
+- In [family_todo](https://github.com/berecik/family_todo): the upgrade and `serve` are
+  [`api/src/data.rs`](https://github.com/berecik/family_todo/blob/main/api/src/data.rs), the
+  `Policy` is
+  [`api/src/policy.rs`](https://github.com/berecik/family_todo/blob/main/api/src/policy.rs).
 
 **The front**: one provider crate on the same generated crate, plain build.
 
@@ -49,6 +53,10 @@ once in each layer, what 0.5 gives, and what is still written by hand on a front
   `MemoryStore`), and exported to each front: to the browser through wasm-bindgen, to Flutter
   through flutter_rust_bridge.
 - A row read from the service has no secret field: it is not in its JSON form.
+- In [family_todo](https://github.com/berecik/family_todo): the provider crate is
+  [`front/provider`](https://github.com/berecik/family_todo/tree/main/front/provider) (the
+  `RemoteStore` in `src/remote.rs`, the connection in `src/connect.rs`), used by the React app
+  (`front/web`) and the Flutter app (`front/mobile`).
 
 ## What 0.5 gives, and what is planned
 

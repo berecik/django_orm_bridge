@@ -17,6 +17,8 @@ The reference is in [`docs/`](docs/README.md), one page per topic; the rules bel
 [docs/for-agents.md](docs/for-agents.md). [`llms.txt`](llms.txt) indexes the pages with raw URLs,
 [`llms-full.txt`](llms-full.txt) holds the README and every page in one file, and
 [`examples/library`](examples/library/README.md) is a complete, tested program.
+[family_todo](https://github.com/berecik/family_todo) is a complete application in three layers
+([README, "Example application"](README.md#example-application)).
 
 ## In a project that uses it
 
@@ -60,6 +62,10 @@ The reference is in [`docs/`](docs/README.md), one page per topic; the rules bel
   `RemoteStore` with `<crate>::remote::SCHEMA` and uses the models as on any store. Write the
   `Policy` (from `Policy::deny_all()`) and the authentication on the upgrade; never a handler
   or an endpoint per model. Secret fields never cross, whatever the policy.
+- Building an application with several layers (Django, a Rust service, a front): read
+  [family_todo](https://github.com/berecik/family_todo) as the reference layout first:
+  `backend/` (Django), `models_rs/` (generated), `api/` (`src/data.rs` serves, `src/policy.rs` is
+  the `Policy`), `front/provider` (the `RemoteStore`, one crate for the web and the Flutter app).
 - Verify: `makemigrations --check --dry-run`; `export --check` and `generate --check`; in the
   crate `cargo test`, `cargo test --features seaorm` (with `DATABASE_URL`), and
   `cargo check --target wasm32-unknown-unknown`.

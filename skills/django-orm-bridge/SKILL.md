@@ -191,7 +191,10 @@ The front: the same models and calls, on a `RemoteStore` (spawn its driver;
 
 The protocol, every builder method, the limits and the security checklist:
 `${CLAUDE_PLUGIN_ROOT}/docs/remote.md`; a server and a client that run:
-`${CLAUDE_PLUGIN_ROOT}/examples/library/app/src/bin/`.
+`${CLAUDE_PLUGIN_ROOT}/examples/library/app/src/bin/`. When building an application with several
+layers, read https://github.com/berecik/family_todo as the reference layout: `backend/` (Django),
+`models_rs/`, `api/src/data.rs` and `api/src/policy.rs` (`serve`, the `Policy`), `front/provider`
+(the `RemoteStore` for a React and a Flutter app).
 
 ## Override or add Rust code
 

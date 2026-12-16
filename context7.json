@@ -25,7 +25,8 @@
     "Connect a front to the data API with django_orm_bridge::remote::web::connect_with_protocols(url, protocols) in the browser (feature remote-web) or remote::tokio::connect_with_protocols natively (feature remote-tokio), check transport.protocol() for the subprotocol the service selected, and carry credentials in a subprotocol or header, never in the URL.",
     "Learn why a data API connection ended from RemoteStore::closed_with() (a TransportError whose close_code() is the WebSocket close code); a service ends a connection with Transport::close_with(code, reason) and reads a frame's id with django_orm_bridge::remote::protocol::request_id before serve sees it (for rate limits).",
     "After upgrading django_orm_bridge, run 'cargo update -p django_orm_bridge' in the generated crate before generate: generate stops without writing when Cargo.lock holds a support crate older than the code needs; 'generate --no-lock-check' only for a wrong stop.",
-    "Verify with 'generate --check', then 'cargo test', 'cargo test --features seaorm' and 'cargo check --target wasm32-unknown-unknown' in the generated crate."
+    "Verify with 'generate --check', then 'cargo test', 'cargo test --features seaorm' and 'cargo check --target wasm32-unknown-unknown' in the generated crate.",
+    "A complete example application in three layers is https://github.com/berecik/family_todo: Django in backend/ owns the schema, models_rs/ is the generated crate, api/ is a Rust service that serves the models with serve under a Policy (api/src/data.rs, api/src/policy.rs), and front/provider is one Rust crate holding the RemoteStore for a React and a Flutter app; follow its layout for a multi-layer application."
   ],
   "previousVersions": [
     {

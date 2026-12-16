@@ -351,3 +351,6 @@ Every file above is a file of [`examples/library`](../examples/library/README.md
 suite builds and runs both programs and compares their output with this page
 (`python/tests/test_example_library.py`). Next: the interface ([django-interface.md](django-interface.md)),
 the lookups ([queries.md](queries.md)), choosing a store ([stores.md](stores.md)).
+
+A complete application: [family_todo](https://github.com/berecik/family_todo), Django, a Rust
+service on the data API and a React and a Flutter front ([README](../README.md#example-application)).
