@@ -692,160 +692,205 @@ fn refuse_secrets<M: BridgeModel, T: Serialize>(
     )))
 }
 
+// Each method gives a boxed future: a caller holds a pointer, not the call's whole state (the
+// request, the timer, a row), so an async function with many calls stays small, and fits a
+// default stack in a debug build, which keeps a slot for every call. One allocation per call,
+// beside a message over the network.
 impl Store for RemoteStore {
-    async fn get<M: BridgeModel>(&self, pk: M::Pk) -> Result<Option<M>, StoreError> {
-        let pk = encode(M::LABEL, &pk)?;
-        let op = Op::Get {
-            model: M::LABEL.to_owned(),
-            pk,
-        };
-        match self.call(op).await? {
-            Answer::Row(row) => row.map(|r| decode(M::LABEL, r)).transpose(),
-            other => Err(unexpected("get", &other)),
-        }
+    fn get<M: BridgeModel>(
+        &self,
+        pk: M::Pk,
+    ) -> impl Future<Output = Result<Option<M>, StoreError>> + MaybeSend {
+        Box::pin(async move {
+            let pk = encode(M::LABEL, &pk)?;
+            let op = Op::Get {
+                model: M::LABEL.to_owned(),
+                pk,
+            };
+            match self.call(op).await? {
+                Answer::Row(row) => row.map(|r| decode(M::LABEL, r)).transpose(),
+                other => Err(unexpected("get", &other)),
+            }
+        })
     }
 
-    async fn list<M: BridgeModel>(&self, query: Query<M>) -> Result<Vec<M>, StoreError> {
-        let op = Op::List {
-            model: M::LABEL.to_owned(),
-            query: query_of(query)?,
-        };
-        match self.call(op).await? {
-            Answer::Rows(rows) => rows.into_iter().map(|r| decode(M::LABEL, r)).collect(),
-            other => Err(unexpected("list", &other)),
-        }
+    fn list<M: BridgeModel>(
+        &self,
+        query: Query<M>,
+    ) -> impl Future<Output = Result<Vec<M>, StoreError>> + MaybeSend {
+        Box::pin(async move {
+            let op = Op::List {
+                model: M::LABEL.to_owned(),
+                query: query_of(query)?,
+            };
+            match self.call(op).await? {
+                Answer::Rows(rows) => rows.into_iter().map(|r| decode(M::LABEL, r)).collect(),
+                other => Err(unexpected("list", &other)),
+            }
+        })
     }
 
-    async fn count<M: BridgeModel>(&self, query: Query<M>) -> Result<u64, StoreError> {
-        let op = Op::Count {
-            model: M::LABEL.to_owned(),
-            query: query_of(query)?,
-        };
-        match self.call(op).await? {
-            Answer::Count(n) => Ok(n),
-            other => Err(unexpected("count", &other)),
-        }
+    fn count<M: BridgeModel>(
+        &self,
+        query: Query<M>,
+    ) -> impl Future<Output = Result<u64, StoreError>> + MaybeSend {
+        Box::pin(async move {
+            let op = Op::Count {
+                model: M::LABEL.to_owned(),
+                query: query_of(query)?,
+            };
+            match self.call(op).await? {
+                Answer::Count(n) => Ok(n),
+                other => Err(unexpected("count", &other)),
+            }
+        })
     }
 
-    async fn insert<M: BridgeModel>(&self, new: M::New) -> Result<M, StoreError> {
-        // its `New` either carries the secret, which never leaves, or lacks it, which every store
-        // refuses: both refused here
-        let secrets: Vec<&str> = M::FIELDS
-            .iter()
-            .filter(|f| f.secret)
-            .map(|f| f.name)
-            .collect();
-        if !secrets.is_empty() {
-            return Err(StoreError::Refused(format!(
-                "{}.{}: a model with a secret field cannot be inserted through a remote store (the secret never leaves the process); insert it in the service",
-                M::LABEL,
-                secrets.join(", ")
-            )));
-        }
-        let op = Op::Insert {
-            model: M::LABEL.to_owned(),
-            new: encode(M::LABEL, &new)?,
-        };
-        match self.call(op).await? {
-            Answer::Row(Some(row)) => decode(M::LABEL, row),
-            Answer::Row(None) => Err(written_unreadable(M::LABEL)),
-            other => Err(unexpected("insert", &other)),
-        }
+    fn insert<M: BridgeModel>(
+        &self,
+        new: M::New,
+    ) -> impl Future<Output = Result<M, StoreError>> + MaybeSend {
+        Box::pin(async move {
+            // its `New` either carries the secret, which never leaves, or lacks it, which every store
+            // refuses: both refused here
+            let secrets: Vec<&str> = M::FIELDS
+                .iter()
+                .filter(|f| f.secret)
+                .map(|f| f.name)
+                .collect();
+            if !secrets.is_empty() {
+                return Err(StoreError::Refused(format!(
+                    "{}.{}: a model with a secret field cannot be inserted through a remote store (the secret never leaves the process); insert it in the service",
+                    M::LABEL,
+                    secrets.join(", ")
+                )));
+            }
+            let op = Op::Insert {
+                model: M::LABEL.to_owned(),
+                new: encode(M::LABEL, &new)?,
+            };
+            match self.call(op).await? {
+                Answer::Row(Some(row)) => decode(M::LABEL, row),
+                Answer::Row(None) => Err(written_unreadable(M::LABEL)),
+                other => Err(unexpected("insert", &other)),
+            }
+        })
     }
 
-    async fn update<M: BridgeModel>(
+    fn update<M: BridgeModel>(
         &self,
         pk: M::Pk,
         changes: M::Changes,
-    ) -> Result<M, StoreError> {
-        refuse_secrets::<M, _>(&changes, "change", true)?;
-        let op = Op::Update {
-            model: M::LABEL.to_owned(),
-            pk: encode(M::LABEL, &pk)?,
-            changes: encode(M::LABEL, &changes)?,
-        };
-        match self.call(op).await? {
-            Answer::Row(Some(row)) => decode(M::LABEL, row),
-            Answer::Row(None) => Err(written_unreadable(M::LABEL)),
-            other => Err(unexpected("update", &other)),
-        }
+    ) -> impl Future<Output = Result<M, StoreError>> + MaybeSend {
+        Box::pin(async move {
+            refuse_secrets::<M, _>(&changes, "change", true)?;
+            let op = Op::Update {
+                model: M::LABEL.to_owned(),
+                pk: encode(M::LABEL, &pk)?,
+                changes: encode(M::LABEL, &changes)?,
+            };
+            match self.call(op).await? {
+                Answer::Row(Some(row)) => decode(M::LABEL, row),
+                Answer::Row(None) => Err(written_unreadable(M::LABEL)),
+                other => Err(unexpected("update", &other)),
+            }
+        })
     }
 
-    async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
-        refuse_secrets::<M, _>(&row, "save", false)?;
-        let op = Op::Save {
-            model: M::LABEL.to_owned(),
-            row: encode(M::LABEL, &row)?,
-        };
-        match self.call(op).await? {
-            Answer::Row(Some(row)) => decode(M::LABEL, row),
-            Answer::Row(None) => Err(written_unreadable(M::LABEL)),
-            other => Err(unexpected("save", &other)),
-        }
+    fn save<M: BridgeModel>(
+        &self,
+        row: M,
+    ) -> impl Future<Output = Result<M, StoreError>> + MaybeSend {
+        Box::pin(async move {
+            refuse_secrets::<M, _>(&row, "save", false)?;
+            let op = Op::Save {
+                model: M::LABEL.to_owned(),
+                row: encode(M::LABEL, &row)?,
+            };
+            match self.call(op).await? {
+                Answer::Row(Some(row)) => decode(M::LABEL, row),
+                Answer::Row(None) => Err(written_unreadable(M::LABEL)),
+                other => Err(unexpected("save", &other)),
+            }
+        })
     }
 
-    async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<Deleted, StoreError> {
-        let op = Op::Delete {
-            model: M::LABEL.to_owned(),
-            pk: encode(M::LABEL, &pk)?,
-        };
-        match self.call(op).await? {
-            Answer::Deleted(deleted) => Ok(deleted),
-            other => Err(unexpected("delete", &other)),
-        }
+    fn delete<M: BridgeModel>(
+        &self,
+        pk: M::Pk,
+    ) -> impl Future<Output = Result<Deleted, StoreError>> + MaybeSend {
+        Box::pin(async move {
+            let op = Op::Delete {
+                model: M::LABEL.to_owned(),
+                pk: encode(M::LABEL, &pk)?,
+            };
+            match self.call(op).await? {
+                Answer::Deleted(deleted) => Ok(deleted),
+                other => Err(unexpected("delete", &other)),
+            }
+        })
     }
 
-    async fn expression_values<M: BridgeModel>(
+    fn expression_values<M: BridgeModel>(
         &self,
         name: &str,
         pks: Vec<M::Pk>,
-    ) -> Result<Vec<(M::Pk, Value)>, StoreError> {
-        let op = Op::ExpressionValues {
-            model: M::LABEL.to_owned(),
-            name: name.to_owned(),
-            pks: pks
-                .iter()
-                .map(|pk| encode(M::LABEL, pk))
-                .collect::<Result<_, _>>()?,
-        };
-        match self.call(op).await? {
-            Answer::Values(values) => values
-                .into_iter()
-                .map(|(pk, value)| Ok((decode(M::LABEL, pk)?, value)))
-                .collect(),
-            other => Err(unexpected("expression_values", &other)),
-        }
+    ) -> impl Future<Output = Result<Vec<(M::Pk, Value)>, StoreError>> + MaybeSend {
+        Box::pin(async move {
+            let op = Op::ExpressionValues {
+                model: M::LABEL.to_owned(),
+                name: name.to_owned(),
+                pks: pks
+                    .iter()
+                    .map(|pk| encode(M::LABEL, pk))
+                    .collect::<Result<_, _>>()?,
+            };
+            match self.call(op).await? {
+                Answer::Values(values) => values
+                    .into_iter()
+                    .map(|(pk, value)| Ok((decode(M::LABEL, pk)?, value)))
+                    .collect(),
+                other => Err(unexpected("expression_values", &other)),
+            }
+        })
     }
 
-    async fn update_where<M: BridgeModel>(
+    fn update_where<M: BridgeModel>(
         &self,
         query: Query<M>,
         changes: M::Changes,
-    ) -> Result<u64, StoreError> {
-        unsliced(&query, UPDATE_SLICED)?;
-        let query = query_of(query)?;
-        refuse_secrets::<M, _>(&changes, "change", true)?;
-        let op = Op::UpdateWhere {
-            model: M::LABEL.to_owned(),
-            query,
-            changes: encode(M::LABEL, &changes)?,
-        };
-        match self.call(op).await? {
-            Answer::Count(n) => Ok(n),
-            other => Err(unexpected("update_where", &other)),
-        }
+    ) -> impl Future<Output = Result<u64, StoreError>> + MaybeSend {
+        Box::pin(async move {
+            unsliced(&query, UPDATE_SLICED)?;
+            let query = query_of(query)?;
+            refuse_secrets::<M, _>(&changes, "change", true)?;
+            let op = Op::UpdateWhere {
+                model: M::LABEL.to_owned(),
+                query,
+                changes: encode(M::LABEL, &changes)?,
+            };
+            match self.call(op).await? {
+                Answer::Count(n) => Ok(n),
+                other => Err(unexpected("update_where", &other)),
+            }
+        })
     }
 
-    async fn delete_where<M: BridgeModel>(&self, query: Query<M>) -> Result<Deleted, StoreError> {
-        unsliced(&query, DELETE_SLICED)?;
-        let op = Op::DeleteWhere {
-            model: M::LABEL.to_owned(),
-            query: query_of(query)?,
-        };
-        match self.call(op).await? {
-            Answer::Deleted(deleted) => Ok(deleted),
-            other => Err(unexpected("delete_where", &other)),
-        }
+    fn delete_where<M: BridgeModel>(
+        &self,
+        query: Query<M>,
+    ) -> impl Future<Output = Result<Deleted, StoreError>> + MaybeSend {
+        Box::pin(async move {
+            unsliced(&query, DELETE_SLICED)?;
+            let op = Op::DeleteWhere {
+                model: M::LABEL.to_owned(),
+                query: query_of(query)?,
+            };
+            match self.call(op).await? {
+                Answer::Deleted(deleted) => Ok(deleted),
+                other => Err(unexpected("delete_where", &other)),
+            }
+        })
     }
 }
 
