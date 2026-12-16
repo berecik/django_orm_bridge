@@ -407,3 +407,129 @@ async fn the_client_opens_with_subprotocols_and_learns_the_selected_one() {
     transport.close().await;
     assert_eq!(offered.await.unwrap(), [] as [&str; 0]);
 }
+
+/// A message a little over the limit: `serve` says why in its closing message and then in the
+/// close frame; the client reads on to the frame, so the code is there when the call fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_a_little_over_the_limit_learns_the_code_too() {
+    let (url, _served) = server(Limits::default()).await;
+    let (store, driver) = remote(&url).await;
+    let new = library::row(serde_json::json!({"slug": "x".repeat((1 << 20) + 1000)}));
+    let answer = store.insert::<Tag>(new).await;
+    let Err(StoreError::Unavailable(why)) = &answer else {
+        panic!("{answer:?}");
+    };
+    assert!(
+        why.starts_with("the server closed the connection: a message of ")
+            && why.ends_with(" bytes is over the limit of 1048576"),
+        "{why}"
+    );
+    assert!(driver.await.unwrap().is_err());
+    let closed = store
+        .closed_with()
+        .expect("the close frame after the closing message");
+    assert_eq!(closed.close_code(), Some(1009));
+    assert_eq!(
+        closed.close_reason(),
+        why.strip_prefix("the server closed the connection: ")
+    );
+}
+
+/// A server that selects none of the offered subprotocols (one that does not know them: any
+/// `accept`, any 0.5.0 service) fails the client's handshake, as it fails a browser's; the error
+/// quotes no protocol (one may be a token).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_selects_no_subprotocol_fails_the_handshake() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/data", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let _ = django_orm_bridge::remote::tokio::accept(stream).await;
+    });
+    let refused = connect_with_protocols(&url, [], ["bridge.v1", "token.abc123"]).await;
+    let error = refused.expect_err("no subprotocol selected");
+    assert_eq!(
+        error.message(),
+        "WebSocket protocol error: SubProtocol error: Server sent no subprotocol"
+    );
+    assert!(!error.message().contains("abc123") && error.close_code().is_none());
+}
+
+// --- a session that ends under `serve`, as docs/remote.md shows it ---------------------------------
+
+/// A transport that ends when the caller's session does, and says so with a close code: `serve`
+/// owns the transport, so the session's end reaches the connection through it.
+struct UntilSessionEnds<T> {
+    inner: T,
+    /// Set to true when the session ends (logout, expiry, a changed password).
+    ended: tokio::sync::watch::Receiver<bool>,
+}
+
+impl<T: Transport> Transport for UntilSessionEnds<T> {
+    async fn send(&mut self, text: String) -> Result<(), TransportError> {
+        self.inner.send(text).await
+    }
+
+    // cancel-safe as the transport inside is: the next message, or the session's end
+    async fn recv(&mut self) -> Result<Option<String>, TransportError> {
+        let ended = async {
+            let _ = self.ended.wait_for(|ended| *ended).await;
+        };
+        tokio::select! {
+            message = self.inner.recv() => message,
+            () = ended => {
+                // the application's own code (4000 to 4999): the front signs in again
+                self.inner.close_with(4401, "session ended").await;
+                Ok(None)
+            }
+        }
+    }
+
+    async fn close(&mut self) {
+        self.inner.close().await
+    }
+
+    async fn close_with(&mut self, code: u16, reason: &str) {
+        self.inner.close_with(code, reason).await
+    }
+
+    fn closed_with(&self) -> Option<TransportError> {
+        self.inner.closed_with()
+    }
+}
+
+/// The recipe run: the service ends a session while `serve` holds the connection; `serve` ends in
+/// order, and the client's store says the session ended (4401), not that the network failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_ended_under_serve_reaches_the_client_as_its_close_code() {
+    let (end, ended) = tokio::sync::watch::channel(false);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/data", listener.local_addr().unwrap());
+    let served = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let inner = django_orm_bridge::remote::tokio::accept(stream)
+            .await
+            .unwrap();
+        let transport = UntilSessionEnds { inner, ended };
+        let store = library::store();
+        let policy = Policy::<()>::allow_all(&Models, &METAS);
+        serve(transport, &store, &Models, &policy, (), Limits::default()).await
+    });
+    let (store, driver) = remote(&url).await;
+    assert_eq!(store.count(Query::<Author>::all()).await, Ok(3));
+    assert_eq!(store.closed_with(), None);
+
+    end.send(true).unwrap();
+    let unavailable = StoreError::Unavailable("the server closed the connection".into());
+    assert_eq!(driver.await.unwrap(), Err(unavailable.clone()));
+    assert_eq!(store.count(Query::<Author>::all()).await, Err(unavailable));
+    assert_eq!(
+        store.closed_with(),
+        Some(TransportError::closed(4401, "session ended"))
+    );
+    let ended = served.await.unwrap();
+    assert!(
+        ended.is_ok(),
+        "serve ends as when the client closed: {ended:?}"
+    );
+}

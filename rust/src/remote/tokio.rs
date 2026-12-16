@@ -110,8 +110,10 @@ pub async fn connect<'h>(
 
 /// [`connect`] offering subprotocols (the `Sec-WebSocket-Protocol` header, in this order): what a
 /// browser front can send in place of a header, so one service takes both. The one the server
-/// selected is [`WebSocket::protocol`]; a server that selects one the client did not offer fails
-/// the handshake.
+/// selected is [`WebSocket::protocol`]. The server must select one of them: a server that selects
+/// none (one that does not know subprotocols, any `remote::tokio::accept`) or one the client did
+/// not offer fails the handshake (`SubProtocol error: Server sent no subprotocol`), as a browser
+/// fails it; the error quotes no protocol. With no protocol this is [`connect`].
 pub async fn connect_with_protocols<'h, 'p>(
     url: &str,
     headers: impl IntoIterator<Item = (&'h str, &'h str)>,
@@ -179,7 +181,7 @@ impl<S> WebSocket<S> {
     }
 
     /// The subprotocol the server selected, for a WebSocket of [`connect_with_protocols`]; `None`
-    /// when it selected none (and for one of [`connect`], [`accept`] or
+    /// when none was offered (and for one of [`connect`], [`accept`] or
     /// [`WebSocket::from_stream`]).
     pub fn protocol(&self) -> Option<&str> {
         self.protocol.as_deref()
@@ -190,13 +192,22 @@ impl<S> WebSocket<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    /// Sends a close frame with `code` and `reason`.
+    /// Sends a close frame with `code` and `reason`, within [`CLOSE_WAIT`] (a peer that does not
+    /// read cannot hold the connection longer).
     async fn say(&mut self, code: CloseCode, reason: &str) -> bool {
         let frame = CloseFrame {
             code,
             reason: close_reason(reason).into(),
         };
-        self.stream.close(Some(frame)).await.is_ok()
+        let mut wait = Delay::new(CLOSE_WAIT);
+        let mut close = std::pin::pin!(self.stream.close(Some(frame)));
+        poll_fn(|cx| {
+            if let Poll::Ready(sent) = close.as_mut().poll(cx) {
+                return Poll::Ready(sent.is_ok());
+            }
+            Pin::new(&mut wait).poll(cx).map(|()| false)
+        })
+        .await
     }
 
     /// After a close frame of ours: the frames still coming are read until the peer's close or

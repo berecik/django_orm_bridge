@@ -512,10 +512,20 @@ async fn drive<T: Transport>(
                 return Err(unavailable(format!("the connection failed: {e}")));
             }
         };
-        if welcomed {
-            answered(shared, &text)?;
+        let read_as = if welcomed {
+            answered(shared, &text)
         } else {
-            greeted(&schema, &text)?;
+            greeted(&schema, &text)
+        };
+        if let Err(error) = read_as {
+            // the server's closing message: its close frame follows; read on to it, so that the
+            // store can say with what the connection was closed
+            if serde_json::from_str::<Closing>(&text).is_ok() {
+                closed_after_closing(&mut transport, shared).await;
+            }
+            return Err(error);
+        }
+        if !welcomed {
             welcomed = true;
             let ready = {
                 let mut state = shared.lock();
@@ -531,6 +541,42 @@ async fn drive<T: Transport>(
         if read.is_multiple_of(YIELD_EVERY) {
             yield_now().await;
         }
+    }
+}
+
+/// How long the driver reads on after the server's closing message for the close frame that
+/// follows it (a server that sends none ends the connection at once, so nothing waits).
+const CLOSE_FRAME_WAIT: Duration = Duration::from_secs(2);
+
+/// After the server's closing message: what it still sends is read away until the connection
+/// ends, and the close frame it ended with is kept ([`RemoteStore::closed_with`]).
+async fn closed_after_closing<T: Transport>(transport: &mut T, shared: &Shared) {
+    let ended = {
+        let mut timer = pin!(Timer::new(CLOSE_FRAME_WAIT));
+        let mut read = pin!(async {
+            loop {
+                match transport.recv().await {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => return None,
+                    Err(error) => return Some(error),
+                }
+            }
+        });
+        poll_fn(|cx| {
+            if let Poll::Ready(ended) = read.as_mut().poll(cx) {
+                return Poll::Ready(Some(ended));
+            }
+            timer.as_mut().poll(cx).map(|()| None)
+        })
+        .await
+    };
+    let closed = match ended {
+        Some(None) => transport.closed_with(),
+        Some(Some(error)) => Some(error).filter(|e| e.close_code().is_some()),
+        None => None,
+    };
+    if closed.is_some() {
+        shared.lock().closed_with = closed;
     }
 }
 
