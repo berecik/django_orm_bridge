@@ -1,7 +1,7 @@
 {
   "$schema": "https://context7.com/schema/context7.json",
   "projectTitle": "django_orm_bridge",
-  "description": "Generate a Rust crate from Django models (plain serde structs that build for WASM, SeaORM entities with a feature), with model logic shared from Django and Django's queryset interface in Rust over an in-memory or PostgreSQL store.",
+  "description": "Generate a Rust crate from Django models (plain serde structs that build for WASM, SeaORM entities with a feature), with model logic shared from Django, Django's queryset interface in Rust over an in-memory, PostgreSQL or remote store, and a data API (RemoteStore, serve, a default-deny Policy) that serves the same models to a front.",
   "excludeFolders": ["python/tests", "rust/tests", ".claude-plugin", ".github", "examples/library/models_rs/tests"],
   "excludeFiles": ["llms-full.txt"],
   "rules": [
@@ -13,6 +13,7 @@
     "Query generated models like Django: Model::objects(&store).filter(fields::NAME.exact(..)).order_by([fields::ID.asc()]).to_vec().await, relation accessors such as author.books(&store); the store is MemoryStore::new(<crate>::registry()) without a database or SeaOrmStore::new(db) with the feature seaorm.",
     "A MemoryStore answers queries, relation steps and get of a missing key only for models marked complete (otherwise StoreError::NotCached): call mark_all_complete() after loading a whole 'orm_bridge parity --rows' file.",
     "The database must be PostgreSQL (PostGIS for geometry fields); the orm_bridge commands refuse another vendor. Run generate with the Django version the project runs: @expression SQL differs between Django releases.",
+    "Serve the models to a front with the data API, never with an endpoint per model: the service calls django_orm_bridge::remote::serve(transport, &store, &<crate>::remote::Models, &policy, ctx, limits) per connection under a Policy built from Policy::deny_all(), the caller authenticated on the WebSocket upgrade; the front uses RemoteStore::connect(transport, <crate>::remote::SCHEMA) and the same models (crate features remote, remote-tokio, remote-web).",
     "Verify with 'generate --check', then 'cargo test', 'cargo test --features seaorm' and 'cargo check --target wasm32-unknown-unknown' in the generated crate."
   ]
 }

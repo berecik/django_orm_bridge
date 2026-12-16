@@ -43,7 +43,11 @@ pub async fn tour<S: Store>(store: &S) -> Result<(), StoreError> {
     // lem.latest_title: a @shared member that uses the database, translated from Python
     // (self.books.filter(published__isnull=False).order_by("-published").first())
     let latest = lem.latest_title(store).await?;
-    println!("Latest of {}: {}", lem.name, latest.as_deref().unwrap_or("none"));
+    println!(
+        "Latest of {}: {}",
+        lem.name,
+        latest.as_deref().unwrap_or("none")
+    );
 
     // book.author, and book.tags.order_by("name")
     let first = &cheap[0];

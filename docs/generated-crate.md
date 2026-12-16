@@ -26,6 +26,7 @@ Cargo.toml                    created once, yours
 AGENTS.md                     created once, yours: the rules of the crate for coding agents
 src/lib.rs                    generated: <app>::<model> re-exports, SCHEMA_VERSION, registry()
 src/schema_version.rs         generated: the migrations the crate was made from
+src/remote.rs                 generated (remote): the data API's dispatcher, Models, SCHEMA
 src/generated/<app>/<model>.rs  generated: Model, its interface, metadata, field handles, members;
                               with seaorm relations, writes, deletes
 src/custom/mod.rs             created once, yours: declare your own modules here
@@ -177,7 +178,8 @@ through the accessors; one that should run on other implementations too uses the
 
 **The metadata**: `Model` implements `django_orm_bridge::BridgeModel`: `LABEL`
 (`"shop.Product"`), `TABLE`, `PK` (the key's field name), `FIELDS` (each field's name, column,
-`FieldKind`, nullability and whether it is secret, in the struct's order), `RELATIONS` (each forward, reverse and
+`FieldKind`, nullability, whether it is secret and Django's `max_length` when the field has one,
+`FieldMeta::max_length`, for a front's forms; in the struct's order), `RELATIONS` (each forward, reverse and
 many-to-many relation: its kind, target label, the fields and columns it matches, and for a
 many-to-many the through table and its two columns), `EXPRESSIONS` (the `@expression` members),
 `ORDERING` (`Meta.ordering`, see [queries.md](queries.md#metaordering)), `META` (all of these in

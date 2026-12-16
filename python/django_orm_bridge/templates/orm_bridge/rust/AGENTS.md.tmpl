@@ -25,6 +25,7 @@ python manage.py orm_bridge explain <app.Model>[.<member>]                # what
 cargo test                                          # plain
 cargo test --features seaorm                        # against DATABASE_URL (a database Django migrated)
 cargo check --target wasm32-unknown-unknown         # the WebAssembly build
+cargo check --features remote --target wasm32-unknown-unknown   # the data API, for a front
 ```
 
 ## Use the models like Django
@@ -41,7 +42,24 @@ let products = shops[0].products(&store).count().await?;
 `store` is a `django_orm_bridge::Store`: `MemoryStore::new(<crate>::registry())` (plain, in memory,
 WebAssembly; call `mark_all_complete()` after loading every row, so relation steps may read them)
 or, with the feature `seaorm`, `SeaOrmStore::new(db)` on a database Django migrated
-(`store.begin()` for a transaction).
+(`store.begin()` for a transaction), or, with the feature `remote`, a `RemoteStore` (below).
+
+## The data API (feature `remote`)
+
+`src/remote.rs` has `Models`, `SCHEMA` and `models()`: nothing per model is written by hand.
+
+- A service serves the models on one connection with
+  `django_orm_bridge::remote::serve(transport, &store, &{{ crate_path }}::remote::Models, &policy, ctx, limits)`.
+  Write the `Policy` (it starts from `Policy::deny_all()`: what it does not name is refused) and
+  the authentication on the WebSocket's upgrade; never a handler per model.
+- A front uses the same models on
+  `RemoteStore::connect(transport, {{ crate_path }}::remote::SCHEMA)` (spawn the driver it gives), as
+  on any store. The handshake refuses a front generated from other models: regenerate it.
+- The transports are the features `remote-tokio` (a server, a native client) and `remote-web`
+  (the browser). Secret fields never cross, whatever the policy.
+- A write answers its row only when the caller may read it (a `RemoteStore` gives `NotShown`
+  otherwise: the write was made); `set_on_insert` fields are forced by the server, read-only ones
+  may be sent unchanged but not changed.
 
 ## Shared members
 
@@ -61,5 +79,6 @@ One page per topic, with raw URLs for tools in https://raw.githubusercontent.com
 - lookups and their rules: https://github.com/berecik/django_orm_bridge/blob/main/docs/queries.md
 - the stores: https://github.com/berecik/django_orm_bridge/blob/main/docs/stores.md
 - `@shared`, `@expression` and every refusal: https://github.com/berecik/django_orm_bridge/blob/main/docs/decorators.md
+- the data API (RemoteStore, serve, Policy, the protocol): https://github.com/berecik/django_orm_bridge/blob/main/docs/remote.md
 - recipes: https://github.com/berecik/django_orm_bridge/blob/main/docs/cookbook.md
 - the rules for coding agents: https://github.com/berecik/django_orm_bridge/blob/main/docs/for-agents.md

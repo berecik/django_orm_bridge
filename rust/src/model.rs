@@ -83,6 +83,10 @@ pub struct ExpressionMeta {
     pub kind: FieldKind,
     /// Whether the annotation allows `None`.
     pub nullable: bool,
+    /// Whether the member reads a secret field: the export refuses such a member, so a generated
+    /// crate has none; a description that carries one anyway is marked so, and no query read from
+    /// data, nor the data API, uses it (it would be an oracle on the secret).
+    pub secret: bool,
 }
 
 /// The metadata of a model as one value ([`BridgeModel::META`]); a generated crate lists them all
@@ -261,6 +265,13 @@ pub struct FieldMeta {
     /// A secret field (a password hash): never serialised, never printed; a store that sends rows
     /// elsewhere leaves it out ([`crate::secret`]).
     pub secret: bool,
+    /// Django's `max_length` of the field (a `CharField`, `SlugField`, `EmailField`, `FileField`),
+    /// in characters, as Django validates it; `None` when Django gives none. Carried for a front's
+    /// forms; no store checks it (the database's column does).
+    pub max_length: Option<u32>,
+    /// A key the database assigns (Django's `AutoField`, `BigAutoField`, `SmallAutoField`): a
+    /// remote client may not choose it unless the policy allows it (`Policy::client_keys`).
+    pub generated: bool,
 }
 
 /// How a relation reaches the other model.
@@ -309,6 +320,44 @@ pub struct RelationMeta {
     pub through: Option<Through>,
     /// A forward relation's `on_delete` (the other kinds: `DoNothing`).
     pub on_delete: OnDelete,
+    /// The target model's relations (its `BridgeModel::RELATIONS`), so a store can follow a
+    /// relation step inside a step: a server's narrowing that crosses a relation, composed inside
+    /// a step of a request. `None` when not given ([`Self::target_relations`]): a step inside a
+    /// step across this relation is then refused.
+    pub target_relations: Option<TargetRelations>,
+}
+
+/// The relations of a relation's target, read when needed: a function, because two models that
+/// reach each other cannot hold each other's relations as constants.
+#[derive(Clone, Copy)]
+pub struct TargetRelations(fn() -> &'static [RelationMeta]);
+
+impl TargetRelations {
+    /// The target's relations.
+    pub fn get(self) -> &'static [RelationMeta] {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for TargetRelations {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TargetRelations(..)")
+    }
+}
+
+// equal when they give the same relations: a function's address is no identity
+impl PartialEq for TargetRelations {
+    fn eq(&self, other: &TargetRelations) -> bool {
+        std::ptr::eq(self.get(), other.get())
+    }
+}
+
+impl Eq for TargetRelations {}
+
+impl std::hash::Hash for TargetRelations {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self.get(), state);
+    }
 }
 
 /// The table between the two sides of a many-to-many relation: its row links the row whose
@@ -329,6 +378,9 @@ pub struct Through {
     pub target_field: &'static str,
     /// The through table's column pointing to the target.
     pub target_column: &'static str,
+    /// Whether Django created the through model (`through._meta.auto_created`): a bare link table,
+    /// whose rows follow the rows they link. An explicit `through=` model is a model of its own.
+    pub auto_created: bool,
 }
 
 // The metadata structs are `#[non_exhaustive]`, so a later version may add to them: generated
@@ -348,12 +400,26 @@ impl FieldMeta {
             kind,
             nullable,
             secret: false,
+            max_length: None,
+            generated: false,
         }
+    }
+
+    /// The same column, a key the database assigns ([`Self::generated`]).
+    pub const fn generated(mut self) -> FieldMeta {
+        self.generated = true;
+        self
     }
 
     /// The same column, secret ([`crate::secret`]).
     pub const fn secret(mut self) -> FieldMeta {
         self.secret = true;
+        self
+    }
+
+    /// The same column, with Django's `max_length`.
+    pub const fn max_length(mut self, characters: u32) -> FieldMeta {
+        self.max_length = Some(characters);
         self
     }
 }
@@ -365,7 +431,15 @@ impl ExpressionMeta {
             name,
             kind,
             nullable,
+            secret: false,
         }
+    }
+
+    /// The same member, reading a secret field: refused in a query read from data and by the
+    /// data API.
+    pub const fn secret(mut self) -> ExpressionMeta {
+        self.secret = true;
+        self
     }
 }
 
@@ -391,6 +465,7 @@ impl RelationMeta {
             target_table: "",
             through: None,
             on_delete: OnDelete::DoNothing,
+            target_relations: None,
         }
     }
 
@@ -412,6 +487,16 @@ impl RelationMeta {
     /// The target model's table.
     pub const fn target_table(mut self, table: &'static str) -> RelationMeta {
         self.target_table = table;
+        self
+    }
+
+    /// The target model's relations, `|| Target::RELATIONS`: a store can then follow a relation
+    /// step inside a step across this relation (a server's narrowing composed into a request).
+    pub const fn target_relations(
+        mut self,
+        relations: fn() -> &'static [RelationMeta],
+    ) -> RelationMeta {
+        self.target_relations = Some(TargetRelations(relations));
         self
     }
 
@@ -443,7 +528,14 @@ impl Through {
             source_column: source.1,
             target_field: target.0,
             target_column: target.1,
+            auto_created: false,
         }
+    }
+
+    /// The same through model, created by Django (a bare link table).
+    pub const fn auto_created(mut self) -> Through {
+        self.auto_created = true;
+        self
     }
 }
 

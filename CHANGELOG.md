@@ -4,6 +4,139 @@ All notable changes. The format follows [Keep a Changelog](https://keepachangelo
 versions follow [Semantic Versioning](https://semver.org/). Before 1.0 a minor version may
 break; every break is listed here and has a section in [docs/upgrading.md](docs/upgrading.md).
 
+## [0.5.0] - Unreleased
+
+The data API: a front holds a `RemoteStore` and uses the generated models on it as the service
+does; the service answers through `serve`, under a `Policy` that allows nothing by default
+([docs/remote.md](docs/remote.md), [docs/layers.md](docs/layers.md)). Everything new is behind
+features that are off by default.
+
+### Changed (breaking for 0.4)
+- **The code 0.5 generates needs the support crate 0.5** (the generated `lib.rs` calls
+  `django_orm_bridge::remote_module!()`): `generate` stops before writing anything on a crate whose
+  `Cargo.toml` (created once) asks crates.io for an older `django_orm_bridge`, and says what to
+  change ([docs/upgrading.md](docs/upgrading.md#upgrading-from-04)).
+- **The export refuses an `@expression` member that reads a secret field** (directly, across a
+  relation, in a subquery or an aggregate's filter): `<label>.<member>: an @expression may not read
+  a secret field (<app.Model.field>)`, also the system check `orm_bridge.E004`. Its value, or a
+  condition or an ordering on it, would be an oracle on the secret. The check fails closed: two
+  nets (the resolved query walked, orderings by name and combined queries included; and its
+  compiled SQL searched for a secret column of a table in it), and an expression it cannot
+  analyse (raw SQL, `extra()`, anything it cannot see into) is refused, native ones too, whenever
+  an installed model has a secret field (`auth.User.password` by default). A
+  description that carries one anyway gets it marked (`ExpressionMeta::secret`), and no query
+  read from data nor the data API uses it.
+- **A primary key cannot be secret** (refused at export).
+- **A query read from data** (`RawQuery::validate`, a `Query<M>` deserialised) cannot order by a
+  secret field (it would tell the order of the values); a store's own typed query still may.
+  `RawQuery::validate` also checks the condition before folding it to its canonical form, so a
+  part the folding drops (`or` with `all`) is checked too: such a query that 0.4 accepted is
+  refused.
+- `generate` warns on stderr about the custom file of each model no longer exported (it was a
+  `kept: ... (its model is gone)` line on stdout); the file is still kept.
+- `MemoryStore`: every write waits while an atomic unit is open (units journal their writes
+  and undo them; before, a unit's snapshot was restored over writes made meanwhile). Its RESTRICT
+  refusal names the relation, no longer the key of the restricting row, and a member value it
+  does not hold names no row.
+
+### Added
+- **Support crate, feature `remote`** (plain Rust, no runtime, no SQL, builds for
+  `wasm32-unknown-unknown`):
+  - protocol 1 (`remote::protocol`: `Hello`, `Welcome`, `Request`/`Op`, `Response`/`Answer`,
+    `WireError`, `Closing`, each with one fixed JSON form; the text of a backend, conflict or
+    foreign-key error never crosses), the `Transport` trait (`send`, `recv`, `close`) and
+    `transport::loopback()`;
+  - `RemoteStore` (`impl Store`): `new`/`connect`/`connect_with_timeout` give the store and the
+    `Driver` future the caller spawns; the handshake on protocol and schema hash; requests matched
+    by id, many in flight; a timeout of any length (default 30 s); secret fields refused before
+    anything is sent;
+  - `Dispatch` (implemented by a generated crate's `remote::Models` through `visit` and a
+    `ModelVisitor`), `dispatch_model` and `not_dispatched`: the typed call by the model's label (a
+    write must be a JSON object; secret fields neither leave nor enter); `QueryError::BadJson`
+    for a value of a request that does not read as the model's (naming the field or the kind of
+    value, never the value);
+  - `Policy<C>`: what a caller may do, nothing by default (`deny_all`, `read`/`insert`/`update`/
+    `delete` rules per model as narrowing conditions of the caller's context, `expression`,
+    `readonly_fields`, `set_on_insert`, `max_rows`, `allow_all` for tests and trusted callers);
+    `Policy::apply`, the pure plan of a request: reads narrowed (ANDed), the target's read rule
+    inside every relation step (a rule that itself crosses a relation composes as a step inside
+    the step, which the store evaluates in the same query: no row fetched, no cap on rows; each
+    model's rule built once per request), `@expression` members only when named; `update_where`
+    and `delete_where` narrowed by the write rule and the read rule, so a bulk write's condition
+    cannot probe rows the caller may not read. Fields the server owns: `set_on_insert` forces its
+    value on an insert; a read-only field (or one set on insert) may be sent unchanged on an
+    update but not changed, and only on a row the caller may read; on an insert a read-only
+    field is the store's. Keys the database assigns are the service's: an insert naming one, or
+    a `save` that does not update, is refused (`<label>: the key is assigned by the service`)
+    unless `client_keys::<M>()` allows it. `Q::all()`;
+  - `serve(transport, &store, &models, &policy, ctx, Limits)`: one connection. The handshake;
+    requests planned by the policy and carried out concurrently (32 at once, counting the
+    answers the peer has not taken, then back-pressure; the requests already started run on
+    while an answer waits); a peer that takes no answer within `Limits::send_timeout` (30 s)
+    loses the connection; when a connection ends, its requests still running fail at their next
+    store call and their units are rolled back. Writes in one atomic unit, checked on the stored
+    rows (locked, `FOR UPDATE` on `SeaOrmStore`, always in key order whatever the client's
+    ordering, so two bulk writes never deadlock on each other; a `save` decides between update and insert on
+    the locked row and inserts with an `INSERT`) and undone on refusal; a write's answer shows the
+    row only when the caller may read it, checked in that unit (`{"row":null}` otherwise,
+    `StoreError::NotShown` on the client), and
+    `update_where` and deletes count only rows the caller may read; a row outside the narrowing
+    answered as a missing one; a `list` over `max_rows` refused; a message over 1 MiB closing the
+    connection with the reason (`{"closing": ...}`); `Limits::relation_steps` (16) bounding the
+    relation steps of one request, the policy's included, before any store call;
+    `Limits::hello_timeout` (30 s) and `Limits::idle_timeout` (none); `Limits::on_error`, the
+    operator's hook for every error whole, before it is reduced for the wire (`ErrorEvent`: the
+    connection's number, the request's id, the error). A delete
+    checks, in the same unit and before it deletes, every row its `on_delete` rules reach
+    (CASCADE: within that model's delete rule; SET_NULL/SET_DEFAULT: its update rule before and
+    after, the field not fixed; the link rows of a many-to-many table Django created follow
+    unless the policy names that table; an explicit `through=` model needs its own rule); one row
+    outside refuses the whole request, and the answer counts only the models the caller may
+    read. `Through::auto_created` (`"auto_created"` in the description).
+- **Support crate, feature `remote-tokio`**: `remote::tokio::{connect, accept, accept_with}` and
+  `WebSocket::from_stream`, WebSocket transports on tokio-tungstenite 0.30. **Feature
+  `remote-web`**: `remote::web::connect`, the browser's WebSocket, on wasm32.
+- **Support crate**: `Store::atomic(unit)` and the trait `AtomicUnit`, one atomic unit of work
+  (`SeaOrmStore`: a transaction; `MemoryStore`: a journal of the unit's writes, undone on
+  failure, panic or drop, every write waiting while a unit is open; a unit nested in a unit is a
+  savepoint on both); the default refuses, so a store of 0.4 builds unchanged. On `MemoryStore`
+  a write on the store itself inside one of its units is refused (it would wait forever), and a
+  write that panics in a unit is undone with it. `Query::select_for_update` (`RawQuery::for_update`,
+  never on the wire). A relation step inside a step in a store's own query (`Query::check`; a
+  query read from data still crosses one relation): `RelationMeta::target_relations`, which the
+  generator writes. `FieldMeta::generated`, a key the database assigns, which the generator
+  writes. `StoreError::NotShown`. `SeaOrmStore` reports a deadlock or a serialization failure
+  (SQLSTATE 40P01, 40001) as `StoreError::Conflict`, to retry, not `Backend`.
+- **The generated crate**: `src/remote.rs` behind its feature `remote` (`dispatch`, `Models`,
+  `SCHEMA`, `MIGRATIONS`, `models()`): `SCHEMA`, which the handshake compares, is a sha256 of the
+  description the crate was generated from and of the support crate's minor version, so crates
+  whose generated code means anything different refuse each other (a service and its fronts
+  share one generated crate: two generations by different Django releases differ in their
+  `@expression` SQL); `MIGRATIONS` is the migrations' hash `ensure_schema` checks; a new `Cargo.toml` has the features `remote`, `remote-tokio` and
+  `remote-web`, an existing one is told the line to add. The generated parity test has a second
+  test through a `RemoteStore` with the feature `remote`. A new crate's `AGENTS.md` describes the
+  data API.
+- `FieldMeta::max_length`: Django's `max_length` of a field (`None` when it has none), written by
+  the generator as `.max_length(n)`, so a front's form can know the limit Django validates.
+- `examples/library`: a data API `server` (on `SeaOrmStore`, under a policy, the caller
+  authenticated on the WebSocket upgrade) and `client` (a `RemoteStore` running the same calls,
+  then writes inside and outside the policy), run by the test suite.
+
+### Documented
+- [docs/remote.md](docs/remote.md): the protocol with every message's JSON (checked against the
+  code by `rust/tests/remote_docs.rs`), the policy with a worked example, writes and deletes, the
+  limits, what crosses the wire in an error, the security rules, the transports (Tokio, the
+  browser, an axum adapter that a test runs), and what `RemoteStore` does not do.
+- [docs/layers.md](docs/layers.md): the three layers of an application and what is written once
+  in each; what a front still writes by hand.
+- The parity test runs the generated body of a member, not an override in the custom file, and
+  leaves `@expression` members out ([docs/generated-tests.md](docs/generated-tests.md)).
+- `serve` keeps no log of a backend error's text (the rustdoc said "the server's log has the
+  rest").
+- The description's `"sample"` ([docs/generated-tests.md](docs/generated-tests.md)); a many-to-many
+  left out by `EXCLUDE_FIELDS` keeps its link rows on a delete through the crate
+  ([docs/types-and-settings.md](docs/types-and-settings.md)).
+
 ## [0.4.0] - 2026-12-15
 
 ### Added
@@ -277,6 +410,7 @@ Rust) and `@expression` (a Django expression as SQL); generated and custom files
 Django's write-time defaults and `on_delete` in Rust; `ensure_schema`; generated smoke and
 parity tests.
 
+[0.5.0]: https://github.com/berecik/django_orm_bridge/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/berecik/django_orm_bridge/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/berecik/django_orm_bridge/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/berecik/django_orm_bridge/compare/v0.2.0...v0.2.1

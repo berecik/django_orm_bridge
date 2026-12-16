@@ -141,7 +141,8 @@ impl django_orm_bridge::BridgeModel for Model {
             "id",
             django_orm_bridge::FieldKind::Int { bits: 64 },
             false,
-        ),
+        )
+        .generated(),
         django_orm_bridge::FieldMeta::new(
             "author_id",
             "author_id",
@@ -153,13 +154,15 @@ impl django_orm_bridge::BridgeModel for Model {
             "title",
             django_orm_bridge::FieldKind::Text,
             false,
-        ),
+        )
+        .max_length(200),
         django_orm_bridge::FieldMeta::new(
             "subtitle",
             "subtitle",
             django_orm_bridge::FieldKind::Text,
             true,
-        ),
+        )
+        .max_length(200),
         django_orm_bridge::FieldMeta::new(
             "price",
             "price",
@@ -182,6 +185,7 @@ impl django_orm_bridge::BridgeModel for Model {
         )
             .on("author_id", "author_id", "id", "id")
             .target_table(<crate::generated::library::author::Model as django_orm_bridge::BridgeModel>::TABLE)
+            .target_relations(|| <crate::generated::library::author::Model as django_orm_bridge::BridgeModel>::RELATIONS)
             .on_delete(django_orm_bridge::OnDelete::Cascade),
         django_orm_bridge::RelationMeta::new(
             "tags",
@@ -191,13 +195,15 @@ impl django_orm_bridge::BridgeModel for Model {
         )
             .on("id", "id", "id", "id")
             .target_table(<crate::generated::library::tag::Model as django_orm_bridge::BridgeModel>::TABLE)
+            .target_relations(|| <crate::generated::library::tag::Model as django_orm_bridge::BridgeModel>::RELATIONS)
             .through(
                 django_orm_bridge::Through::new(
                     "library.Book_tags",
                     "library_book_tags",
                     ("book_id", "book_id"),
                     ("tag_id", "tag_id"),
-                ),
+                )
+                .auto_created(),
             ),
     ];
     const EXPRESSIONS: &'static [django_orm_bridge::ExpressionMeta] = &[];

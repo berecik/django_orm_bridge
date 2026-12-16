@@ -9,7 +9,9 @@
 //! `BRIDGE_PARITY_FILE` it is skipped. A row on which the Python member raised an accepted
 //! exception (division by zero, overflow) is not compared, but a file with entries must compare one.
 //! A member that uses the database is answered by `SeaOrmStore` and by a `MemoryStore` holding the
-//! same rows; a row is compared as its key, a queryset as the keys of its rows (in order, or as a
+//! same rows, and with the feature `remote` by a second test through a `RemoteStore` (a server of
+//! the data API on `SeaOrmStore` over a loopback, under an allow-all policy), on the row fetched
+//! through it; a row is compared as its key, a queryset as the keys of its rows (in order, or as a
 //! set when the Python queryset is not ordered), and `DoesNotExist` or `MultipleObjectsReturned`
 //! as Python's `{"error": ...}`.
 
@@ -140,11 +142,14 @@ fn same(python: &Value, rust: &Value) -> bool {
 }
 
 /// The Rust values of `model`'s `member` on the row `pk`: one for a member without the
-/// database, one per store for a member that uses it.
-async fn rust_value(
+/// database, one per store for a member that uses it (and on `extra`, when given).
+// a key is cloned for the row read through the extra store; some keys are `Copy`
+#[allow(clippy::too_many_arguments, clippy::clone_on_copy)]
+async fn rust_value<R: Store>(
     db: &DatabaseConnection,
     sea: &SeaOrmStore,
     memory: &MemoryStore,
+    extra: Option<(&'static str, &R)>,
     model: &str,
     pk: &Value,
     member: &str,
@@ -152,13 +157,22 @@ async fn rust_value(
     Ok(match model {
         "library.Author" => {
             let key = serde_json::from_value::<i64>(pk.clone())?;
-            let row = models::library::author::Entity::find_by_id(key).one(db).await?;
+            let row = models::library::author::Entity::find_by_id(key.clone()).one(db).await?;
             let row = row.ok_or_else(|| format!("library.Author pk {pk}: no such row"))?;
             match member {
-                "latest_title" => vec![
-                    ("SeaOrmStore", outcome(library_author_latest_title(&row, sea).await)?),
-                    ("MemoryStore", outcome(library_author_latest_title(&row, memory).await)?),
-                ],
+                "latest_title" => {
+                    let mut found = vec![
+                        ("SeaOrmStore", outcome(library_author_latest_title(&row, sea).await)?),
+                        ("MemoryStore", outcome(library_author_latest_title(&row, memory).await)?),
+                    ];
+                    if let Some((on, extra)) = extra {
+                        // the row as that store gives it, and the member on that store
+                        let row = extra.get::<models::library::author::Model>(key.clone()).await?;
+                        let row = row.ok_or_else(|| format!("library.Author pk {pk}: no such row on {on}"))?;
+                        found.push((on, outcome(library_author_latest_title(&row, extra).await)?));
+                    }
+                    found
+                }
                 _ => unreachable!("the table lists the members"),
             }
         }
@@ -177,6 +191,32 @@ async fn rust_value(
 
 #[tokio::test]
 async fn shared_members_compute_what_python_computes() -> Result<(), Box<dyn std::error::Error>> {
+    parity::<MemoryStore>(None).await
+}
+
+django_orm_bridge::if_remote! {
+    /// The members that use the database once more, on a `RemoteStore`: a server of the data API
+    /// on `SeaOrmStore`, over a loopback, under an allow-all policy.
+    #[tokio::test]
+    async fn shared_members_through_a_remote_store() -> Result<(), Box<dyn std::error::Error>> {
+        if std::env::var("BRIDGE_PARITY_FILE").is_err() {
+            println!("parity: skipped (BRIDGE_PARITY_FILE is not set)");
+            return Ok(());
+        }
+        use django_orm_bridge::remote::{Limits, Policy, RemoteStore, serve, transport::loopback};
+        let served = SeaOrmStore::new(Database::connect(std::env::var("DATABASE_URL")?).await?);
+        let (near, far) = loopback();
+        tokio::spawn(async move {
+            let policy = Policy::<()>::allow_all(&models::remote::Models, models::remote::models());
+            serve(far, &served, &models::remote::Models, &policy, (), Limits::default()).await
+        });
+        let (remote, driver) = RemoteStore::connect(near, models::remote::SCHEMA).await?;
+        tokio::spawn(driver);
+        parity(Some(("RemoteStore", &remote))).await
+    }
+}
+
+async fn parity<R: Store>(extra: Option<(&'static str, &R)>) -> Result<(), Box<dyn std::error::Error>> {
     let Ok(path) = std::env::var("BRIDGE_PARITY_FILE") else {
         println!("parity: skipped (BRIDGE_PARITY_FILE is not set)");
         return Ok(());
@@ -206,7 +246,7 @@ async fn shared_members_compute_what_python_computes() -> Result<(), Box<dyn std
         let pk = &entry["pk"];
         let set = entry.get("ordered") == Some(&Value::Bool(false));
         let mut all = true;
-        let values = rust_value(&db, &sea, &memory, model, pk, member).await?;
+        let values = rust_value(&db, &sea, &memory, extra, model, pk, member).await?;
         let stores = values.len() > 1;
         for (store, rust) in values {
             if !(if set { same_as_set(python, &rust) } else { same(python, &rust) }) {
@@ -222,7 +262,10 @@ async fn shared_members_compute_what_python_computes() -> Result<(), Box<dyn std
     }
     println!("parity: compared {compared} values, skipped {raised} where Python raised");
     if on_stores > 0 {
-        println!("parity: {on_stores} of them use the database, each answered by SeaOrmStore and by MemoryStore");
+        match extra {
+            None => println!("parity: {on_stores} of them use the database, each answered by SeaOrmStore and by MemoryStore"),
+            Some((on, _)) => println!("parity: {on_stores} of them use the database, each answered by SeaOrmStore, by MemoryStore and by {on}"),
+        }
     }
     assert!(differ.is_empty(), "the Rust values differ:\n{}", differ.join("\n"));
     // a file whose every row raised in Python proves nothing

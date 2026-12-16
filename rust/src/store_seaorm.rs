@@ -324,7 +324,24 @@ pub fn db_error(error: DbErr) -> StoreError {
     match error.sql_err() {
         Some(SqlErr::UniqueConstraintViolation(message)) => StoreError::Conflict(message),
         Some(SqlErr::ForeignKeyConstraintViolation(message)) => StoreError::ForeignKey(message),
+        // a deadlock (40P01) or a serialization failure (40001): nothing was written, and the
+        // same request may succeed again
+        _ if retryable(&error) => StoreError::Conflict(database_message(&error)),
         _ => StoreError::Backend(database_message(&error)),
+    }
+}
+
+/// Whether the database refused the transaction as one to retry: SQLSTATE 40P01 (a deadlock) or
+/// 40001 (a serialization failure).
+fn retryable(error: &DbErr) -> bool {
+    use sea_orm::{RuntimeErr, sqlx};
+    match error {
+        DbErr::Conn(RuntimeErr::SqlxError(sqlx::Error::Database(db)))
+        | DbErr::Exec(RuntimeErr::SqlxError(sqlx::Error::Database(db)))
+        | DbErr::Query(RuntimeErr::SqlxError(sqlx::Error::Database(db))) => {
+            matches!(db.code().as_deref(), Some("40P01" | "40001"))
+        }
+        _ => false,
     }
 }
 
@@ -771,7 +788,9 @@ impl Writer {
             label: rel.target,
             table: alias.clone(),
             fields: rel.target_fields,
-            relations: &[],
+            // a step inside the step (a server's narrowing composed into a request): a nested
+            // EXISTS, evaluated in the same statement
+            relations: rel.target_relations.map_or(&[][..], |r| r.get()),
             members: &[],
             expression: no_expression,
         };
@@ -917,7 +936,7 @@ where
 
     /// Runs `write` in a transaction of its own (a savepoint inside a transaction): committed
     /// when it succeeds, rolled back when it fails.
-    async fn atomic<'s, T>(
+    async fn in_transaction<'s, T>(
         &'s self,
         write: impl for<'t> FnOnce(&'t DatabaseTransaction) -> Fut<'t, Result<T, StoreError>>
         + Send
@@ -942,6 +961,21 @@ impl<C> Store for SeaOrmStore<C>
 where
     C: ConnectionTrait + TransactionTrait + Send + Sync,
 {
+    async fn atomic<U: crate::store::AtomicUnit>(&self, unit: U) -> Result<U::Output, StoreError> {
+        let tx = self.begin().await?;
+        match unit.run(&tx).await {
+            Ok(done) => {
+                tx.commit().await?;
+                Ok(done)
+            }
+            Err(error) => {
+                // the unit's error is the one to report; a failed rollback ends the transaction anyway
+                let _ = tx.rollback().await;
+                Err(error)
+            }
+        }
+    }
+
     async fn get<M: BridgeModel>(&self, pk: M::Pk) -> Result<Option<M>, StoreError> {
         let ops = ops::<M>()?;
         let mut select = (ops.select)();
@@ -951,8 +985,14 @@ where
 
     async fn list<M: BridgeModel>(&self, query: Query<M>) -> Result<Vec<M>, StoreError> {
         let ops = ops::<M>()?;
+        let for_update = query.raw().for_update;
         match select_statement(&ops, query, true)? {
-            Some(select) => self.rows(&ops, &select).await,
+            Some(mut select) => {
+                if for_update {
+                    select.lock(sea_orm::sea_query::LockType::Update);
+                }
+                self.rows(&ops, &select).await
+            }
             None => Ok(Vec::new()),
         }
     }
@@ -981,7 +1021,7 @@ where
 
     async fn insert<M: BridgeModel>(&self, new: M::New) -> Result<M, StoreError> {
         let ops = ops::<M>()?;
-        self.atomic(move |txn| {
+        self.in_transaction(move |txn| {
             Box::pin(async move { (ops.insert)(txn, new).await.map_err(db_error) })
         })
         .await
@@ -996,7 +1036,7 @@ where
         refuse_key_change::<M>(&changes, Some(&pk))?;
         let cond = pk_in::<M>(std::slice::from_ref(&pk))?;
         let changed = self
-            .atomic(move |txn| {
+            .in_transaction(move |txn| {
                 Box::pin(async move {
                     (ops.update_rows)(txn, changes, cond)
                         .await
@@ -1021,7 +1061,7 @@ where
         {
             return Err(crate::secret::not_read(M::LABEL, name));
         }
-        self.atomic(move |txn| {
+        self.in_transaction(move |txn| {
             Box::pin(async move { (ops.save)(txn, row).await.map_err(db_error) })
         })
         .await
@@ -1029,7 +1069,7 @@ where
 
     async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<Deleted, StoreError> {
         let ops = ops::<M>()?;
-        self.atomic(move |txn| {
+        self.in_transaction(move |txn| {
             Box::pin(async move { (ops.delete)(txn, vec![pk]).await.map_err(bridge_error) })
         })
         .await
@@ -1087,7 +1127,7 @@ where
             None => Expr::cust("TRUE"),
         };
         let changed = self
-            .atomic(move |txn| {
+            .in_transaction(move |txn| {
                 Box::pin(async move {
                     (ops.update_count)(txn, changes, cond)
                         .await
@@ -1111,7 +1151,7 @@ where
         };
         let backend = self.db.get_database_backend();
         let statement = backend.build(&select);
-        self.atomic(move |txn| {
+        self.in_transaction(move |txn| {
             Box::pin(async move {
                 let rows = txn.query_all(statement).await.map_err(db_error)?;
                 let pks: Result<Vec<M::Pk>, StoreError> = rows
@@ -1132,6 +1172,70 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_step_inside_a_step_is_a_nested_exists() {
+        const INT: FieldKind = FieldKind::Int { bits: 64 };
+        static LIST: &[FieldMeta] = &[
+            FieldMeta::new("id", "id", INT, false),
+            FieldMeta::new("family_id", "family_id", INT, false),
+        ];
+        static TODO: &[FieldMeta] = &[
+            FieldMeta::new("id", "id", INT, false),
+            FieldMeta::new("list_id", "list_id", INT, false),
+        ];
+        static TODO_RELATIONS: &[RelationMeta] =
+            &[
+                RelationMeta::new("list", RelationKind::ForeignKey, "t.List", LIST)
+                    .on("list_id", "list_id", "id", "id")
+                    .target_table("list"),
+            ];
+        static LIST_RELATIONS: &[RelationMeta] = &[
+            RelationMeta::new("todos", RelationKind::Reverse, "t.Todo", TODO)
+                .on("id", "id", "list_id", "list_id")
+                .target_table("todo")
+                .target_relations(|| TODO_RELATIONS),
+            RelationMeta::new("untold", RelationKind::Reverse, "t.Todo", TODO)
+                .on("id", "id", "list_id", "list_id")
+                .target_table("todo"),
+        ];
+        let scope = Scope {
+            label: "t.List",
+            table: "list".to_owned(),
+            fields: LIST,
+            relations: LIST_RELATIONS,
+            members: &[],
+            expression: no_expression,
+        };
+        let nested = |relation: &str| Cond::Via {
+            relation: relation.to_owned(),
+            cond: Box::new(Cond::Via {
+                relation: "list".to_owned(),
+                cond: Box::new(Cond::Lookup {
+                    field: "family_id".to_owned(),
+                    op: Op::Exact,
+                    value: serde_json::json!(1),
+                }),
+            }),
+        };
+        let expr = Writer::default()
+            .cond(&scope, &nested("todos"), false)
+            .unwrap();
+        let sql = SqlQuery::select()
+            .expr(expr)
+            .to_owned()
+            .to_string(sea_orm::sea_query::PostgresQueryBuilder);
+        assert_eq!(
+            sql,
+            r#"SELECT EXISTS(SELECT 1 FROM "todo" AS "orm_bridge_v1" WHERE "orm_bridge_v1"."list_id" = "list"."id" AND EXISTS(SELECT 1 FROM "list" AS "orm_bridge_v2" WHERE "orm_bridge_v2"."id" = "orm_bridge_v1"."list_id" AND "orm_bridge_v2"."family_id" = 1))"#
+        );
+        // a relation that does not give its target's relations: refused, not guessed
+        assert!(
+            Writer::default()
+                .cond(&scope, &nested("untold"), false)
+                .is_err()
+        );
+    }
 
     #[test]
     fn like_patterns_take_wildcards_literally() {

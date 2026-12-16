@@ -9,7 +9,9 @@
 //! `BRIDGE_PARITY_FILE` it is skipped. A row on which the Python member raised an accepted
 //! exception (division by zero, overflow) is not compared, but a file with entries must compare one.
 //! A member that uses the database is answered by `SeaOrmStore` and by a `MemoryStore` holding the
-//! same rows; a row is compared as its key, a queryset as the keys of its rows (in order, or as a
+//! same rows, and with the feature `remote` by a second test through a `RemoteStore` (a server of
+//! the data API on `SeaOrmStore` over a loopback, under an allow-all policy), on the row fetched
+//! through it; a row is compared as its key, a queryset as the keys of its rows (in order, or as a
 //! set when the Python queryset is not ordered), and `DoesNotExist` or `MultipleObjectsReturned`
 //! as Python's `{"error": ...}`.
 {% if comments %}
@@ -128,11 +130,14 @@ fn same(python: &Value, rust: &Value) -> bool {
 }
 
 /// The Rust values of `model`'s `member` on the row `pk`: one for a member without the
-/// database, one per store for a member that uses it.
-async fn rust_value(
+/// database, one per store for a member that uses it (and on `extra`, when given).
+// a key is cloned for the row read through the extra store; some keys are `Copy`
+#[allow(clippy::too_many_arguments, clippy::clone_on_copy)]
+async fn rust_value{% if functions %}<R: Store>{% endif %}(
     db: &DatabaseConnection,
 {% if functions %}    sea: &SeaOrmStore,
     memory: &MemoryStore,
+    extra: Option<(&'static str, &R)>,
 {% endif %}    model: &str,
     pk: &Value,
     member: &str,
@@ -145,6 +150,32 @@ async fn rust_value(
 
 #[tokio::test]
 async fn shared_members_compute_what_python_computes() -> Result<(), Box<dyn std::error::Error>> {
+    parity{% if functions %}::<MemoryStore>{% endif %}({% if functions %}None{% endif %}).await
+}
+{% if functions %}
+django_orm_bridge::if_remote! {
+    /// The members that use the database once more, on a `RemoteStore`: a server of the data API
+    /// on `SeaOrmStore`, over a loopback, under an allow-all policy.
+    #[tokio::test]
+    async fn shared_members_through_a_remote_store() -> Result<(), Box<dyn std::error::Error>> {
+        if std::env::var("BRIDGE_PARITY_FILE").is_err() {
+            println!("parity: skipped (BRIDGE_PARITY_FILE is not set)");
+            return Ok(());
+        }
+        use django_orm_bridge::remote::{Limits, Policy, RemoteStore, serve, transport::loopback};
+        let served = SeaOrmStore::new(Database::connect(std::env::var("DATABASE_URL")?).await?);
+        let (near, far) = loopback();
+        tokio::spawn(async move {
+            let policy = Policy::<()>::allow_all(&models::remote::Models, models::remote::models());
+            serve(far, &served, &models::remote::Models, &policy, (), Limits::default()).await
+        });
+        let (remote, driver) = RemoteStore::connect(near, models::remote::SCHEMA).await?;
+        tokio::spawn(driver);
+        parity(Some(("RemoteStore", &remote))).await
+    }
+}
+{% endif %}
+async fn parity{% if functions %}<R: Store>{% endif %}({% if functions %}extra: Option<(&'static str, &R)>{% endif %}) -> Result<(), Box<dyn std::error::Error>> {
     let Ok(path) = std::env::var("BRIDGE_PARITY_FILE") else {
         println!("parity: skipped (BRIDGE_PARITY_FILE is not set)");
         return Ok(());
@@ -174,7 +205,7 @@ async fn shared_members_compute_what_python_computes() -> Result<(), Box<dyn std
         let pk = &entry["pk"];
         let set = entry.get("ordered") == Some(&Value::Bool(false));
         let mut all = true;
-        let values = rust_value(&db, {% if functions %}&sea, &memory, {% endif %}model, pk, member).await?;
+        let values = rust_value(&db, {% if functions %}&sea, &memory, extra, {% endif %}model, pk, member).await?;
         let stores = values.len() > 1;
         for (store, rust) in values {
             if !(if set { same_as_set(python, &rust) } else { same(python, &rust) }) {
@@ -190,8 +221,12 @@ async fn shared_members_compute_what_python_computes() -> Result<(), Box<dyn std
     }
     println!("parity: compared {compared} values, skipped {raised} where Python raised");
     if on_stores > 0 {
-        println!("parity: {on_stores} of them use the database, each answered by SeaOrmStore and by MemoryStore");
-    }
+{% if functions %}        match extra {
+            None => println!("parity: {on_stores} of them use the database, each answered by SeaOrmStore and by MemoryStore"),
+            Some((on, _)) => println!("parity: {on_stores} of them use the database, each answered by SeaOrmStore, by MemoryStore and by {on}"),
+        }
+{% else %}        println!("parity: {on_stores} of them use the database, each answered by SeaOrmStore and by MemoryStore");
+{% endif %}    }
     assert!(differ.is_empty(), "the Rust values differ:\n{}", differ.join("\n"));
     // a file whose every row raised in Python proves nothing
     assert!(entries.is_empty() || compared > 0, "parity: none of the {} entries was compared", entries.len());

@@ -14,7 +14,9 @@ Model logic marked on the Django model is carried over: `@shared` translates a P
 Rust (on a `SharedModel`, also one that uses querysets, relations and other members: it takes the
 store in Rust), `@expression` compiles a Django expression to SQL. Each model has Django's interface in
 Rust, `Model::objects(&store).filter(..).order_by(..)`, over a store you choose: `MemoryStore`
-(rows in memory, no database) or `SeaOrmStore` (PostgreSQL). What cannot be carried over exactly
+(rows in memory, no database), `SeaOrmStore` (PostgreSQL), or `RemoteStore` (feature `remote`:
+the rows are in a service, which answers through `serve` under a `Policy` that allows nothing by
+default). What cannot be carried over exactly
 is refused with a message naming the model and the member or field (for a member, the file and
 line too); nothing is approximated.
 
@@ -31,7 +33,7 @@ pip install django-orm-bridge        # or: uv add django-orm-bridge
 
 The project's database must be PostgreSQL. Add `"django_orm_bridge"` to `INSTALLED_APPS`. The
 generated crate depends on the support crate [`django_orm_bridge`](https://crates.io/crates/django_orm_bridge) from crates.io
-(`django_orm_bridge = "0.4"`). The Python package lives in `python/`, the support crate in `rust/`.
+(`django_orm_bridge = "0.5"`). The Python package lives in `python/`, the support crate in `rust/`.
 
 ## In one page
 
@@ -104,7 +106,7 @@ edition = "2024"
 
 [dependencies]
 library_models = { path = "../models_rs" }
-django_orm_bridge = "0.4"
+django_orm_bridge = "0.5"
 pollster = "0.4"
 serde_json = "1"
 ```
@@ -167,7 +169,9 @@ Dune: DoesNotExist (library.Book)
 ```
 
 On PostgreSQL the same code takes `SeaOrmStore::new(db)` in place of the `MemoryStore`, with the
-feature `seaorm` ([quickstart, step 8](docs/quickstart.md#8-query-postgresql)).
+feature `seaorm` ([quickstart, step 8](docs/quickstart.md#8-query-postgresql)). On a front, it takes
+a `RemoteStore` connected to a service that serves the same models
+([the example's server and client](examples/library/README.md#the-data-api-a-server-and-a-client)).
 
 ## What you get
 
@@ -182,8 +186,12 @@ feature `seaorm` ([quickstart, step 8](docs/quickstart.md#8-query-postgresql)).
   `DoesNotExist`: [docs/django-interface.md](docs/django-interface.md).
 - **Queries as data**, typed lookups with Django's rules, a canonical JSON form:
   [docs/queries.md](docs/queries.md).
-- **Two stores** under one contract, both tested against Django's own answers:
+- **Three stores** under one contract, tested against Django's own answers:
   [docs/stores.md](docs/stores.md).
+- **The data API** (feature `remote`): a front's `RemoteStore`, the service's `serve`, a `Policy`
+  that allows nothing by default, protocol 1 over a WebSocket: [docs/remote.md](docs/remote.md);
+  the three layers of an application and what is written once in each:
+  [docs/layers.md](docs/layers.md).
 - **Django's write-time behaviour** (defaults, `auto_now`, `on_delete`) with SeaORM:
   [docs/writes.md](docs/writes.md); **a schema check** at start-up:
   [docs/schema-check.md](docs/schema-check.md).
@@ -209,10 +217,12 @@ newest releases:
 | PostgreSQL (PostGIS for geometry fields) | what the Django release requires (14 for Django 5.2); only 18 is tested | 18 (PostGIS 3.6) |
 | SeaORM (feature `seaorm`) | 1.1.x (SQLx 0.8) | 1.1.20 |
 
-0.3 is built on **SeaORM 1.1.x** (SQLx 0.8). The support crate's public API names types of
+0.5 is built on **SeaORM 1.1.x** (SQLx 0.8); the data API's WebSocket transports on
+**tokio-tungstenite 0.30** (feature `remote-tokio`). The support crate's public API names types of
 SeaORM, chrono, rust_decimal, uuid, serde_json and ipnetwork (`types::IpNetwork` is ipnetwork
-0.20, SeaORM 1.1's, in the plain build too), so a new major version of any of them is a breaking
-release of this crate; SeaORM 2 support is planned as such a release. `python_floor` runs the
+0.20, SeaORM 1.1's, in the plain build too), and with `remote-tokio` those of tokio-tungstenite
+(`remote::tokio::WebSocket::from_stream` takes its `WebSocketStream`), so a new major version of
+any of them is a breaking release of this crate; SeaORM 2 support is planned as such a release. `python_floor` runs the
 tests without Cargo and `end_to_end_floor` the Cargo tests (the generated crates, their proof
 against Django, the example) on the floors of Python and Django.
 

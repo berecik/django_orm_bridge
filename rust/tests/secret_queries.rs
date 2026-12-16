@@ -207,3 +207,24 @@ async fn the_local_store_still_filters_by_a_secret() {
     assert!(error.contains("hash"), "{error}");
     let _ = store.count(Query::<Token>::all()).await.unwrap();
 }
+
+/// An ordering by a secret field is an oracle (the rows' order tells the hashes' order): a query
+/// read from data cannot ask for one. A store's own typed query may.
+#[test]
+fn a_query_read_from_json_cannot_order_by_a_secret() {
+    for wire in [
+        json!({"order": [{"field": {"name": "hash", "desc": false}}]}),
+        json!({"order": [{"field": {"name": "id", "desc": true}}, {"field": {"name": "hash", "desc": true}}]}),
+    ] {
+        let raw: RawQuery = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            raw.validate::<Token>().unwrap_err(),
+            django_orm_bridge::QueryError::Secret {
+                model: "keys.Token".into(),
+                field: "hash".into()
+            }
+        );
+    }
+    let typed = Query::<Token>::all().order_by([TOKEN_HASH.asc()]).unwrap();
+    assert_eq!(typed.check(), Ok(()));
+}

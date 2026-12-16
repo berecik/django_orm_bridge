@@ -100,7 +100,9 @@ end_to_end_floor:
 rust:
   stage: test
   # the support crate's tests, on the release end_to_end installs (RUST_VERSION): without features,
-  # with seaorm (the database tests, on the PostGIS service), and its WebAssembly build
+  # with seaorm (the database tests, on the PostGIS service), with the data API (remote; with
+  # seaorm and the Tokio WebSocket, remote-tokio, which runs a server on localhost), and the
+  # WebAssembly builds: plain, with remote, and the browser front with remote-web
   image: rust:$RUST_VERSION
   variables:
     # the image's own toolchain, not one under .cache
@@ -115,10 +117,21 @@ rust:
       - rust/target
   script:
     - rustup target add wasm32-unknown-unknown
+    - rustup component add clippy rustfmt
     - cd rust
+    # formatted, and no Clippy warning in any feature set (wasm32 with the browser front too)
+    - cargo fmt --check
+    - cargo clippy --all-targets --no-default-features -- -D warnings
+    - cargo clippy --all-targets --features remote -- -D warnings
+    - cargo clippy --all-targets --features seaorm,remote-tokio -- -D warnings
+    - cargo clippy --target wasm32-unknown-unknown --features remote-web --example browser -- -D warnings
     - cargo test --no-default-features
     - cargo test --features seaorm
+    - cargo test --features remote
+    - cargo test --features seaorm,remote-tokio
     - cargo check --target wasm32-unknown-unknown --no-default-features
+    - cargo check --target wasm32-unknown-unknown --features remote
+    - cargo check --target wasm32-unknown-unknown --features remote-web --example browser
     # the API documentation as docs.rs builds it (all features), without a broken link
     - RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
@@ -165,7 +178,8 @@ rust_floor:
     - export PATH="$CARGO_HOME/bin:$PATH"
     - rustup target add wasm32-unknown-unknown
     # the support crate as the rust job runs it
-    - (cd ../rust && cargo test --no-default-features && cargo test --features seaorm && cargo check --target wasm32-unknown-unknown --no-default-features)
+    - (cd ../rust && cargo test --no-default-features && cargo test --features seaorm && cargo test --features remote && cargo test --features seaorm,remote-tokio)
+    - (cd ../rust && cargo check --target wasm32-unknown-unknown --no-default-features && cargo check --target wasm32-unknown-unknown --features remote && cargo check --target wasm32-unknown-unknown --features remote-web --example browser)
     # generates the example crate, writes its native members, and runs cargo check --all-targets,
     # plain and with the seaorm feature
     - uv run pytest -W error -m rust -k test_the_crate_compiles_once_native_members_are_written

@@ -60,6 +60,33 @@ class Example:
                               env={**inherited, **(env or {}), "CARGO_TARGET_DIR": str(REPO / "target" / "generated")})
 
 
+def serve_and_connect(example) -> tuple[str, str]:
+    """The example's `server` on the example's database, on a free port of this machine, and its
+    `client` against it: what each printed (the server's port written `<port>`). The server is
+    stopped by its own process id, never by name."""
+    done = example.cargo(APP, "build", "--locked", "--quiet", "--features", "remote", "--bin", "server",
+                         "--bin", "client")
+    assert done.returncode == 0, done.stderr
+    assert "warning" not in done.stderr, done.stderr
+    binaries = REPO / "target" / "generated" / "debug"
+    env = {k: v for k, v in os.environ.items() if k != "DATABASE_URL"}
+    server = subprocess.Popen([binaries / "server", "127.0.0.1:0"], env={**env, "DATABASE_URL": example.url},
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        first = server.stdout.readline()
+        found = re.fullmatch(r"Serving the library on (ws://127\.0\.0\.1:(\d+))\n", first)
+        assert found, first + server.stderr.read() if server.poll() is not None else first
+        client = subprocess.run([binaries / "client", found[1]], env=env, capture_output=True, text=True,
+                                timeout=120, check=False)
+        assert client.returncode == 0, client.stdout + client.stderr
+        assert client.stderr == "", client.stderr
+    finally:
+        server.terminate()
+        _, errors = server.communicate(timeout=30)
+    assert errors == "", errors   # every connection ended without an error
+    return first.replace(f":{found[2]}", ":<port>"), client.stdout
+
+
 @pytest.fixture
 def example():
     """A fresh database of its own for the example (never the tests' `test_bridge`), migrated and
@@ -115,6 +142,13 @@ def test_the_library_example_is_current_and_prints_what_its_readme_says(example,
     assert "warning" not in done.stderr, done.stderr
     offline = expected_output("offline").split("\n", 1)[1]
     assert offline in done.stdout
+
+    # the data API: the server on this database, the client through a real WebSocket on localhost
+    server, client = serve_and_connect(example)
+    assert client == expected_output("client"), client
+    assert server == expected_output("server").replace(":8765", ":<port>"), server
+    tour = expected_output("offline").split("\n", 1)[1]
+    assert tour in client
 
     # the quick start's two programs (their files are the page's blocks, test_docs.py), built as a
     # project of its own builds them but on this repository's support crate, print what the quick

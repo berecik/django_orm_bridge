@@ -92,10 +92,10 @@ def test_a_vanished_model(crate, capsys):
     assert not (crate / "src/generated/shop/ghost.rs").exists()
     assert (crate / "src/custom/shop/ghost.rs").exists()
     assert (crate / "src/generated/shop/notes.rs").read_text() == "// my notes\n"
-    assert capsys.readouterr().out.splitlines() == [
-        "kept: src/custom/shop/ghost.rs (its model is gone)",
-        "kept: src/generated/shop/notes.rs (not a generated file)",
-    ]
+    found = capsys.readouterr()
+    assert found.out.splitlines() == ["kept: src/generated/shop/notes.rs (not a generated file)"]
+    assert ("warning: src/custom/shop/ghost.rs is the custom file of a model that is no longer exported; it is "
+            "kept (delete it yourself if you do not need it)") in found.err.splitlines()
     generate(crate, "--check")   # a file that is not generated is no difference
 
 
@@ -289,7 +289,7 @@ def test_crate_name_and_default_bridge_crate(tmp_path):
     call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path), "--crate-name", "shop_db")
     ours = tomllib.loads((tmp_path / "Cargo.toml").read_text())
     assert ours["package"]["name"] == "shop_db"
-    assert ours["dependencies"]["django_orm_bridge"] == "0.4"   # the support crate, from crates.io
+    assert ours["dependencies"]["django_orm_bridge"] == "0.5"   # the support crate, from crates.io
 
 
 def test_orphans_and_check_api(tmp_path):
@@ -840,13 +840,13 @@ def test_a_description_string_cannot_leave_a_comment():
 
 
 def old_support(requirement):
-    return (f'Cargo.toml depends on django_orm_bridge "{requirement}"; the code 0.4 generates needs "0.4": change it '
-            "in Cargo.toml (see docs/upgrading.md, Upgrading from 0.3)")
+    return (f'Cargo.toml depends on django_orm_bridge "{requirement}"; the code 0.5 generates needs "0.5": change it '
+            "in Cargo.toml (see docs/upgrading.md, Upgrading from 0.4)")
 
 
 @pytest.mark.parametrize("dependency, requirement", [
-    ('"0.3"', "0.3"),
-    ('{ version = "0.3.0", features = ["seaorm"] }', "0.3.0"),
+    ('"0.4"', "0.4"),
+    ('{ version = "0.4.0", features = ["seaorm"] }', "0.4.0"),
     ('"=0.2.1"', "=0.2.1"),
 ])
 def test_a_crate_on_an_older_support_crate_stops_before_writing(tmp_path, dependency, requirement):
@@ -862,6 +862,6 @@ def test_a_crate_on_an_older_support_crate_stops_before_writing(tmp_path, depend
 def test_the_default_support_crate_is_this_minor_version(tmp_path):
     from django_orm_bridge.management.commands.orm_bridge import BRIDGE_CRATE
 
-    assert BRIDGE_CRATE == '"0.4"'
+    assert BRIDGE_CRATE == '"0.5"'
     call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path))
-    assert tomllib.loads((tmp_path / "Cargo.toml").read_text())["dependencies"]["django_orm_bridge"] == "0.4"
+    assert tomllib.loads((tmp_path / "Cargo.toml").read_text())["dependencies"]["django_orm_bridge"] == "0.5"

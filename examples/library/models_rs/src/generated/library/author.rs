@@ -124,13 +124,10 @@ impl django_orm_bridge::BridgeModel for Model {
             "id",
             django_orm_bridge::FieldKind::Int { bits: 64 },
             false,
-        ),
-        django_orm_bridge::FieldMeta::new(
-            "name",
-            "name",
-            django_orm_bridge::FieldKind::Text,
-            false,
-        ),
+        )
+        .generated(),
+        django_orm_bridge::FieldMeta::new("name", "name", django_orm_bridge::FieldKind::Text, false)
+        .max_length(100),
         django_orm_bridge::FieldMeta::new("born", "born", django_orm_bridge::FieldKind::Date, true),
     ];
     const RELATIONS: &'static [django_orm_bridge::RelationMeta] = &[
@@ -141,7 +138,8 @@ impl django_orm_bridge::BridgeModel for Model {
             <crate::generated::library::book::Model as django_orm_bridge::BridgeModel>::FIELDS,
         )
             .on("id", "id", "author_id", "author_id")
-            .target_table(<crate::generated::library::book::Model as django_orm_bridge::BridgeModel>::TABLE),
+            .target_table(<crate::generated::library::book::Model as django_orm_bridge::BridgeModel>::TABLE)
+            .target_relations(|| <crate::generated::library::book::Model as django_orm_bridge::BridgeModel>::RELATIONS),
     ];
     const EXPRESSIONS: &'static [django_orm_bridge::ExpressionMeta] = &[
         django_orm_bridge::ExpressionMeta::new(

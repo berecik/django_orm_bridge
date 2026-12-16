@@ -27,6 +27,9 @@ fn the_metadata_of_a_model() {
     assert_eq!(names, ["id", "shop_id", "title", "price_cents", "note"]);
     assert_eq!(product::fields::NOTE.meta().kind, FieldKind::Text);
     assert!(product::fields::NOTE.meta().nullable);
+    // Django's max_length, for a front's forms: CharField(max_length=64); a TextField has none
+    assert_eq!(product::fields::TITLE.meta().max_length, Some(64));
+    assert_eq!(product::fields::NOTE.meta().max_length, None);
     assert_eq!(shop::fields::LOGO_URL.meta().column, "logoUrl");
     assert_eq!(defaults::fields::PRICE.meta().kind, FieldKind::Decimal { scale: 2 });
     let categories = shop::fields::CATEGORIES.meta();

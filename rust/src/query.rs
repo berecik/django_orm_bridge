@@ -475,10 +475,11 @@ impl Order {
     }
 }
 
-const FILTER_SLICED: &str = "Cannot filter a query once a slice has been taken.";
-const REORDER_SLICED: &str = "Cannot reorder a query once a slice has been taken.";
-const REVERSE_SLICED: &str = "Cannot reverse a query once a slice has been taken.";
-const DISTINCT_SLICED: &str = "Cannot create distinct fields once a slice has been taken.";
+pub(crate) const FILTER_SLICED: &str = "Cannot filter a query once a slice has been taken.";
+pub(crate) const REORDER_SLICED: &str = "Cannot reorder a query once a slice has been taken.";
+pub(crate) const REVERSE_SLICED: &str = "Cannot reverse a query once a slice has been taken.";
+pub(crate) const DISTINCT_SLICED: &str =
+    "Cannot create distinct fields once a slice has been taken.";
 
 /// Why a query cannot be built or does not fit a model.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
@@ -610,6 +611,16 @@ pub enum QueryError {
     /// [`MAX_SLICE`]): every store refuses the same queries.
     #[error("the query is too large: {0}")]
     TooLarge(String),
+    /// A value read from data (a row, a key, a `New` or `Changes` of a remote request) that does not
+    /// read as the model's: what is wrong, naming the field or the kind of value found, never the
+    /// value (`missing field \`title\``, `invalid type: string, expected i64`).
+    #[error("{model}: {what}")]
+    BadJson {
+        /// The model's label.
+        model: String,
+        /// What does not read, without the value.
+        what: String,
+    },
     /// Ordering by a field whose order the stores do not share (an address, JSON, a geometry,
     /// bytes, a project type).
     #[error("{model}.{name}: a field of kind {kind} cannot be an ordering key")]
@@ -637,7 +648,7 @@ pub const MAX_SLICE: u64 = i64::MAX as u64;
 
 /// The size limits, checked without recursion, so a query of any shape is refused before
 /// anything walks it.
-fn check_size(raw: &RawQuery) -> Result<(), QueryError> {
+pub(crate) fn check_size(raw: &RawQuery) -> Result<(), QueryError> {
     if raw.offset > MAX_SLICE || raw.limit.is_some_and(|l| l > MAX_SLICE) {
         return Err(QueryError::TooLarge(format!(
             "an offset or a limit above {MAX_SLICE}"
@@ -736,6 +747,11 @@ pub struct RawQuery {
     #[serde(default, skip_serializing_if = "is_default")]
     /// `none()`: no row at all.
     pub empty: bool,
+    #[serde(skip)]
+    /// `select_for_update()`: the rows read are locked until the end of the transaction they are
+    /// read in (`SeaOrmStore`: `FOR UPDATE`; `MemoryStore` runs one unit at a time and needs no
+    /// lock). Never in the JSON form: a store's own query, in a unit of its own.
+    pub for_update: bool,
 }
 
 impl Default for RawQuery {
@@ -750,6 +766,7 @@ impl Default for RawQuery {
             limit: None,
             distinct: false,
             empty: false,
+            for_update: false,
         }
     }
 }
@@ -943,15 +960,18 @@ impl RawQuery {
         let model = Model {
             label: M::LABEL,
             fields: M::FIELDS,
-            relations: M::RELATIONS,
+            relations: Some(M::RELATIONS),
             expressions: M::EXPRESSIONS,
             secrets,
         };
         check_size(&self)?;
-        let mut raw = self.canonical();
+        // checked before the canonical form, so a part it would fold away (`or` with `all`) is
+        // checked too: a query naming a secret or unknown field is refused wherever it names it
+        let mut raw = self;
         if let Some(cond) = raw.filter.take() {
             raw.filter = Some(model.check(cond, None)?);
         }
+        let raw = raw.canonical();
         for key in &raw.order {
             model.check_order(key)?;
         }
@@ -966,9 +986,12 @@ impl RawQuery {
 struct Model<'a> {
     label: &'a str,
     fields: &'static [FieldMeta],
-    relations: &'static [RelationMeta],
+    /// The model's relations; `None` for a related model whose relations its relation does not
+    /// give ([`RelationMeta::target_relations`]).
+    relations: Option<&'static [RelationMeta]>,
     expressions: &'static [ExpressionMeta],
-    /// Whether conditions on secret fields are accepted (a store's own typed query).
+    /// Whether the query is a store's own, in this process: conditions on secret fields are
+    /// accepted, and a relation step inside a step (a server's composed narrowing).
     secrets: bool,
 }
 
@@ -1050,11 +1073,20 @@ impl Model<'_> {
                     });
                 }
                 let meta = self.member(&name)?;
+                if meta.secret && !self.secrets {
+                    return Err(QueryError::Secret {
+                        model: self.label.to_owned(),
+                        field: name,
+                    });
+                }
                 let value = check_lookup(self.label, &name, meta.kind, op, value)?;
                 Cond::Member { name, op, value }
             }
             Cond::Via { relation, cond } => {
-                if let Some(outer) = across {
+                // a query read from data crosses one relation; a store's own (a server's
+                // narrowing composed into a step) may cross more, where the relations are known
+                let known = self.relations.is_some();
+                if let (Some(outer), false) = (across, self.secrets && known) {
                     return Err(QueryError::NestedVia {
                         model: self.label.to_owned(),
                         relation: outer.to_owned(),
@@ -1063,6 +1095,7 @@ impl Model<'_> {
                 }
                 let meta = self
                     .relations
+                    .unwrap_or_default()
                     .iter()
                     .find(|r| r.name == relation)
                     .ok_or_else(|| QueryError::UnknownRelation {
@@ -1072,7 +1105,7 @@ impl Model<'_> {
                 let target = Model {
                     label: meta.target,
                     fields: meta.target_fields,
-                    relations: &[],
+                    relations: meta.target_relations.map(crate::TargetRelations::get),
                     expressions: &[],
                     secrets: self.secrets,
                 };
@@ -1108,6 +1141,21 @@ impl Model<'_> {
     }
 
     fn check_order(&self, key: &Order) -> Result<(), QueryError> {
+        // an order by a secret field tells the order of its values: no query read from data asks it
+        let field = match key {
+            Order::Field { name, .. } => Some(name),
+            Order::Distance { field, .. } => Some(field),
+            Order::Member { .. } => None,
+        };
+        if let Some(name) = field
+            && self.field(name)?.secret
+            && !self.secrets
+        {
+            return Err(QueryError::Secret {
+                model: self.label.to_owned(),
+                field: name.clone(),
+            });
+        }
         match key {
             Order::Field { name, .. } => {
                 let meta = self.field(name)?;
@@ -1124,7 +1172,15 @@ impl Model<'_> {
                 }
                 Ok(())
             }
-            Order::Member { name, .. } => self.member(name).map(|_| ()),
+            Order::Member { name, .. } => {
+                if self.member(name)?.secret && !self.secrets {
+                    return Err(QueryError::Secret {
+                        model: self.label.to_owned(),
+                        field: name.clone(),
+                    });
+                }
+                Ok(())
+            }
             Order::Distance { field, point, .. } => {
                 let meta = self.field(field)?;
                 geographic(self.label, field, meta.kind, Op::DistanceLte)?;
@@ -1437,6 +1493,14 @@ impl<M> Query<M> {
         self.raw.distinct().map(Query::with)
     }
 
+    /// `select_for_update()`: the rows a `list` reads are locked until the end of the transaction
+    /// (`SeaOrmStore`: `FOR UPDATE`), as Django's; useful inside [`crate::Store::atomic`]. A count
+    /// locks nothing.
+    pub fn select_for_update(mut self) -> Query<M> {
+        self.raw.for_update = true;
+        self
+    }
+
     /// `[start:stop]`, see [`RawQuery::slice`].
     pub fn slice(self, start: u64, stop: Option<u64>) -> Query<M> {
         Query::with(self.raw.slice(start, stop))
@@ -1587,6 +1651,14 @@ impl Join<Local> for Joined {
 }
 impl Join<Joined> for Joined {
     type Out = Joined;
+}
+
+impl<M> Q<M, Local> {
+    /// Every row: the condition that holds for all (`Cond::All`), e.g. a policy's narrowing that
+    /// lets a caller read every row.
+    pub fn all() -> Q<M> {
+        Q::new(Cond::All)
+    }
 }
 
 impl<M, D> Q<M, D> {

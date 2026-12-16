@@ -4,23 +4,27 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
 publish = false
-description = "The example library's models queried like Django: in memory without a database, and on PostgreSQL"
+description = "The example library's models queried like Django: in memory without a database, on PostgreSQL, and through the data API"
 
 [features]
 default = []
 # The PostgreSQL binary: the models as SeaORM entities, SeaOrmStore, and a Tokio runtime.
 postgres = ["library_models/seaorm", "django_orm_bridge/seaorm", "dep:sea-orm", "dep:tokio"]
+# The data API's server and client: `serve` on PostgreSQL, and a `RemoteStore`, over a WebSocket.
+remote = ["postgres", "library_models/remote", "django_orm_bridge/remote-tokio", "tokio/net", "dep:tokio-tungstenite"]
 
 [dependencies]
 # The crate generated from the Django models (`../models_rs`).
 library_models = { path = "../models_rs" }
-# The support crate from this repository; a project of its own writes `django_orm_bridge = "0.4"`.
+# The support crate from this repository; a project of its own writes `django_orm_bridge = "0.5"`.
 django_orm_bridge = { path = "../../../rust" }
 serde_json = "1"
 # Runs the in-memory queries to completion without a runtime.
 pollster = "0.4"
 sea-orm = { version = "1.1.20", optional = true, default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls"] }
 tokio = { version = "1.54.2", optional = true, features = ["macros", "rt-multi-thread"] }
+# The server reads the token on the WebSocket's upgrade request (the version the support crate uses).
+tokio-tungstenite = { version = "0.30", optional = true }
 
 [[bin]]
 name = "offline"
@@ -28,3 +32,11 @@ name = "offline"
 [[bin]]
 name = "postgres"
 required-features = ["postgres"]
+
+[[bin]]
+name = "server"
+required-features = ["remote"]
+
+[[bin]]
+name = "client"
+required-features = ["remote"]

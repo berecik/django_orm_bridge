@@ -47,7 +47,11 @@ would not catch a lossy parse, nor tell `-0.0` from `0.0`.
   (`<app.Model>.<field>: the sample 'x' is not an int`, `... does not fit i32`, `... does not fit
   max_length 64`, `... has more than 2 decimal places`); a field with a given sample is not the
   column the test updates. `SAMPLES` is a dict, and a relation has none (its value is the row the
-  test makes: `ORM_BRIDGE['SAMPLES'] names '<entry>', a relation: ...`). Leave a model out with `ORM_BRIDGE["SMOKE_SKIP"] = ["app.Model"]`: the
+  test makes: `ORM_BRIDGE['SAMPLES'] names '<entry>', a relation: ...`). The description
+  (`export`) carries it as the field's `"sample"`: `null` when none is given, otherwise
+  `{"kind": "constant", "value": <the value>}`, with `"type"` (`"decimal"`, `"uuid"`, `"datetime"`,
+  `"date"`, `"time"`, `"point"`) and the value as text (a point as `{"x", "y", "srid"}`) where JSON
+  has no value of that type: `{"kind": "constant", "type": "decimal", "value": "9.50"}`. Leave a model out with `ORM_BRIDGE["SMOKE_SKIP"] = ["app.Model"]`: the
   test says so in a comment and prints `smoke: skipped <models> (...)`, the models that need a row
   of it included.
 - **`tests/parity.rs`** checks that the generated bodies compute what Python computes. Write the
@@ -68,4 +72,14 @@ would not catch a lossy parse, nor tell `-0.0` from `0.0`.
   accepted differences below, is skipped and counted; any other exception stops `orm_bridge
   parity`, naming model, pk and member, and so does a primary key with no JSON form (only ints,
   strings and UUIDs have one). The test fails on a member the crate does not have, and on a file
-  with entries none of which it compared. Without `BRIDGE_PARITY_FILE` it is skipped.
+  with entries none of which it compared. Without `BRIDGE_PARITY_FILE` it is skipped. With the
+  crate's feature `remote`, a second test answers the members that use the database through a
+  `RemoteStore` too (a server of the data API on `SeaOrmStore` over a loopback, allow-all policy).
+
+  What it does not compare:
+  - **An override in the custom file.** The test runs the generated body (`Generated(&row)`), not
+    `Model`'s override of a member (`impl <Model>Shared for Model { fn tier(..) }`): an override
+    is yours, and so is its test.
+  - **`@expression` members.** Their value is Django's own compiled SQL run by the database, so the
+    test leaves them out. The tool's end-to-end proof (`python/tests/test_e2e.py`) compares them
+    with Django on its test project; a project's crate does not.

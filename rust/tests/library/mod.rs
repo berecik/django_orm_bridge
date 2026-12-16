@@ -172,12 +172,15 @@ model!(
         reverse("reviews", "library.Review", Review::FIELDS, "id", "book_id"),
         RelationMeta::new("tags", RelationKind::ManyToMany, "library.Tag", Tag::FIELDS)
             .on("id", "id", "slug", "slug")
-            .through(Through::new(
-                "library.BookTags",
-                "library_book_tags",
-                ("book_id", "book_id"),
-                ("tag_id", "tag_id")
-            )),
+            .through(
+                Through::new(
+                    "library.BookTags",
+                    "library_book_tags",
+                    ("book_id", "book_id"),
+                    ("tag_id", "tag_id")
+                )
+                .auto_created()
+            ),
     ],
     &[],
     DefaultOrdering::Keys(&[])
@@ -196,12 +199,15 @@ model!(
         Book::FIELDS
     )
     .on("slug", "slug", "id", "id")
-    .through(Through::new(
-        "library.BookTags",
-        "library_book_tags",
-        ("tag_id", "tag_id"),
-        ("book_id", "book_id")
-    ))],
+    .through(
+        Through::new(
+            "library.BookTags",
+            "library_book_tags",
+            ("tag_id", "tag_id"),
+            ("book_id", "book_id")
+        )
+        .auto_created()
+    )],
     &[],
     DefaultOrdering::Keys(&[])
 );

@@ -1,7 +1,8 @@
 # Stores
 
 Where the rows are: the `Store` trait a queryset runs on, the contract a store implements, and the
-two stores, `MemoryStore` (plain Rust, WebAssembly) and `SeaOrmStore` (PostgreSQL, feature `seaorm`).
+three stores, `MemoryStore` (plain Rust, WebAssembly), `SeaOrmStore` (PostgreSQL, feature `seaorm`)
+and `RemoteStore` (a service's rows, feature `remote`).
 
 A store reads one database, the connection it was given; Django's `using()`, `db_manager()` and
 database routers are not carried, so a project that routes models to several databases gives each
@@ -9,17 +10,17 @@ store the right connection ([differences-from-django.md](differences-from-django
 
 ## Choosing a store
 
-| | `MemoryStore` | `SeaOrmStore` |
-|---|---|---|
-| Build | plain (no feature), builds for `wasm32-unknown-unknown` | the feature `seaorm` |
-| Rows | held in memory as the [JSON form](json-form.md), loaded by you (`load_parity_rows`, `load_json`, `load`) | a PostgreSQL database Django migrated |
-| Writes | no defaults, no `auto_now`, no foreign-key check | Django's defaults, `auto_now(_add)`, the database's constraints |
-| `@expression` members | the values you load (`load_expression_values`) | their SQL |
-| Transactions | none | `store.begin()`, `commit()`, `rollback()` |
-| Use it for | the browser, offline clients, caches, tests | the service |
+| | `MemoryStore` | `SeaOrmStore` | `RemoteStore` |
+|---|---|---|---|
+| Build | plain (no feature), builds for `wasm32-unknown-unknown` | the feature `seaorm` | the feature `remote` (plain, `wasm32` too), with a transport (`remote-tokio`, `remote-web`) |
+| Rows | held in memory as the [JSON form](json-form.md), loaded by you (`load_parity_rows`, `load_json`, `load`) | a PostgreSQL database Django migrated | in a service, which answers through `serve` under a `Policy` ([remote.md](remote.md)) |
+| Writes | no defaults, no `auto_now`, no foreign-key check | Django's defaults, `auto_now(_add)`, the database's constraints | the service's store's, checked by its policy on the stored rows |
+| `@expression` members | the values you load (`load_expression_values`) | their SQL | the service's, those the policy names |
+| Transactions | none; `atomic` (a journal of the unit's writes, undone on failure) | `store.begin()`, `commit()`, `rollback()`; `atomic` | none (`atomic` refuses); each write is one atomic unit on the service |
+| Use it for | the browser, offline clients, caches, tests | the service | a front (browser, mobile, another process) |
 
-The same queryset code runs on both: [`examples/library/app`](../examples/library/README.md) runs
-one function on each and prints the same answers.
+The same queryset code runs on all three: [`examples/library/app`](../examples/library/README.md)
+runs one function on each and prints the same answers.
 
 ## The `Store` trait
 
@@ -39,7 +40,19 @@ stored one for `None` (`save` of a row read from JSON), and refuses to insert a 
 (`StoreError::Refused`). A store of your own follows the same rule (the end-to-end proof
 `python/tests/e2e/secrets.rs` runs one function against both stores here). `update_where` and `delete_where` refuse a sliced query with Django's messages.
 `MemoryStore` has no clock and no defaults: it applies none of them (a cache in front of a server
-gets those values from the server's answer). They return
+gets those values from the server's answer). `atomic(unit)` runs an `AtomicUnit` as one unit of
+work: its writes are kept when it succeeds and undone when it fails (`SeaOrmStore`: a transaction,
+a savepoint inside one; `MemoryStore`: a journal of the unit's writes, undone when it fails,
+panics or is dropped; units run one at a time, and every write waits while a unit is open, so an
+undo overwrites nothing). A unit nested in a unit (on the store the outer unit is given) is a
+savepoint on both stores: its failure undoes its own writes and the outer unit goes on.
+`MemoryStore` has no isolation: a read during a unit sees the unit's writes, which are undone if
+the unit fails. Inside a unit, write through the store the unit is given: a write on the store
+itself would wait for the unit to end, so it is refused (`StoreError::Refused`). A write that
+panics inside a unit is undone with the unit and the store works on. `Query::select_for_update()`
+locks the rows a `list` reads until the end of the transaction (`SeaOrmStore`: `FOR UPDATE`;
+`MemoryStore` needs no lock: units run one at a time). The default refuses, so a store of
+0.4 builds unchanged; `serve` needs it for every write. They return
 futures that are `Send` except on `wasm32` (`MaybeSend`), so code generic over `S: Store` can be
 spawned on a multi-threaded Tokio runtime and still builds for the browser; an implementation
 writes them as `async fn`. A store implements the query contract of `django_orm_bridge::query`
@@ -48,8 +61,8 @@ module [`django_orm_bridge::query`](https://docs.rs/django_orm_bridge/latest/dja
 and of the writes in [`django_orm_bridge::store`](https://docs.rs/django_orm_bridge/latest/django_orm_bridge/store/index.html))
 and calls `query.check()` first.
 
-A store of your own (a remote one, say) implements the eight required methods as `async fn`s
-with these semantics; the end-to-end test proves the two stores here against Django's own answers
+A store of your own implements the eight required methods as `async fn`s with these semantics
+(and `atomic`, to be served through `serve`); the end-to-end test proves the two stores here against Django's own answers
 (`python/tests/e2e/queries.py`), which is the standard a new store should meet.
 
 ## `MemoryStore`
@@ -159,7 +172,8 @@ will collide with keys the server assigns.
 
 ## Planned additions
 
-Additive, so not breaking: an atomic batch of write operations on the
-`Store` trait (with a default that runs them in sequence), idempotency keys and row versions on
-writes (for retries and offline `save`), and subscriptions as a separate trait (`WatchStore:
-Store`), keyed by the canonical query.
+Additive, so not breaking: an atomic batch of write operations sent by a client (`RemoteStore`
+has no `atomic`; `Store::atomic` runs a unit on the store it is given), idempotency keys and row
+versions on writes (for retries and offline `save`; a `RemoteStore` write that timed out may have
+been applied), and subscriptions as a separate trait (`WatchStore: Store`), keyed by the canonical
+query (`subscribe` and `unsubscribe` are reserved in protocol 1).

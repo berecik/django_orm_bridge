@@ -137,6 +137,8 @@ pub enum StoreError {
     Backend(String),
     /// A unique constraint (the primary key included) refused the write: a row with the same
     /// value is there already. A conflict, not a failure: the write may be retried as an update.
+    /// `SeaOrmStore` gives it too for a deadlock or a serialization failure (SQLSTATE 40P01,
+    /// 40001): the transaction was rolled back and the same request may succeed again.
     #[error("{0}")]
     Conflict(String),
     /// A foreign key refused the write: it points to no row (or a row still pointed to was
@@ -171,6 +173,13 @@ pub enum StoreError {
         model: String,
         /// The row's key, as text.
         pk: String,
+    },
+    /// A write a server made whose row this caller may not read (`RemoteStore`): the write is
+    /// done, the row is not given. Not a reason to retry: the write would be made again.
+    #[error("{model}: the write was made; the row written is not one this caller may read")]
+    NotShown {
+        /// The model's label.
+        model: String,
     },
     /// The query does not fit the model.
     #[error(transparent)]
@@ -262,24 +271,65 @@ pub trait Store: MaybeSend + MaybeSync {
             Ok(Deleted::from_counts(counts))
         }
     }
+
+    /// Runs `unit` as one atomic unit of work: its writes are kept when it succeeds and undone
+    /// when it fails (or its future is dropped), so a write checked after it is made (a server's
+    /// policy) can be refused without leaving anything behind. `SeaOrmStore` (feature `seaorm`)
+    /// runs it in a transaction; [`crate::MemoryStore`] journals its writes and undoes them,
+    /// leaving a write made meanwhile outside the unit alone. A unit nested in a unit (called on
+    /// the store the outer unit is given) is a savepoint on both: its failure undoes its own writes
+    /// and the outer unit goes on. The default refuses: a store of 0.4 builds unchanged, and a
+    /// server that needs the unit says so.
+    fn atomic<U: AtomicUnit>(
+        &self,
+        unit: U,
+    ) -> impl Future<Output = Result<U::Output, StoreError>> + MaybeSend {
+        async move {
+            drop(unit);
+            Err(StoreError::Refused(
+                "this store has no atomic unit of work (Store::atomic)".to_owned(),
+            ))
+        }
+    }
+}
+
+/// A unit of work for [`Store::atomic`]: it runs on the store it is given (inside the unit: a
+/// transaction's store for a SQL store), typed calls only, and its `Err` undoes its writes. Being
+/// a trait rather than a closure keeps its future nameable as `MaybeSend`.
+pub trait AtomicUnit: MaybeSend {
+    /// What the unit gives.
+    type Output: MaybeSend;
+
+    /// The work, on `store`.
+    fn run<S: Store>(
+        self,
+        store: &S,
+    ) -> impl Future<Output = Result<Self::Output, StoreError>> + MaybeSend;
 }
 
 /// A JSON value that does not read as the model (or a member) says: as a
 /// [`StoreError::Backend`] naming `context` and the kind of value found, never the value itself
 /// (serde writes `invalid type: string "<the value>"`; a type's own message may echo its input).
 pub(crate) fn json_error(context: &str, error: &serde_json::Error) -> StoreError {
+    StoreError::Backend(format!("{context}: {}", json_text(error)))
+}
+
+/// What a serde error says, without the value it found: the kind of value, or the field missing,
+/// unknown or repeated.
+pub(crate) fn json_text(error: &serde_json::Error) -> String {
     let text = error.to_string();
     let text = match text.rfind(" at line ") {
         Some(at) => &text[..at],
         None => &text,
     };
-    let redacted = if let Some(rest) = text
+    if let Some(rest) = text
         .strip_prefix("invalid type: ")
         .map(|r| ("invalid type", r))
         .or_else(|| {
             text.strip_prefix("invalid value: ")
                 .map(|r| ("invalid value", r))
-        }) {
+        })
+    {
         let (head, rest) = rest;
         let (found, expected) = rest
             .rsplit_once(", expected ")
@@ -293,8 +343,7 @@ pub(crate) fn json_error(context: &str, error: &serde_json::Error) -> StoreError
         text.to_owned()
     } else {
         "a value does not read as its type (the value is left out)".to_owned()
-    };
-    StoreError::Backend(format!("{context}: {redacted}"))
+    }
 }
 
 /// Whether `changes` changes nothing (its JSON form is empty); a change of the key is refused by

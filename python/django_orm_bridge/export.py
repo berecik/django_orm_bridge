@@ -544,6 +544,9 @@ def _model(model, connection, labels, migrated, secret_columns_) -> dict:
     own = [pk if pk is not None and f.primary_key else f for f in meta.local_fields]
     _not_exported(model, own, labels, excluded)
     secrets = {name for owner, name in secret_columns_ if owner == meta.label_lower}
+    if meta.pk is not None and (meta.label_lower, meta.pk.name) in secret_columns_:
+        raise ExportError(f"{meta.label}.{meta.pk.name} is the primary key, which cannot be secret: it names the row "
+                          "in every answer, relation and URL; mark another field")
     samples = {name: value for (label, name), value in _samples().items() if label == meta.label_lower}
     return {
         "app": meta.app_label,
@@ -552,6 +555,8 @@ def _model(model, connection, labels, migrated, secret_columns_) -> dict:
         "shared": is_shared_model(model),
         "table": meta.db_table,
         "managed": meta.managed,
+        # a many-to-many's link table that Django created (not an explicit `through=` model)
+        "auto_created": bool(meta.auto_created),
         "pk": meta.pk.attname,
         "fields": [{**_field(f, connection, f"{meta.label}.{f.name}", f.name in secrets),
                     # the smoke test's sample of ORM_BRIDGE['SAMPLES'], None for the invented one
@@ -595,11 +600,142 @@ def _ordering(model, own) -> dict:
     return {"keys": keys}
 
 
+def _expression_query(model, member, manager):
+    """The query of the expression, correlated to the model's own row."""
+    inner = manager.filter(pk=OuterRef("pk")).annotate(_v=member.expr).values("_v")
+    return manager.annotate(_v=Subquery(inner)).query
+
+
+class Unchecked(Exception):
+    """A part of an expression the secret check cannot see into (raw SQL, `extra`)."""
+
+
+def _columns(node):
+    """The fields whose columns a resolved query or expression reads: its selections, conditions,
+    annotations, orderings (resolved by name too) and grouping, through joins, subqueries and
+    combined queries (`union`). A part it cannot see into raises `Unchecked`: the check fails
+    closed."""
+    from django.db.models import Value
+    from django.db.models.expressions import Col, RawSQL
+    from django.db.models.sql.query import Query
+    from django.db.models.sql.where import ExtraWhere, WhereNode
+
+    # `seen` maps id -> the object and so keeps every visited object alive for the whole walk: a
+    # transient one (a resolved ordering, `clone().resolve_ref(...)`) freed early would let its id
+    # be reused by a later, different node, which would then be skipped as seen (fail-open)
+    stack, seen = [node], {}
+    while stack:
+        found = stack.pop()
+        if found is None or isinstance(found, (str, bytes, int, float, bool)):
+            continue
+        if seen.get(id(found)) is found:
+            continue
+        seen[id(found)] = found
+        if isinstance(found, Col):
+            yield found.target
+            continue
+        if isinstance(found, (RawSQL, ExtraWhere)):
+            raise Unchecked("raw SQL")
+        if isinstance(found, (list, tuple, set, frozenset)):
+            stack += list(found)
+            continue
+        if isinstance(found, Query):
+            if found.extra or found.extra_select or found.extra_tables or found.extra_order_by:
+                raise Unchecked("extra()")
+            stack += [*found.select, found.where, *found.annotations.values(), *found.combined_queries]
+            if isinstance(found.group_by, (list, tuple)):
+                stack += list(found.group_by)
+            for order in found.order_by:
+                if isinstance(order, str):
+                    name = order.lstrip("-")
+                    if name in ("?", ""):
+                        continue
+                    if name in found.annotations:
+                        continue   # an annotation's own expression is walked above
+                    # a name across relations: resolved on a copy, so joins are set up there
+                    stack.append(found.clone().resolve_ref(name, allow_joins=True))
+                else:
+                    stack.append(order)
+            continue
+        if isinstance(found, WhereNode):
+            stack += list(found.children)
+            continue
+        if isinstance(found, Value):
+            continue
+        query = getattr(found, "query", None)
+        if query is not None and query is not found:
+            stack.append(query)
+        if hasattr(found, "get_source_expressions"):
+            stack += list(found.get_source_expressions())
+            for side in ("lhs", "rhs"):
+                stack.append(getattr(found, side, None))
+            continue
+        if isinstance(found, Query) or query is not None:
+            continue
+        raise Unchecked(f"a {type(found).__name__}")
+
+
+def _secret_label(owner) -> str:
+    return f"{apps.get_model(owner[0])._meta.label}.{owner[1]}"
+
+
+def _walked(query, secrets) -> set[str]:
+    found = set()
+    for target in _columns(query):
+        owner = _column_of(target.model, target.name) if getattr(target, "model", None) else None
+        if owner in secrets:
+            found.add(_secret_label(owner))
+    return found
+
+
+def _in_sql(query, secrets) -> set[str]:
+    """The second net: the compiled SQL names a secret column (`"column"`) and its table
+    (`"table"`) is in it. Coarse on purpose (a column of another table with the same name counts):
+    it catches what a gap in the walk would let through."""
+    from django.db import DEFAULT_DB_ALIAS
+
+    connection = connections[DEFAULT_DB_ALIAS]
+    sql, _ = query.get_compiler(connection=connection).compile(query.annotations["_v"])
+    found = set()
+    for owner in secrets:
+        model = apps.get_model(owner[0])
+        column = model._meta.get_field(owner[1]).column
+        if f'"{column}"' in sql and f'"{model._meta.db_table}"' in sql:
+            found.add(_secret_label(owner))
+    return found
+
+
+def secret_reads(model, member) -> list[str]:
+    """The secret fields (`app.Model.field`) an `@expression` member reads: directly, across
+    relations, in a subquery, an ordering, an aggregate's filter or a combined query. An expression
+    over one would be an oracle on the secret (its value, a condition or an ordering on it), so
+    none may. Two nets: the resolved query walked, and its compiled SQL searched; either one
+    finding a secret refuses. Raises `Unchecked` for what cannot be checked (the caller refuses)."""
+    secrets = secret_columns()
+    if not secrets:
+        return []
+    query = _expression_query(model, member, model._base_manager.all())
+    return sorted(_walked(query, secrets) | _in_sql(query, secrets))
+
+
+def checked_secret_reads(model, member) -> list[str]:
+    """`secret_reads`, failing closed: an expression the check cannot analyse is refused."""
+    label = f"{model._meta.label}.{member.name}"
+    try:
+        read = secret_reads(model, member)
+    except Unchecked as error:
+        raise ExportError(f"{label}: the expression cannot be checked for secret fields ({error}); an @expression "
+                          "may use the ORM's expressions only") from error
+    except Exception as error:
+        raise ExportError(f"{label}: the expression cannot be checked for secret fields ({error})") from error
+    if read:
+        raise ExportError(f"{label}: an @expression may not read a secret field ({', '.join(read)})")
+    return read
+
+
 def _expression_sql(model, member, connection) -> str:
     """The expression as one scalar SQL text, correlated to the model's own unaliased table."""
-    manager = model._base_manager.using(connection.alias)
-    inner = manager.filter(pk=OuterRef("pk")).annotate(_v=member.expr).values("_v")
-    query = manager.annotate(_v=Subquery(inner)).query
+    query = _expression_query(model, member, model._base_manager.using(connection.alias))
     sql, params = query.get_compiler(connection=connection).compile(query.annotations["_v"])
     return connection.ops.compose_sql(sql, params)
 
@@ -618,6 +754,7 @@ def _member(model, member, connection) -> dict:
         # how it uses the store: "none" (pure), "queryset" (builds one), "async" (awaits it)
         found["database"] = database(found["tree"])
     if member.kind == "expression":
+        checked_secret_reads(model, member)
         try:
             found["sql"] = _expression_sql(model, member, connection)
         except Exception as error:

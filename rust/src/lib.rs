@@ -175,6 +175,9 @@ mod pyfmt;
 mod pyops;
 pub mod query;
 mod queryset;
+#[cfg(feature = "remote")]
+#[cfg_attr(docsrs, doc(cfg(feature = "remote")))]
+pub mod remote;
 mod schema;
 pub mod secret;
 pub mod serde_decimal;
@@ -193,7 +196,7 @@ pub use error::BridgeError;
 pub use geometry::Geometry;
 pub use model::{
     BridgeModel, DefaultOrdering, Expression, ExpressionMeta, Field, FieldKind, FieldMeta,
-    ModelMeta, OnDelete, OrderMeta, Rel, RelationKind, RelationMeta, Through,
+    ModelMeta, OnDelete, OrderMeta, Rel, RelationKind, RelationMeta, TargetRelations, Through,
 };
 pub use query::{
     Cond, Distance, ExactValue, FieldType, IntoValue, Join, Joined, Local, LookupValue, MAX_DEPTH,
@@ -206,11 +209,53 @@ pub use schema::SchemaVersion;
 #[cfg_attr(docsrs, doc(cfg(feature = "seaorm")))]
 pub use schema::ensure_schema;
 pub use serde_temporal::{datetime_text, serde_datetime, serde_time};
-pub use store::{Deleted, MaybeSend, MaybeSync, Store, StoreError};
+pub use store::{AtomicUnit, Deleted, MaybeSend, MaybeSync, Store, StoreError};
 pub use store_memory::MemoryStore;
 #[cfg(feature = "seaorm")]
 #[cfg_attr(docsrs, doc(cfg(feature = "seaorm")))]
 pub use store_seaorm::{SeaOrmModel, SeaOrmOps, SeaOrmStore, db_error};
+
+/// `pub mod remote;` where the support crate has its feature `remote`, nothing elsewhere: how a
+/// generated crate's `lib.rs` pulls in its dispatcher (`src/remote.rs`), the generated crate's
+/// own feature `remote` turning on this one's. A `#[cfg(feature = "remote")]` in the generated
+/// crate would warn (`unexpected_cfgs`) in a crate whose `Cargo.toml`, created by an earlier
+/// version, does not declare the feature. Not API for hand-written code.
+#[cfg(feature = "remote")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! remote_module {
+    () => {
+        pub mod remote;
+    };
+}
+
+/// The items it is given where the support crate has its feature `remote`, nothing elsewhere: for
+/// generated code (a generated test) that uses the data API without a `cfg` of its own crate. Not
+/// API for hand-written code.
+#[cfg(feature = "remote")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! if_remote {
+    ($($item:item)*) => {
+        $($item)*
+    };
+}
+
+/// See the other definition: without the feature `remote`, nothing.
+#[cfg(not(feature = "remote"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! if_remote {
+    ($($item:item)*) => {};
+}
+
+/// See the other definition: without the feature `remote`, nothing.
+#[cfg(not(feature = "remote"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! remote_module {
+    () => {};
+}
 
 /// What generated code calls: the Python semantics of translated members, Django's write-time
 /// values and the bookkeeping of a delete. Not part of the documented API; within a minor version

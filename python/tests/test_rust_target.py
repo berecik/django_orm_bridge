@@ -276,7 +276,10 @@ def test_no_field_type_comes_from_seaorm(rendered):
 
 def test_cargo_features(rendered):
     cargo = tomllib.loads(rendered["Cargo.toml"])
-    assert cargo["features"] == {"default": [], "seaorm": ["dep:sea-orm", "django_orm_bridge/seaorm"]}
+    assert cargo["features"] == {"default": [], "seaorm": ["dep:sea-orm", "django_orm_bridge/seaorm"],
+                                 "remote": ["django_orm_bridge/remote"],
+                                 "remote-tokio": ["remote", "django_orm_bridge/remote-tokio"],
+                                 "remote-web": ["remote", "django_orm_bridge/remote-web"]}
     assert cargo["dependencies"]["sea-orm"]["optional"] is True
 
 
@@ -506,6 +509,26 @@ def field_metas(text):
     return {m[0]: m[1:] for m in re.findall(
         r'django_orm_bridge::FieldMeta::new\(\s*"([^"]*)",\s*"([^"]*)",\s*'
         r'django_orm_bridge::FieldKind::(\w+(?: \{[^}]*\})?),\s*(true|false),?\s*\)', block)}
+
+
+def max_lengths(text):
+    """name -> the `.max_length(n)` of each FIELDS entry of a rendered model, or None."""
+    block = text.split("const FIELDS")[1].split("const RELATIONS")[0]
+    found = {}
+    for chunk in block.split("django_orm_bridge::FieldMeta::new(")[1:]:
+        name = re.match(r'\s*"([^"]*)"', chunk)[1]
+        length = re.search(r"\)\s*\.max_length\((\d+)\)", chunk)
+        found[name] = int(length[1]) if length else None
+    return found
+
+
+def test_a_field_carries_django_max_length(desc, rendered):
+    # a front's form can know the limit Django validates
+    for m in desc["models"]:
+        text = rendered[f"src/generated/{m['app']}/{snake_module(m)}.rs"]
+        assert max_lengths(text) == {f["name"]: f["max_length"] for f in m["fields"]}, m["name"]
+    product = max_lengths(rendered["src/generated/shop/product.rs"])
+    assert product["title"] == 64 and product["id"] is None and product["note"] is None
 
 
 def snake_module(m):

@@ -162,7 +162,7 @@ CommandError: library/models.py:37: qs.update(**fields) is in the shared interfa
 `<out>/Cargo.toml`, or `django_models` for a new crate, so `--check` compares the generated tests,
 which name the crate, with the name it was created with; a `Cargo.toml` that names no package
 stops: `<out>/Cargo.toml names no package; pass --crate-name`) and `--bridge-crate` (the Cargo
-dependency on the support crate, default `"0.4"`, the release on crates.io; pass a `path` or a
+dependency on the support crate, default `"0.5"`, the release on crates.io; pass a `path` or a
 `git` table to use another copy, as the example does with `'{ path = "../../../rust" }'`; it is
 written as given, and must be one line holding a TOML inline table or a version string; one that
 enables the support crate's `seaorm` feature itself gets a warning on stderr, as the crate's
@@ -220,8 +220,10 @@ $ python manage.py orm_bridge generate --target rust --out models_rs
 CommandError: tests/smoke.rs exists and is not a generated file; move it away or delete it
 ```
 
-A write reports what it keeps: `kept: src/custom/<app>/<model>.rs (its model is gone)` and
-`kept: src/generated/<file> (not a generated file)`:
+A write reports what it keeps: `kept: src/generated/<file> (not a generated file)` on stdout, and
+on stderr the custom file of each model that is no longer exported, `warning:
+src/custom/<app>/<model>.rs is the custom file of a model that is no longer exported; it is kept
+(delete it yourself if you do not need it)`:
 
 ```sh
 $ python manage.py orm_bridge generate --target rust --out models_rs

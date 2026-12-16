@@ -29,7 +29,7 @@ _NAMES_SEAORM = re.compile(r"\bsea_orm\b|\bActiveModelBehavior\b|\b(?:" + "|".jo
 
 
 # The minor version of the support crate the generated code needs (the default `--bridge-crate`).
-SUPPORT_MINOR = "0.4"
+SUPPORT_MINOR = "0.5"
 _OLDER = re.compile(r"^\s*[=^~]?\s*0\.(\d+)(?:\.|\s*$)")
 
 
@@ -57,7 +57,7 @@ def refusals(out: Path) -> list[str]:
     older = _OLDER.match(requirement) if requirement else None
     if older and int(older[1]) < int(SUPPORT_MINOR.split(".")[1]):
         found.append(f'Cargo.toml depends on django_orm_bridge "{requirement}"; the code {SUPPORT_MINOR} generates '
-                     f'needs "{SUPPORT_MINOR}": change it in Cargo.toml (see docs/upgrading.md, Upgrading from 0.3)')
+                     f'needs "{SUPPORT_MINOR}": change it in Cargo.toml (see docs/upgrading.md, Upgrading from 0.4)')
     return found
 
 
@@ -86,11 +86,28 @@ def names_seaorm_ungated(text: str) -> bool:
     return False
 
 
+NO_REMOTE = ('Cargo.toml has no feature "remote" (created once, it is never rewritten): to serve the models or '
+             'use them through a RemoteStore, add remote = ["django_orm_bridge/remote"] under [features], '
+             'with the dependency on the support crate 0.5 (django_orm_bridge = "0.5"), which the generated code '
+             "needs in any case (see docs/upgrading.md, Upgrading from 0.4)")
+
+
+def _no_remote(out: Path) -> list[str]:
+    """The hint for a crate created before 0.5, whose Cargo.toml lacks the feature `remote`."""
+    try:
+        data = tomllib.loads((Path(out) / "Cargo.toml").read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
+        return []   # not ours to judge; Cargo will say
+    features = data.get("features", {})
+    return [] if isinstance(features, dict) and "remote" in features else [NO_REMOTE]
+
+
 def after_write(out: Path) -> list[str]:
     custom = Path(out) / CUSTOM_DIR
     files = sorted(p.relative_to(out).as_posix() for p in custom.rglob("*.rs")
                    if names_seaorm_ungated(p.read_text(encoding="utf-8", errors="replace")))
+    found = _no_remote(out)
     if not files:
-        return []
+        return found
     return [f'these custom files name SeaORM outside #[cfg(feature = "seaorm")], so the plain build fails '
-            f"until they are gated (see docs/upgrading.md, Upgrading from 0.1): {', '.join(files)}"]
+            f"until they are gated (see docs/upgrading.md, Upgrading from 0.1): {', '.join(files)}", *found]

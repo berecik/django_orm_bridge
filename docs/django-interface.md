@@ -92,9 +92,10 @@ constraint, the key included: a conflict, not a failure), `ForeignKey` (a key po
 row; with Django's deferred keys, at commit), `Refused` (a protected row, a write the store
 cannot apply, a key change), `NotCached` (an `@expression` value, or every row of a model, that
 the store does not hold), `Query` (a query that does not fit the model, a `Meta.ordering` not
-carried, what Django refuses on a slice, a query beyond the limits), and, reserved for the remote
-and offline stores, `Unavailable` (the store cannot be reached) and `Stale { model, pk }` (a
-write based on an outdated row).
+carried, what Django refuses on a slice, a query beyond the limits), `Unavailable` (the store
+cannot be reached: a `RemoteStore` whose connection closed or whose call timed out,
+[remote.md](remote.md)), and, reserved for offline stores, `Stale { model, pk }` (a write based on
+an outdated row).
 
 Their texts follow Django's, with the model's label: `library.Book matching query does not
 exist.` and `get() returned more than one library.Book -- it returned at least 2!`.

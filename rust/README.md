@@ -21,8 +21,8 @@ Two builds:
 
 ```toml
 [dependencies]
-django_orm_bridge = "0.4"                                         # data and MemoryStore, WASM
-# django_orm_bridge = { version = "0.4", features = ["seaorm"] }  # with PostgreSQL
+django_orm_bridge = "0.5"                                         # data and MemoryStore, WASM
+# django_orm_bridge = { version = "0.5", features = ["seaorm"] }  # with PostgreSQL
 ```
 
 Minimum Rust: 1.94. API reference: <https://docs.rs/django_orm_bridge>. Documentation of the

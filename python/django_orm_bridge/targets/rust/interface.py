@@ -116,7 +116,10 @@ def _through(through_entity, source: dict, target: dict) -> dict:
     target_f = _field_by_column(through_entity, target["column"])
     return {"label": through_entity.label, "table": through_entity.desc["table"],
             "source_field": source_f["name"], "source_column": source_f["column"],
-            "target_field": target_f["name"], "target_column": target_f["column"]}
+            "target_field": target_f["name"], "target_column": target_f["column"],
+            # a description without the key (before 0.5): not created by Django, so its rows
+            # need a delete rule of their own in a remote delete (the safe side)
+            "auto_created": bool(through_entity.desc.get("auto_created", False))}
 
 
 def relations(entity, entities) -> list[dict]:
@@ -187,7 +190,8 @@ def _relation_meta(rel: dict, entities) -> str:
         f"<{entities[rel['target']].path}::Model as {SUPPORT}::BridgeModel>::FIELDS"], indent, "")
     lines = [head, _call(".on", [_string(rel[k]) for k in ("field", "column", "target_field", "target_column")],
                          indent + "    ", ""),
-             f"{indent}    .target_table(<{entities[rel['target']].path}::Model as {SUPPORT}::BridgeModel>::TABLE)"]
+             f"{indent}    .target_table(<{entities[rel['target']].path}::Model as {SUPPORT}::BridgeModel>::TABLE)",
+             f"{indent}    .target_relations(|| <{entities[rel['target']].path}::Model as {SUPPORT}::BridgeModel>::RELATIONS)"]
     if "on_delete" in rel:
         lines.append(f"{indent}    .on_delete({_on_delete(rel)})")
     if rel["through"]:
@@ -196,6 +200,8 @@ def _relation_meta(rel: dict, entities) -> str:
             _string(t["label"]), _string(t["table"]),
             f"({_string(t['source_field'])}, {_string(t['source_column'])})",
             f"({_string(t['target_field'])}, {_string(t['target_column'])})"], indent + "        ", "")
+        if t.get("auto_created"):
+            through += f"\n{indent}        .auto_created()"
         lines.append(f"{indent}    .through(\n{through},\n{indent}    )")
     return "\n".join(lines) + ","
 
@@ -259,9 +265,22 @@ def expressions(entity) -> list[str]:
         if member["kind"] != "expression":
             continue
         kind, nullable = expression_kind(member["returns"])
-        found.append(_call(f"{SUPPORT}::ExpressionMeta::new", [
-            _string(member["name"]), types.FIELD_KIND + kind, "true" if nullable else "false"], "        "))
+        args = [_string(member["name"]), types.FIELD_KIND + kind, "true" if nullable else "false"]
+        if not reads_secret(entity, member):
+            found.append(_call(f"{SUPPORT}::ExpressionMeta::new", args, "        "))
+            continue
+        one = _call(f"{SUPPORT}::ExpressionMeta::new", args, "        ", ".secret(),")
+        found.append(one if "\n" not in one
+                     else _call(f"{SUPPORT}::ExpressionMeta::new", args, "        ", "") + "\n        .secret(),")
     return found
+
+
+def reads_secret(entity, member) -> bool:
+    """Whether an `@expression` member's SQL names a secret column of its model. The export refuses
+    such a member; a description that carries one anyway (written by hand, or by an older
+    version) gets it marked secret, so no query read from data and no remote request uses it."""
+    sql = member.get("sql") or ""
+    return any(f'"{f["column"]}"' in sql for f in entity.desc["fields"] if f.get("secret"))
 
 
 def column_kind(entity, f: dict, entities) -> str:
@@ -275,16 +294,24 @@ def column_kind(entity, f: dict, entities) -> str:
 
 
 def _field_meta(entity, f: dict, entities) -> str:
-    """A field's `FieldMeta`, `.secret()` for a secret field (on a line of its own after a call
-    broken over lines, as rustfmt writes a chain)."""
+    """A field's `FieldMeta`, then `.max_length(n)` when Django gives one and `.secret()` for a
+    secret field (each on a line of its own after a call broken over lines, as rustfmt writes a
+    chain)."""
     args = [_string(f["name"]), _string(f["column"]), column_kind(entity, f, entities),
             "true" if types.column_null(f) else "false"]
-    if not types.is_secret(_field_desc(entity, f)):
+    chain = []
+    if f.get("max_length") is not None:
+        chain.append(f".max_length({int(f['max_length'])})")
+    if types.is_secret(_field_desc(entity, f)):
+        chain.append(".secret()")
+    if types.is_generated_key(_field_desc(entity, f)):
+        chain.append(".generated()")
+    if not chain:
         return _call(f"{SUPPORT}::FieldMeta::new", args, "        ")
-    one = _call(f"{SUPPORT}::FieldMeta::new", args, "        ", ".secret(),")
+    one = _call(f"{SUPPORT}::FieldMeta::new", args, "        ", "".join(chain) + ",")
     if "\n" not in one:
         return one
-    return _call(f"{SUPPORT}::FieldMeta::new", args, "        ", "") + "\n        .secret(),"
+    return _call(f"{SUPPORT}::FieldMeta::new", args, "        ", "") + "".join(f"\n        {c}" for c in chain) + ","
 
 
 def bridge_model(entity, entities) -> str:

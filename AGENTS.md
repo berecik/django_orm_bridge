@@ -9,7 +9,9 @@ django_orm_bridge generates Rust model code from Django models. Django is the on
 authority: tables, columns and migrations are defined there and nowhere else. The generated
 crate has one plain, serialisable struct per Django model (serde; builds for WASM); with its
 feature `seaorm` the same structs are SeaORM entities. Model logic marked with `@shared` or
-`@expression` on the Django model is carried to Rust.
+`@expression` on the Django model is carried to Rust. With its feature `remote` (the data API), a
+front uses the same models on a `RemoteStore`, and a service answers through `serve` under a
+`Policy` that allows nothing by default.
 
 The reference is in [`docs/`](docs/README.md), one page per topic; the rules below in detail are
 [docs/for-agents.md](docs/for-agents.md). [`llms.txt`](llms.txt) indexes the pages with raw URLs,
@@ -46,13 +48,18 @@ The reference is in [`docs/`](docs/README.md), one page per topic; the rules bel
   (`django_orm_bridge.models`, no migration) and is written against its shared interface
   ([docs/shared-model.md](docs/shared-model.md)); test it on `shared_view(instance)`, which answers as the plain instance. In Rust it
   takes the store (`shop.leaf_categories(&store).await?`). A filter across a multi-valued relation
-  needs `.distinct()`; writes inside a member are refused in 0.4. `manage.py check` reports
+  needs `.distinct()`; writes inside a member are refused in 0.5. `manage.py check` reports
   E001/E002/E003/W001.
 - Use the models like Django on a store: `Model::objects(&store).filter(..).order_by(..).to_vec()`,
   relation accessors, `create`/`update`/`delete`, `model.save(&store)`; `SeaOrmStore` (feature
   `seaorm`) on the database, `MemoryStore` without one. The generated crate's own `AGENTS.md`
   repeats these rules; [docs/cookbook.md](docs/cookbook.md) has the recipes,
   [docs/stores.md](docs/stores.md) how to choose a store.
+- The data API ([docs/remote.md](docs/remote.md)): a service serves the models with
+  `serve(transport, &store, &<crate>::remote::Models, &policy, ctx, limits)`; a front connects a
+  `RemoteStore` with `<crate>::remote::SCHEMA` and uses the models as on any store. Write the
+  `Policy` (from `Policy::deny_all()`) and the authentication on the upgrade; never a handler
+  or an endpoint per model. Secret fields never cross, whatever the policy.
 - Verify: `makemigrations --check --dry-run`; `export --check` and `generate --check`; in the
   crate `cargo test`, `cargo test --features seaorm` (with `DATABASE_URL`), and
   `cargo check --target wasm32-unknown-unknown`.
@@ -72,16 +79,18 @@ project (`tests/example/`) and `scripts/build_llms_full.py`; `rust/` is the supp
 ```sh
 docker compose up -d db                     # throw-away PostGIS on 127.0.0.1:5444
 cd python && uv run pytest -W error         # -m "not rust" skips the tests that run Cargo
-cd rust && cargo test --no-default-features && cargo test --features seaorm
-cd rust && cargo clippy --all-targets --features seaorm -- -D warnings
+cd rust && cargo test --no-default-features && cargo test --features seaorm,remote-tokio
+cd rust && cargo clippy --all-targets --features seaorm,remote-tokio -- -D warnings
 cd rust && cargo check --target wasm32-unknown-unknown --no-default-features
+cd rust && cargo check --target wasm32-unknown-unknown --features remote-web --example browser
 python3 python/scripts/build_llms_full.py   # after editing README.md or docs/: rewrites llms-full.txt
 ```
 
 Rules of the code base:
 
 - Nothing outside the `seaorm` feature may depend on `sea-orm`, `sqlx`, `tokio` or anything
-  that fails on `wasm32-unknown-unknown`. CI checks it.
+  that fails on `wasm32-unknown-unknown`, except `remote-tokio` (Tokio's WebSocket transports,
+  never on wasm32). `remote` and `remote-web` build for wasm32. CI checks it.
 - The generator never approximates: an input it cannot carry over exactly is refused with a
   message that names the model, the member, the line and what to do.
 - A generated file is rewritten only if it carries the generated header; a file without it is
