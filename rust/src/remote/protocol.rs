@@ -16,6 +16,9 @@
 //! | [`Response`], an error | `{"id":1,"error":<error>}` |
 //! | [`Closing`] | `{"closing":"<reason>"}`: the server's last message before it closes |
 //!
+//! [`request_id`] reads the id of a frame as `serve` does, for an application that answers one
+//! itself.
+//!
 //! The operations ([`Op`]) are the methods of [`crate::Store`], the model named by its label;
 //! rows, keys, `New` and `Changes` are in the model's JSON form (a secret field never in it), a
 //! query in its JSON form ([`RawQuery`]):
@@ -320,6 +323,28 @@ impl<'de> Deserialize<'de> for Request {
         let RequestIn { id, op } = RequestIn::deserialize(deserializer)?;
         Ok(Request { id, op })
     }
+}
+
+/// The id of a frame, exactly as [`serve`](super::serve) reads it: the `id` of a JSON object when
+/// it is an unsigned integer (a `u64`), whatever else the frame holds; `None` for anything else
+/// (no JSON, no object, no `id`, an id that is a string, negative or a fraction).
+///
+/// For an application that must answer a frame itself, before or in place of `serve` (a rate
+/// limit, say): a frame with an id is answered under that id, with a [`Response`] (`serve` answers
+/// one that is no request of protocol 1 with an error, and the connection stays); a frame without
+/// one cannot be answered, and `serve` closes the connection with the reason.
+///
+/// ```
+/// use django_orm_bridge::remote::protocol::request_id;
+///
+/// assert_eq!(request_id(r#"{"id":7,"op":"count","model":"shop.Product","query":{}}"#), Some(7));
+/// assert_eq!(request_id(r#"{"op":"count"}"#), None);
+/// ```
+pub fn request_id(frame: &str) -> Option<u64> {
+    serde_json::from_str::<Value>(frame)
+        .ok()?
+        .get("id")?
+        .as_u64()
 }
 
 /// What a request gives, by operation (the table in the module documentation).

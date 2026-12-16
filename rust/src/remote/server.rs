@@ -13,7 +13,9 @@ use serde_json::Value;
 
 use super::dispatch::{BoxFuture, Dispatch, ModelVisitor, read, write_part};
 use super::policy::{Cascade, Planned, Policy, ReadAnswer, not_allowed};
-use super::protocol::{Answer, Closing, Hello, PROTOCOL, Request, Response, Welcome, WireError};
+use super::protocol::{
+    Answer, Closing, Hello, PROTOCOL, Request, Response, Welcome, WireError, request_id,
+};
 use super::transport::{Transport, TransportError};
 use crate::model::BridgeModel;
 use crate::query::{Cond, Op as Lookup, Query, QueryError, RawQuery};
@@ -393,10 +395,7 @@ where
                 running.push(Box::pin(answer(checked, models, policy, ctx, id, op, hook)));
             }
             Err(error) => {
-                let id = serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|v| v.get("id").and_then(Value::as_u64));
-                let Some(id) = id else {
+                let Some(id) = request_id(&text) else {
                     let reason =
                         format!("a message that is not a request of protocol {PROTOCOL} (no id)");
                     closing(&mut transport, reason.clone(), limits, &mut running).await;
