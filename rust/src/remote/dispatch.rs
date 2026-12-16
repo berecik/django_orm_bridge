@@ -128,7 +128,9 @@ fn query<M: BridgeModel>(raw: RawQuery) -> Result<Query<M>, StoreError> {
 
 /// A `New`, `Changes` or row of the request, read as `T` from a JSON object only, refused when it
 /// names a secret field (even as null): a secret never enters through a request (a row without
-/// it keeps the stored one).
+/// it keeps the stored one). A `null` for a field that is not nullable is refused too
+/// ([`QueryError::BadJson`], naming the field), except for a key the database assigns
+/// ([`crate::FieldMeta::generated`]), where it asks for the next one.
 ///
 /// Only an object: serde reads a struct from an array too, by position, which would set a secret
 /// without naming its key. The keys checked are the ones serde accepts: a generated struct names
@@ -167,6 +169,21 @@ pub(crate) fn write_part<M: BridgeModel, T: DeserializeOwned>(
             named.join(", ")
         )));
     }
+    // `null` for a field that is not nullable: refused, never read as "not given" (a generated
+    // `Changes` holds each field as an `Option`, and so do the fields of a `New` with a default:
+    // serde would read the null as `None`, and the request would be answered `ok` with nothing
+    // written). A typed client leaves a field it does not give out of the JSON form.
+    // (A key the database assigns is the exception: null for it is "assign it", as before.)
+    if let Some(field) = M::FIELDS
+        .iter()
+        .find(|f| !f.nullable && !f.generated && map.get(f.name).is_some_and(Value::is_null))
+    {
+        return Err(QueryError::BadJson {
+            model: M::LABEL.to_owned(),
+            what: format!("{part}: null for `{}`, which is not nullable", field.name),
+        }
+        .into());
+    }
     read::<M, T>(part, Value::Object(map))
 }
 
@@ -175,7 +192,8 @@ pub(crate) fn write_part<M: BridgeModel, T: DeserializeOwned>(
 ///
 /// - What does not read as the model (a key of another type, a `New` without a required field, a
 ///   key the model has no field of, checked against `M::FIELDS` since a generated `New` does not
-///   refuse one) is [`QueryError::BadJson`], naming the field or the kind of
+///   refuse one, a `null` for a field that is not nullable, which a generated `Changes` would
+///   read as "unchanged") is [`QueryError::BadJson`], naming the field or the kind of
 ///   value found, never the value; a query that does not fit, or an `@expression` member the model
 ///   does not have, its [`QueryError`]. Nothing reaches the store before it reads.
 /// - Secret fields: a query naming one, a `New`, `Changes` or row naming one (even as null) are
