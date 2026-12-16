@@ -4,7 +4,7 @@ All notable changes. The format follows [Keep a Changelog](https://keepachangelo
 versions follow [Semantic Versioning](https://semver.org/). Before 1.0 a minor version may
 break; every break is listed here and has a section in [docs/upgrading.md](docs/upgrading.md).
 
-## [0.5.0] - Unreleased
+## [0.5.0] - 2026-12-16
 
 The data API: a front holds a `RemoteStore` and uses the generated models on it as the service
 does; the service answers through `serve`, under a `Policy` that allows nothing by default
