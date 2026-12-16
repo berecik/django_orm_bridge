@@ -397,6 +397,89 @@ async fn a_shop_with_150000_products() {
     println!("150 000 products: a nested step on the database in {:?}", started.elapsed());
 }
 
+/// A raw peer of a server of `store` under `policy`: the frames sent after the handshake, and the
+/// answers (what a client that is not this crate's can send).
+async fn raw<S: Store>(store: &S, policy: &Policy<()>, frames: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    use django_orm_bridge::remote::transport::Transport;
+
+    let (mut near, far) = loopback();
+    let server = serve(far, store, &Models, policy, (), Limits::default());
+    let client = async move {
+        near.send(json!({"hello": {"protocol": 1, "schema": SCHEMA}}).to_string()).await.unwrap();
+        near.recv().await.unwrap().expect("the welcome");
+        let mut answers = Vec::new();
+        for frame in frames {
+            near.send(frame.to_string()).await.unwrap();
+            let answer = near.recv().await.unwrap().expect("an answer");
+            answers.push(serde_json::from_str(&answer).unwrap());
+        }
+        answers
+    };
+    let (served, answers) = tokio::join!(server, client);
+    served.expect("the server ends when the peer goes");
+    answers
+}
+
+/// 0.5.1 on the database. B: a `null` for a field that is not nullable is refused, in the single
+/// and the bulk forms, and nothing is written. J: a `save` of a shop read before another update,
+/// its `auto_now` and `auto_now_add` fields read-only, is carried out, and both are the store's.
+#[tokio::test(flavor = "multi_thread")]
+async fn nulls_and_stale_rows_on_the_database() {
+    if std::env::var("BRIDGE_QUERIES_FILE").is_err() {
+        println!("0.5.1: skipped (BRIDGE_QUERIES_FILE is not set)");
+        return;
+    }
+    let _serial = WRITERS.lock().await;
+    let base = SeaOrmStore::new(connect().await);
+    let store = base.begin().await.unwrap();
+    let first = store.list(Query::<shop::Model>::all().order_by([shop::fields::ID.asc()]).unwrap()).await.unwrap()[0].clone();
+    let id = first.id;
+
+    // B: on SeaOrmStore and on MemoryStore, the same refusal, the row as it was
+    let memory = MemoryStore::new(django_models::registry());
+    memory.load_json("shop.Shop", [serde_json::to_value(&first).unwrap()]).unwrap();
+    let frames = || vec![
+        json!({"id": 1, "op": "update", "model": "shop.Shop", "pk": id, "changes": {"name": null}}),
+        json!({"id": 2, "op": "update_where", "model": "shop.Shop", "query": {}, "changes": {"name": null}}),
+        json!({"id": 3, "op": "insert", "model": "shop.Shop", "new": {"name": null, "location": "SRID=4326;POINT (1 2)"}}),
+    ];
+    let refusal = |id: u64, part: &str| json!({"id": id, "error": {"kind": "query", "error": {
+        "kind": "bad_json", "model": "shop.Shop", "what": format!("{part}: null for `name`, which is not nullable")}}});
+    let expected = vec![refusal(1, "Changes"), refusal(2, "Changes"), refusal(3, "New")];
+    let shops = store.count(Query::<shop::Model>::all()).await.unwrap();
+    assert_eq!(raw(&store, &allow_all(), frames()).await, expected);
+    assert_eq!(store.get::<shop::Model>(id).await.unwrap(), Some(first.clone()));
+    assert_eq!(store.count(Query::<shop::Model>::all()).await.unwrap(), shops);
+    assert_eq!(raw(&memory, &allow_all(), frames()).await, expected);
+    assert_eq!(memory.get::<shop::Model>(id).await.unwrap(), Some(first.clone()));
+
+    // J: read, changed elsewhere (the store sets `changed`), then the first copy saved
+    let policy = Policy::<()>::deny_all()
+        .read::<shop::Model, _>(|_| Some(Q::all()))
+        .update::<shop::Model, _>(|_| Some(Q::all()))
+        .readonly_fields::<shop::Model>(["opened", "changed"]);
+    let mut stale = through(&store, &policy, (), async |r| r.get::<shop::Model>(id).await).await.unwrap().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let elsewhere = store.update::<shop::Model>(id, serde_json::from_value(json!({"name": "elsewhere"})).unwrap()).await.unwrap();
+    assert!(elsewhere.changed > stale.changed, "the other writer moved `changed` on");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    stale.name = "mine".to_owned();
+    let saved = through(&store, &policy, (), async |r| r.save(stale.clone()).await).await.expect("a stale row is saved");
+    assert_eq!(saved.name, "mine");
+    assert_eq!(saved.opened, first.opened);
+    assert!(saved.changed > elsewhere.changed, "`changed` is the store's: set on this save");
+    // a value of the caller's own for either is never written
+    let mut forged = saved.clone();
+    forged.opened = saved.opened + std::time::Duration::from_secs(86_400);
+    forged.changed = saved.changed + std::time::Duration::from_secs(86_400);
+    let again = through(&store, &policy, (), async |r| r.save(forged.clone()).await).await.unwrap();
+    assert_eq!(again.opened, first.opened);
+    assert!(again.changed < forged.changed);
+    assert_eq!(store.get::<shop::Model>(id).await.unwrap(), Some(again));
+    store.rollback().await.unwrap();
+    println!("0.5.1: a null for a NOT NULL field refused on both stores; a stale row saved, its auto fields the store's");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn deny_all_refuses_every_operation_on_every_model() {
     if std::env::var("BRIDGE_QUERIES_FILE").is_err() {

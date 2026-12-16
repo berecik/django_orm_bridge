@@ -1102,15 +1102,24 @@ impl<M: BridgeModel> AtomicUnit for SaveUnit<M> {
         };
         if let (Some(stored), Some(rule)) = (within, &update) {
             // an update: the fields a request may not set are as stored (compared only on a row
-            // the caller may read)
+            // the caller may read). A read-only field the store sets itself (`auto_now`,
+            // `auto_now_add`) is not compared: a row read before another write carries an
+            // outdated one. Whatever the row says of it, the stored value is what the store is
+            // given, so the answer does not depend on the value and tells nothing of it.
+            let stores =
+                |name: &str| M::field_meta(name).is_some_and(|f| f.auto_now || f.auto_now_add);
             let first = readonly
                 .iter()
                 .copied()
-                .find(|name| row.get(*name).is_some());
+                .find(|name| !stores(name) && row.get(*name).is_some());
             guessable::<M, S>(store, &pk, &read, first).await?;
             let stored = row_of(&stored)?;
             for name in &readonly {
-                if row.get(*name) != stored.get(*name) {
+                if stores(name) {
+                    if let (Some(fields), Some(value)) = (row.as_object_mut(), stored.get(*name)) {
+                        fields.insert((*name).to_owned(), value.clone());
+                    }
+                } else if row.get(*name) != stored.get(*name) {
                     return Err(not_allowed(&format!("{}.{name}", M::LABEL)));
                 }
             }

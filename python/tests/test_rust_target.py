@@ -531,6 +531,32 @@ def test_a_field_carries_django_max_length(desc, rendered):
     assert product["title"] == 64 and product["id"] is None and product["note"] is None
 
 
+def auto_fields(text):
+    """name -> "auto_now", "auto_now_add" or None of each FIELDS entry of a rendered model."""
+    block = text.split("const FIELDS")[1].split("const RELATIONS")[0]
+    found = {}
+    for chunk in block.split("django_orm_bridge::FieldMeta::new(")[1:]:
+        name = re.match(r'\s*"([^"]*)"', chunk)[1]
+        marks = re.findall(r"\.(auto_now|auto_now_add)\(\)", chunk)
+        assert len(marks) <= 1, (name, marks)
+        found[name] = marks[0] if marks else None
+    return found
+
+
+def test_a_field_says_when_the_store_sets_it(desc, rendered):
+    # 0.5.1: under a policy that makes it read-only, a `save` of the data API ignores such a field
+    seen = set()
+    for m in desc["models"]:
+        text = rendered[f"src/generated/{m['app']}/{snake_module(m)}.rs"]
+        expected = {f["name"]: "auto_now" if f["auto_now"] else "auto_now_add" if f["auto_now_add"] else None
+                    for f in m["fields"]}
+        assert auto_fields(text) == expected, m["name"]
+        seen |= set(expected.values())
+    assert seen == {None, "auto_now", "auto_now_add"}
+    shop = auto_fields(rendered["src/generated/shop/shop.rs"])
+    assert (shop["opened"], shop["changed"], shop["name"]) == ("auto_now_add", "auto_now", None)
+
+
 def snake_module(m):
     from django_orm_bridge.targets.rust.crate import _module
 

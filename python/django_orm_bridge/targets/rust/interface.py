@@ -294,9 +294,10 @@ def column_kind(entity, f: dict, entities) -> str:
 
 
 def _field_meta(entity, f: dict, entities) -> str:
-    """A field's `FieldMeta`, then `.max_length(n)` when Django gives one and `.secret()` for a
-    secret field (each on a line of its own after a call broken over lines, as rustfmt writes a
-    chain)."""
+    """A field's `FieldMeta`, then `.max_length(n)` when Django gives one, `.secret()` for a
+    secret field, `.generated()` for a key the database assigns and `.auto_now()` or
+    `.auto_now_add()` for a field Django sets on a write (each on a line of its own after a call
+    broken over lines, as rustfmt writes a chain)."""
     args = [_string(f["name"]), _string(f["column"]), column_kind(entity, f, entities),
             "true" if types.column_null(f) else "false"]
     chain = []
@@ -306,6 +307,11 @@ def _field_meta(entity, f: dict, entities) -> str:
         chain.append(".secret()")
     if types.is_generated_key(_field_desc(entity, f)):
         chain.append(".generated()")
+    # what the store sets itself: under a policy that makes it read-only, a `save` ignores it
+    if f.get("auto_now"):
+        chain.append(".auto_now()")
+    elif f.get("auto_now_add"):
+        chain.append(".auto_now_add()")
     if not chain:
         return _call(f"{SUPPORT}::FieldMeta::new", args, "        ")
     one = _call(f"{SUPPORT}::FieldMeta::new", args, "        ", "".join(chain) + ",")
