@@ -31,7 +31,10 @@ no difference (every file is byte for byte what 0.5.0 wrote).
      update -p django_orm_bridge` where that Cargo.lock is, then generate again``, the lock named
      by its path. A crate that takes the support crate by `path` or `git` is not checked: keep
      it current yourself, or the build fails with `no method named auto_now found for struct
-     FieldMeta`. A lock holding several releases passes when any is sufficient (the check cannot
+     FieldMeta`. A dependency inherited from the workspace (`workspace = true`) is judged by
+     the workspace root's entry in `[workspace.dependencies]`: a registry requirement as the
+     crate's own, `path` or `git` not at all, and with the `note:` when the entry is not found.
+     A lock holding several releases passes when any is sufficient (the check cannot
      tell which one the crate builds on). With no `Cargo.lock`, the files are written and a
      `note:` says what they need. `generate --no-lock-check` skips the check, for a stop that is
      wrong for the crate ([commands.md](commands.md)).

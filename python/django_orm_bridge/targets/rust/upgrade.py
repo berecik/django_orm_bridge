@@ -15,7 +15,9 @@ Within the minor version, generated code may use what a patch release of the sup
 fail the build with a compiler error, so generation stops before writing anything and gives the
 command (`support`), naming the lock file by its path. Only a registry's release in the lock is
 judged, and only for a crate whose `Cargo.toml` asks a registry: a `path` or `git` dependency is
-the owner's to keep current. A lock that holds several releases passes when any is sufficient.
+the owner's to keep current; a dependency inherited from the workspace (`workspace = true`) is
+judged by the workspace root's entry. A lock that holds several releases passes when any is
+sufficient.
 Without a lock file the files are written, and a note says what they need. `--no-lock-check` is
 the way past a stop that is wrong for the crate.
 """
@@ -44,7 +46,8 @@ _OLDER = re.compile(r"^\s*[=^~]?\s*0\.(\d+)(?:\.|\s*$)")
 
 
 def _requirement(manifest: dict) -> str | None:
-    """The crates.io version requirement on the support crate, if it is one."""
+    """The crates.io version requirement on the support crate, if it is one (`manifest`: a
+    `Cargo.toml`, or the `[workspace]` table of one, read alike)."""
     found = manifest.get("dependencies", {}).get("django_orm_bridge")
     if isinstance(found, str):
         return found
@@ -94,6 +97,31 @@ def _locked(lock: Path) -> list[str]:
             and p.get("name") == "django_orm_bridge" and str(p.get("source", "")).startswith(("registry+", "sparse+"))]
 
 
+_UNKNOWN = object()   # a requirement inherited from a workspace whose entry was not found
+
+
+def _inherited(out: Path):
+    """The workspace's requirement on the support crate, for a crate that inherits it
+    (`django_orm_bridge = { workspace = true }`): the entry of `[workspace.dependencies]` in the
+    nearest `Cargo.toml` above (or at) the crate that has a `[workspace]` table, as `_requirement`
+    reads one (a registry requirement, or None for `path` or `git`); `_UNKNOWN` when no such root
+    or entry is found."""
+    start = Path(out).resolve()
+    for directory in (start, *start.parents):
+        manifest = directory / "Cargo.toml"
+        if not manifest.is_file():
+            continue
+        try:
+            workspace = tomllib.loads(manifest.read_text(encoding="utf-8")).get("workspace")
+        except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
+            continue
+        if isinstance(workspace, dict):
+            if "django_orm_bridge" not in workspace.get("dependencies", {}):
+                return _UNKNOWN
+            return _requirement(workspace)
+    return _UNKNOWN
+
+
 def support(out: Path, needed: tuple[str, str] | None) -> tuple[list[str], list[str]]:
     """Whether the crate at `out` is locked to a release of the support crate older than the one
     the generated code needs (`needed`: the release, and what in the models needs it): the
@@ -102,7 +130,9 @@ def support(out: Path, needed: tuple[str, str] | None) -> tuple[list[str], list[
 
     Nothing for a new crate, for code that needs no more than the minor version, and for a crate
     whose own `Cargo.toml` takes the support crate by `path` or `git`, whatever a lock above it
-    holds (another member's entry is not this crate's). A lock may hold several releases (a
+    holds (another member's entry is not this crate's). A dependency inherited from the workspace
+    (`workspace = true`) is the workspace root's: its entry there is read as the crate's own would
+    be, and when the root or the entry is not found the files are written with the note. A lock may hold several releases (a
     workspace with members on different ones): the check cannot tell which entry this crate
     builds on, so it passes when any of them is sufficient, and stops only when none is and an
     older one is there. `generate --no-lock-check` skips all of this."""
@@ -111,15 +141,20 @@ def support(out: Path, needed: tuple[str, str] | None) -> tuple[list[str], list[
         return [], []
     version, why = needed
     try:
-        requirement = _requirement(tomllib.loads(manifest.read_text(encoding="utf-8")))
+        data = tomllib.loads(manifest.read_text(encoding="utf-8"))
     except (tomllib.TOMLDecodeError, UnicodeDecodeError):
         return [], []   # not ours to judge; Cargo will say
+    own = data.get("dependencies", {}).get("django_orm_bridge")
+    inherits = isinstance(own, dict) and own.get("workspace") is True
+    requirement = _inherited(out) if inherits else _requirement(data)
     if requirement is None:
         return [], []   # a `path` or `git` dependency: the owner's to keep current
-    lock = _lock_of(out)
+    lock = None if requirement is _UNKNOWN else _lock_of(out)
     if lock is None:
-        return [], [f"the generated code needs django_orm_bridge {version} or newer ({why}), and there is no "
-                    f"Cargo.lock to check: if the build fails with `no method named ...`, run "
+        missing = ("the workspace's requirement on it was not found" if requirement is _UNKNOWN
+                   else "there is no Cargo.lock")
+        return [], [f"the generated code needs django_orm_bridge {version} or newer ({why}), and {missing} "
+                    f"to check: if the build fails with `no method named ...`, run "
                     f"`cargo update -p django_orm_bridge`"]
     held = sorted(set(_locked(lock)), key=_version)
     if not held or any(_version(v) >= _version(version) for v in held):

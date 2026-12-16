@@ -3426,7 +3426,10 @@ no difference (every file is byte for byte what 0.5.0 wrote).
      update -p django_orm_bridge` where that Cargo.lock is, then generate again``, the lock named
      by its path. A crate that takes the support crate by `path` or `git` is not checked: keep
      it current yourself, or the build fails with `no method named auto_now found for struct
-     FieldMeta`. A lock holding several releases passes when any is sufficient (the check cannot
+     FieldMeta`. A dependency inherited from the workspace (`workspace = true`) is judged by
+     the workspace root's entry in `[workspace.dependencies]`: a registry requirement as the
+     crate's own, `path` or `git` not at all, and with the `note:` when the entry is not found.
+     A lock holding several releases passes when any is sufficient (the check cannot
      tell which one the crate builds on). With no `Cargo.lock`, the files are written and a
      `note:` says what they need. `generate --no-lock-check` skips the check, for a stop that is
      wrong for the crate ([commands.md](commands.md)).
@@ -3961,6 +3964,11 @@ What is judged, and what is not:
 - only a release the lock takes from a registry, and only for a crate whose own `Cargo.toml`
   asks a registry for the support crate: a crate that takes it by `path` or `git` is never
   judged, whatever a lock above it holds;
+- a dependency inherited from the workspace (`django_orm_bridge = { workspace = true }`, or
+  `django_orm_bridge.workspace = true`) is the workspace root's: the entry of
+  `[workspace.dependencies]` in the nearest `Cargo.toml` above with a `[workspace]` table is read
+  as the crate's own would be (a registry requirement is asked of the lock; `path` or `git` is not
+  judged). When that root or its entry is not found, the files are written with the `note:`;
 - a lock that holds several releases (a workspace whose members are on different ones): the
   check cannot tell which entry the generated crate builds on, so it passes when any of them is
   sufficient, and stops only when none is;

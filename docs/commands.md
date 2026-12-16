@@ -226,6 +226,11 @@ What is judged, and what is not:
 - only a release the lock takes from a registry, and only for a crate whose own `Cargo.toml`
   asks a registry for the support crate: a crate that takes it by `path` or `git` is never
   judged, whatever a lock above it holds;
+- a dependency inherited from the workspace (`django_orm_bridge = { workspace = true }`, or
+  `django_orm_bridge.workspace = true`) is the workspace root's: the entry of
+  `[workspace.dependencies]` in the nearest `Cargo.toml` above with a `[workspace]` table is read
+  as the crate's own would be (a registry requirement is asked of the lock; `path` or `git` is not
+  judged). When that root or its entry is not found, the files are written with the `note:`;
 - a lock that holds several releases (a workspace whose members are on different ones): the
   check cannot tell which entry the generated crate builds on, so it passes when any of them is
   sufficient, and stops only when none is;

@@ -1038,3 +1038,70 @@ def test_no_lock_check_is_the_way_past_a_wrong_stop(tmp_path, capsys):
     (tmp_path / "Cargo.lock").unlink()
     call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path), "--no-lock-check")
     assert "note:" not in capsys.readouterr().err
+
+
+# --- a dependency inherited from the workspace ---------------------------------------------------
+
+INHERITED = ("django_orm_bridge = { workspace = true }", "django_orm_bridge.workspace = true")
+
+
+def in_workspace(tmp_path, spelling, root_dependency):
+    """A generated crate that inherits the support crate from its workspace, whose root asks for
+    it as `root_dependency` (None: the root names no such dependency); the crate's directory."""
+    member = tmp_path / "workspace" / "models"
+    on_crates_io(member)
+    manifest = member / "Cargo.toml"
+    manifest.write_text(manifest.read_text().replace('django_orm_bridge = "0.5"', spelling))
+    assert tomllib.loads(manifest.read_text())["dependencies"]["django_orm_bridge"] == {"workspace": True}
+    entry = "" if root_dependency is None else f"\n[workspace.dependencies]\ndjango_orm_bridge = {root_dependency}\n"
+    (member.parent / "Cargo.toml").write_text(f'[workspace]\nmembers = ["models"]\nresolver = "3"\n{entry}')
+    return member
+
+
+@pytest.mark.parametrize("spelling", INHERITED)
+@pytest.mark.parametrize("root_dependency", ['"0.5"', '{ version = "0.5", features = ["remote"] }'])
+def test_a_dependency_inherited_from_the_workspace_is_judged_by_the_roots_requirement(
+        tmp_path, spelling, root_dependency):
+    """The requirement is the workspace root's: a registry one is asked of the lock, as the
+    crate's own would be. (Not `no method named auto_now` from rustc later.)"""
+    member = in_workspace(tmp_path, spelling, root_dependency)
+    (member.parent / "Cargo.lock").write_text(lock_file("0.5.0"))
+    path = stale(member)
+    before = files_of(member.parent)
+    with pytest.raises(CommandError, match=f"^{re.escape(old_lock(member.parent.resolve() / 'Cargo.lock'))}$"):
+        call_command("orm_bridge", "generate", "--target", "rust", "--out", str(member))
+    assert files_of(member.parent) == before and path.read_text().endswith("// stale\n")
+    # a sufficient lock: written
+    (member.parent / "Cargo.lock").write_text(lock_file("0.5.1"))
+    call_command("orm_bridge", "generate", "--target", "rust", "--out", str(member))
+    assert not path.read_text().endswith("// stale\n")
+
+
+@pytest.mark.parametrize("spelling", INHERITED)
+@pytest.mark.parametrize("root_dependency", ['{ path = "../bridge" }',
+                                             '{ git = "https://github.com/berecik/django_orm_bridge" }'])
+def test_a_path_or_git_entry_of_the_workspace_is_not_judged(tmp_path, spelling, root_dependency, capsys):
+    member = in_workspace(tmp_path, spelling, root_dependency)
+    (member.parent / "Cargo.lock").write_text(lock_file("0.5.0"))   # another member's entry
+    path = stale(member)
+    call_command("orm_bridge", "generate", "--target", "rust", "--out", str(member))
+    assert not path.read_text().endswith("// stale\n")
+    assert "note:" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("spelling", INHERITED)
+@pytest.mark.parametrize("root", ["no entry", "no root"])
+def test_an_inherited_dependency_that_cannot_be_found_writes_with_the_note(tmp_path, spelling, root, capsys):
+    member = in_workspace(tmp_path, spelling, None)
+    if root == "no root":
+        (member.parent / "Cargo.toml").unlink()
+    (member.parent / "Cargo.lock").write_text(lock_file("0.5.0"))
+    path = stale(member)
+    capsys.readouterr()
+    call_command("orm_bridge", "generate", "--target", "rust", "--out", str(member))
+    assert not path.read_text().endswith("// stale\n")
+    err = capsys.readouterr().err
+    assert err.count("note: ") == 1, err
+    assert ("note: the generated code needs django_orm_bridge 0.5.1 or newer (a model has an auto_now or "
+            "auto_now_add field), and the workspace's requirement on it was not found to check: if the build fails "
+            "with `no method named ...`, run `cargo update -p django_orm_bridge`") in err
