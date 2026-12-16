@@ -142,8 +142,10 @@ class Command(BaseCommand):
             if lines + refused:
                 raise CommandError("\n".join(lines + refused))
             return
-        if refused:
-            raise CommandError("\n".join(refused))
+        # and the support crate its Cargo.lock holds, when the code needs a newer patch release
+        locked, notes = chosen.support(out, rendered)
+        if refused + locked:
+            raise CommandError("\n".join(refused + locked))
         gone = [rel for rel in generate.orphans(rendered, out) if rel.startswith(generate.CUSTOM_DIR + "/")]
         foreign = generate.foreign(rendered, out)
         try:
@@ -157,6 +159,8 @@ class Command(BaseCommand):
             self.stdout.write(f"kept: {rel} (not a generated file)")
         for warning in chosen.after_write(out):
             self.stderr.write(f"warning: {warning}")
+        for note in notes:
+            self.stderr.write(f"note: {note}")
 
     def _parity(self, out, rows, database, **_):
         if not out and not rows:

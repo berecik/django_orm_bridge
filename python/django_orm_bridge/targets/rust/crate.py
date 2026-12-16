@@ -755,6 +755,10 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
     bridge, warnings = _bridge_crate(bridge_crate)
     _legacy_used.clear()
     rendered = _Files()
+    # `FieldMeta::auto_now` and `auto_now_add` are the support crate's since 0.5.1
+    support = None
+    if any(f.get("auto_now") or f.get("auto_now_add") for m in description["models"] for f in m["fields"]):
+        support = ("0.5.1", "a model has an auto_now or auto_now_add field")
     rendered.once["Cargo.toml"] = _render("Cargo.toml", {
         "header": "#" + HEADER_ONCE.removeprefix("//"),
         "name": json.dumps(crate_name),
@@ -798,4 +802,4 @@ def render(description: dict, crate_name: str, bridge_crate: str) -> Rendered:
     })
     warnings += [f"the template {legacy} overrides the target's own; move it to orm_bridge/rust/ "
                  "(the folder orm_bridge/seaorm/ is read until 0.4)" for legacy in dict.fromkeys(_legacy_used)]
-    return Rendered(always=dict(rendered.always), once=dict(rendered.once), warnings=warnings)
+    return Rendered(always=dict(rendered.always), once=dict(rendered.once), warnings=warnings, support=support)

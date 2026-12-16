@@ -8,6 +8,14 @@ without the feature gate, which only the plain build minds, so a write warns and
 The generated code uses the support crate of its own minor version (`SUPPORT_MINOR`): a
 `Cargo.toml` that asks crates.io for an older one stops the generation too, saying what to change.
 A `path` or `git` dependency is the owner's choice and is not judged.
+
+Within the minor version, generated code may use what a patch release of the support crate added
+(`Rendered.support`: 0.5.1's `FieldMeta::auto_now`, for models with an `auto_now` or
+`auto_now_add` field). A `Cargo.lock` that still holds an older release from a registry would
+fail the build with a compiler error, so generation stops before writing anything and gives the
+command (`support`). Only the lock is judged, and only a registry's release in it: a `path` or
+`git` dependency has no such entry and is the owner's to keep current. Without a lock file the
+files are written, and a note says what they need.
 """
 
 import re
@@ -59,6 +67,58 @@ def refusals(out: Path) -> list[str]:
         found.append(f'Cargo.toml depends on django_orm_bridge "{requirement}"; the code {SUPPORT_MINOR} generates '
                      f'needs "{SUPPORT_MINOR}": change it in Cargo.toml (see docs/upgrading.md, Upgrading from 0.4)')
     return found
+
+
+def _version(text: str) -> tuple[int, ...]:
+    """A release as numbers, `0.5.1` -> (0, 5, 1); a pre-release or build suffix is dropped."""
+    return tuple(int(part) for part in re.findall(r"\d+", re.split(r"[-+]", text, maxsplit=1)[0])[:3])
+
+
+def _lock_of(out: Path) -> Path | None:
+    """The `Cargo.lock` Cargo uses for the crate at `out`: its own, or the nearest above it (a
+    workspace's)."""
+    start = Path(out).resolve()
+    return next((d / "Cargo.lock" for d in (start, *start.parents) if (d / "Cargo.lock").is_file()), None)
+
+
+def _locked(lock: Path) -> list[str]:
+    """The releases of the support crate a lock file takes from a registry (none for a `path` or
+    `git` dependency, whose entry has no registry source)."""
+    try:
+        packages = tomllib.loads(lock.read_text(encoding="utf-8")).get("package", [])
+    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
+        return []   # not ours to judge; Cargo will say
+    return [str(p.get("version", "")) for p in packages if isinstance(p, dict)
+            and p.get("name") == "django_orm_bridge" and str(p.get("source", "")).startswith(("registry+", "sparse+"))]
+
+
+def support(out: Path, needed: tuple[str, str] | None) -> tuple[list[str], list[str]]:
+    """Whether the crate at `out` is locked to a release of the support crate older than the one
+    the generated code needs (`needed`: the release, and what in the models needs it): the
+    refusals, which stop the generation before anything is written, and the notes for a crate
+    with no lock file. Nothing for a new crate, a `path` or `git` dependency, or code that needs
+    no more than the minor version."""
+    manifest = Path(out) / "Cargo.toml"
+    if needed is None or not manifest.is_file():
+        return [], []
+    version, why = needed
+    try:
+        requirement = _requirement(tomllib.loads(manifest.read_text(encoding="utf-8")))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+        return [], []   # not ours to judge; Cargo will say
+    lock = _lock_of(out)
+    if lock is None:
+        if requirement is None:
+            return [], []
+        return [], [f"the generated code needs django_orm_bridge {version} or newer ({why}), and there is no "
+                    f"Cargo.lock to check: if the build fails with `no method named ...`, run "
+                    f"`cargo update -p django_orm_bridge`"]
+    older = sorted((v for v in _locked(lock) if _version(v) < _version(version)), key=_version)
+    if not older:
+        return [], []
+    return [f"{lock.name} holds django_orm_bridge {older[0]}; the generated code needs {version} ({why}): run "
+            f"`cargo update -p django_orm_bridge` where that Cargo.lock is, then generate again "
+            f"(see docs/upgrading.md, From 0.5.0 to 0.5.1)"], []
 
 
 def names_seaorm_ungated(text: str) -> bool:

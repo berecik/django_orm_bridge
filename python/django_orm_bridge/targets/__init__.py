@@ -36,6 +36,12 @@ class Target:
         is written): what its owner has to change in a created-once file."""
         return []
 
+    def support(self, out, rendered) -> tuple[list[str], list[str]]:
+        """The support crate the crate at `out` is locked to, against what `rendered` needs
+        (`Rendered.support`): why the files cannot be written (checked before anything is), and
+        notes to print once they are."""
+        return [], []
+
     def after_write(self, out) -> list[str]:
         """Warnings about the crate at `out` once it is written: what its owner's files still need."""
         return []
