@@ -22,7 +22,8 @@ overview is the [README](../README.md); a complete, tested program is
 | [generated-tests.md](generated-tests.md) | The crate's `serde`, `smoke` and `parity` tests and the files they read |
 | [differences-from-django.md](differences-from-django.md) | Where Rust differs from Django or refuses what Django accepts |
 | [cookbook.md](cookbook.md) | Recipes: add a member, query from Rust, choose a store, fix a failing check, upgrade |
-| [upgrading.md](upgrading.md) | Upgrading from 0.4, 0.3, 0.2 and 0.1, step by step |
+| [upgrading.md](upgrading.md) | Upgrading from 0.5.0, 0.4, 0.3, 0.2 and 0.1, step by step |
+| [roadmap.md](roadmap.md) | What is known to be missing and where it is planned: the data API's requests for 0.6 |
 | [commands.md](commands.md) | Every `orm_bridge` action and option (`export`, `generate`, `parity`, `explain`, `--format json`), with output |
 | [for-agents.md](for-agents.md) | For coding agents: the rules, the checks before done, how to read a refusal |
 | [developing.md](developing.md) | Working on the tool: layout, tests, the example, `llms-full.txt`, adding a target, releasing |

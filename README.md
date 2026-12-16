@@ -189,7 +189,10 @@ a `RemoteStore` connected to a service that serves the same models
 - **Three stores** under one contract, tested against Django's own answers:
   [docs/stores.md](docs/stores.md).
 - **The data API** (feature `remote`): a front's `RemoteStore`, the service's `serve`, a `Policy`
-  that allows nothing by default, protocol 1 over a WebSocket: [docs/remote.md](docs/remote.md);
+  that allows nothing by default, protocol 1 over a WebSocket (on Tokio, and in the browser with
+  the caller's token as a subprotocol; the close code of a session the service ended reaches the
+  front, `RemoteStore::closed_with`): [docs/remote.md](docs/remote.md), its known gaps in
+  [docs/roadmap.md](docs/roadmap.md);
   the three layers of an application and what is written once in each:
   [docs/layers.md](docs/layers.md).
 - **Django's write-time behaviour** (defaults, `auto_now`, `on_delete`) with SeaORM:

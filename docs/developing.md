@@ -39,6 +39,7 @@ cd rust && cargo check --target wasm32-unknown-unknown --features remote
 cd rust && cargo clippy --target wasm32-unknown-unknown --features remote-web --example browser -- -D warnings
 cd rust && cargo fmt --check && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 cd rust && cargo +1.94 test --no-default-features     # the floor (rustup toolchain install 1.94)
+cd rust/tests/web && npm install && DATABASE_URL=... node run.mjs   # remote-web in a real browser (below)
 ```
 
 The data API's tests are `rust/tests/remote_*.rs`: the protocol, the client, the dispatcher, the
@@ -48,7 +49,24 @@ database too), a WebSocket on localhost (`remote-tokio`), the axum adapter of
 example of the policy (`remote_family.rs`), and `remote_docs.rs`, which reads `docs/remote.md` and
 checks every message on it against the protocol. `rust/examples/browser.rs` is the page's browser
 front; it builds only for wasm32. The dev-dependencies are native-only, so nothing of Tokio's
-`net` reaches a wasm32 build.
+`net` reaches a wasm32 build. The fixes of 0.5.1 each have a file: `remote_null.rs` (a `null` for
+a NOT NULL field), `remote_auto_fields.rs` (a stale row's `auto_now` fields), `remote_websocket.rs`
+(close frames and codes, subprotocols, on localhost; a 0.5.0 peer played by the WebSocket library
+read as 0.5.0's transport read it) and `remote_stack.rs` (640 calls in one async function on a
+2 MiB stack).
+
+**The browser proof** (`rust/tests/web/`, run by hand: the CI images have no browser). `run.mjs`
+builds `front/` (a crate of its own: the example's generated models on a `RemoteStore` over
+`remote::web`) for wasm32, binds it with the `wasm-bindgen` command of the release the front is
+locked to (installed on the first run into `rust/tests/web/.tools/`, nowhere else), starts the
+example's data API server on a free port and a page on another, and drives a headless browser
+through `playwright-core` (Google Chrome as installed, no browser is downloaded;
+`BROWSER_CHANNEL` or `BROWSER_PATH` for another Chromium). The page opens the WebSocket with
+subprotocols, runs a query, an insert and two refusals, sends a request over the limit and reads
+the close code 1009, is refused with a wrong token, and opens a store on a socket it made
+itself; the script compares the lines with what it expects and exits 1 otherwise. It needs the
+example's database ([its README](../examples/library/README.md): `createdb`, `migrate`,
+`loaddata library`) in `DATABASE_URL`.
 
 The test project (`python/tests/example/`) reads its database from `BRIDGE_DB_HOST`,
 `BRIDGE_DB_PORT`, `BRIDGE_DB_NAME`, `BRIDGE_DB_USER` and `BRIDGE_DB_PASSWORD`; the support crate's
@@ -111,7 +129,7 @@ Before tagging: set the version in `python/pyproject.toml`, `rust/Cargo.toml`,
 `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` and the skill's frontmatter; in
 `CHANGELOG.md`, date the release's heading and point its compare link at the new tag
 (`compare/vA.B.C...vX.Y.Z`); run `uv lock` in `python/` and `cargo update -p django_orm_bridge` in
-`rust/` and `examples/library/app/`.
+`rust/`, `examples/library/app/` and `rust/tests/web/front/`.
 
 Tag `vX.Y.Z` on `main`. The tag's pipeline runs every test job, then `build_package` and
 `publish_pypi`:
