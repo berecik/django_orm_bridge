@@ -3423,10 +3423,13 @@ no difference (every file is byte for byte what 0.5.0 wrote).
      of the crate (its own, or the nearest above it) and, when it still holds 0.5.0 from a
      registry, stops before writing anything: ``Cargo.lock holds django_orm_bridge 0.5.0; the
      generated code needs 0.5.1 (a model has an auto_now or auto_now_add field): run `cargo
-     update -p django_orm_bridge` where that Cargo.lock is, then generate again``. A `path` or
-     `git` dependency is not checked: keep it current yourself, or the build fails with `no
-     method named auto_now found for struct FieldMeta`. With no `Cargo.lock`, the files are
-     written and a `note:` says what they need.
+     update -p django_orm_bridge` where that Cargo.lock is, then generate again``, the lock named
+     by its path. A crate that takes the support crate by `path` or `git` is not checked: keep
+     it current yourself, or the build fails with `no method named auto_now found for struct
+     FieldMeta`. A lock holding several releases passes when any is sufficient (the check cannot
+     tell which one the crate builds on). With no `Cargo.lock`, the files are written and a
+     `note:` says what they need. `generate --no-lock-check` skips the check, for a stop that is
+     wrong for the crate ([commands.md](commands.md)).
 3. **A client that is not this crate's** and sends `null` for a field that is not nullable (in
    `changes`, `new` or a `row`) is now refused, `bad_json`, before anything else is looked at (an
    `update` of a missing row with such a `null` answers `bad_json`, no longer `does_not_exist`);
@@ -3720,6 +3723,10 @@ methods are `strip`, `lower`, `upper`, `startswith` and `endswith`.
   (`remote::tokio::CLOSE_WAIT`) while the peer keeps sending or does not answer the close frame;
   0.5.0 dropped it at once, with a reset. Bounded, with no memory held, and no longer than an idle
   connection lives; a limit of connections (above) is what bounds a flood of them.
+- Two of the end-to-end tests can deadlock on each other (`python/tests/e2e/remote_serve.rs`: the
+  policy test keeps one transaction, and its row locks, across its requests, beside a case that
+  locks every product in key order). The library answers `conflict`, as it should, and the proof
+  then fails: the two tests should be made independent.
 - The browser proof (`rust/tests/web/`) is run by hand: the CI images have no browser.
 
 ====================================================================================================
@@ -3874,7 +3881,7 @@ $ python manage.py orm_bridge interface | head -4
 
 ```
 orm_bridge generate --target TARGET --out OUT [--crate-name CRATE_NAME] [--bridge-crate BRIDGE_CRATE]
-                    [--check] [--format {text,json}] [--database DATABASE]
+                    [--no-lock-check] [--check] [--format {text,json}] [--database DATABASE]
 ```
 
 Writes the crate of a target (today one target, `rust`: [generated-crate.md](generated-crate.md))
@@ -3941,17 +3948,26 @@ What each kind means and what to do: [cookbook.md](cookbook.md#fix-a-failing-gen
 
 `generate` also stops before writing anything when the code it would write needs a newer patch
 release of the support crate than the crate's `Cargo.lock` holds (the lock beside the crate, or
-the nearest above it; only a release from a registry is judged, never a `path` or `git`
-dependency). In 0.5.1 that is a model with an `auto_now` or `auto_now_add` field on a lock at
-0.5.0:
+the nearest above it, a workspace's). In 0.5.1 that is a model with an `auto_now` or
+`auto_now_add` field on a lock at 0.5.0; the message names the lock file it judged:
 
 ```sh
 $ python manage.py orm_bridge generate --target rust --out models_rs
-CommandError: Cargo.lock holds django_orm_bridge 0.5.0; the generated code needs 0.5.1 (a model has an auto_now or auto_now_add field): run `cargo update -p django_orm_bridge` where that Cargo.lock is, then generate again (see docs/upgrading.md, From 0.5.0 to 0.5.1)
+CommandError: /work/shop/models_rs/Cargo.lock holds django_orm_bridge 0.5.0; the generated code needs 0.5.1 (a model has an auto_now or auto_now_add field): run `cargo update -p django_orm_bridge` where that Cargo.lock is, then generate again; if this crate does not build on that entry, pass --no-lock-check (see docs/upgrading.md, From 0.5.0 to 0.5.1)
 ```
 
-With no `Cargo.lock` the files are written and a `note:` on stderr says what they need.
-`--check` writes nothing and is not stopped: it lists the files as they differ.
+What is judged, and what is not:
+
+- only a release the lock takes from a registry, and only for a crate whose own `Cargo.toml`
+  asks a registry for the support crate: a crate that takes it by `path` or `git` is never
+  judged, whatever a lock above it holds;
+- a lock that holds several releases (a workspace whose members are on different ones): the
+  check cannot tell which entry the generated crate builds on, so it passes when any of them is
+  sufficient, and stops only when none is;
+- with no `Cargo.lock` the files are written and a `note:` on stderr says what they need;
+- `--check` writes nothing and is not stopped: it lists the files as they differ;
+- `--no-lock-check` skips the check, for a stop that is wrong for the crate (a lock above it
+  that it does not build on).
 
 A file the generator would rewrite that exists without the generated header is never overwritten:
 `generate` stops before writing anything with `<file> exists and is not a generated file; move it

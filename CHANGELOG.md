@@ -56,8 +56,10 @@ workarounds in [docs/remote.md](docs/remote.md#known-limits).
   before writing anything** when the crate's `Cargo.lock` (its own, or the nearest above it)
   still holds an older release from a registry, with the command: ``Cargo.lock holds
   django_orm_bridge 0.5.0; the generated code needs 0.5.1 (...): run `cargo update -p
-  django_orm_bridge` ...``. A `path` or `git` dependency is not checked; with no `Cargo.lock` the
-  files are written and a `note:` says what they need. For these projects `generate --check`
+  django_orm_bridge` ...``, naming the lock by its path. A crate that takes the support crate by
+  `path` or `git` is not checked; a lock holding several releases passes when any is sufficient;
+  with no `Cargo.lock` the files are written and a `note:` says what they need;
+  `generate --no-lock-check` skips the check. For these projects `generate --check`
   reports the crate 0.5.0 generated as stale until it is generated again; a project without such
   a field gets byte for byte what 0.5.0 wrote
   ([docs/upgrading.md](docs/upgrading.md#from-050-to-051)).

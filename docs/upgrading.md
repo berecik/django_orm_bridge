@@ -28,10 +28,13 @@ no difference (every file is byte for byte what 0.5.0 wrote).
      of the crate (its own, or the nearest above it) and, when it still holds 0.5.0 from a
      registry, stops before writing anything: ``Cargo.lock holds django_orm_bridge 0.5.0; the
      generated code needs 0.5.1 (a model has an auto_now or auto_now_add field): run `cargo
-     update -p django_orm_bridge` where that Cargo.lock is, then generate again``. A `path` or
-     `git` dependency is not checked: keep it current yourself, or the build fails with `no
-     method named auto_now found for struct FieldMeta`. With no `Cargo.lock`, the files are
-     written and a `note:` says what they need.
+     update -p django_orm_bridge` where that Cargo.lock is, then generate again``, the lock named
+     by its path. A crate that takes the support crate by `path` or `git` is not checked: keep
+     it current yourself, or the build fails with `no method named auto_now found for struct
+     FieldMeta`. A lock holding several releases passes when any is sufficient (the check cannot
+     tell which one the crate builds on). With no `Cargo.lock`, the files are written and a
+     `note:` says what they need. `generate --no-lock-check` skips the check, for a stop that is
+     wrong for the crate ([commands.md](commands.md)).
 3. **A client that is not this crate's** and sends `null` for a field that is not nullable (in
    `changes`, `new` or a `row`) is now refused, `bad_json`, before anything else is looked at (an
    `update` of a missing row with such a `null` answers `bad_json`, no longer `does_not_exist`);

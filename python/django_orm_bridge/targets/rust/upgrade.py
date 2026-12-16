@@ -13,9 +13,11 @@ Within the minor version, generated code may use what a patch release of the sup
 (`Rendered.support`: 0.5.1's `FieldMeta::auto_now`, for models with an `auto_now` or
 `auto_now_add` field). A `Cargo.lock` that still holds an older release from a registry would
 fail the build with a compiler error, so generation stops before writing anything and gives the
-command (`support`). Only the lock is judged, and only a registry's release in it: a `path` or
-`git` dependency has no such entry and is the owner's to keep current. Without a lock file the
-files are written, and a note says what they need.
+command (`support`), naming the lock file by its path. Only a registry's release in the lock is
+judged, and only for a crate whose `Cargo.toml` asks a registry: a `path` or `git` dependency is
+the owner's to keep current. A lock that holds several releases passes when any is sufficient.
+Without a lock file the files are written, and a note says what they need. `--no-lock-check` is
+the way past a stop that is wrong for the crate.
 """
 
 import re
@@ -96,8 +98,14 @@ def support(out: Path, needed: tuple[str, str] | None) -> tuple[list[str], list[
     """Whether the crate at `out` is locked to a release of the support crate older than the one
     the generated code needs (`needed`: the release, and what in the models needs it): the
     refusals, which stop the generation before anything is written, and the notes for a crate
-    with no lock file. Nothing for a new crate, a `path` or `git` dependency, or code that needs
-    no more than the minor version."""
+    with no lock file.
+
+    Nothing for a new crate, for code that needs no more than the minor version, and for a crate
+    whose own `Cargo.toml` takes the support crate by `path` or `git`, whatever a lock above it
+    holds (another member's entry is not this crate's). A lock may hold several releases (a
+    workspace with members on different ones): the check cannot tell which entry this crate
+    builds on, so it passes when any of them is sufficient, and stops only when none is and an
+    older one is there. `generate --no-lock-check` skips all of this."""
     manifest = Path(out) / "Cargo.toml"
     if needed is None or not manifest.is_file():
         return [], []
@@ -106,19 +114,19 @@ def support(out: Path, needed: tuple[str, str] | None) -> tuple[list[str], list[
         requirement = _requirement(tomllib.loads(manifest.read_text(encoding="utf-8")))
     except (tomllib.TOMLDecodeError, UnicodeDecodeError):
         return [], []   # not ours to judge; Cargo will say
+    if requirement is None:
+        return [], []   # a `path` or `git` dependency: the owner's to keep current
     lock = _lock_of(out)
     if lock is None:
-        if requirement is None:
-            return [], []
         return [], [f"the generated code needs django_orm_bridge {version} or newer ({why}), and there is no "
                     f"Cargo.lock to check: if the build fails with `no method named ...`, run "
                     f"`cargo update -p django_orm_bridge`"]
-    older = sorted((v for v in _locked(lock) if _version(v) < _version(version)), key=_version)
-    if not older:
+    held = sorted(set(_locked(lock)), key=_version)
+    if not held or any(_version(v) >= _version(version) for v in held):
         return [], []
-    return [f"{lock.name} holds django_orm_bridge {older[0]}; the generated code needs {version} ({why}): run "
-            f"`cargo update -p django_orm_bridge` where that Cargo.lock is, then generate again "
-            f"(see docs/upgrading.md, From 0.5.0 to 0.5.1)"], []
+    return [f"{lock} holds django_orm_bridge {', '.join(held)}; the generated code needs {version} ({why}): run "
+            f"`cargo update -p django_orm_bridge` where that Cargo.lock is, then generate again; if this crate "
+            f"does not build on that entry, pass --no-lock-check (see docs/upgrading.md, From 0.5.0 to 0.5.1)"], []
 
 
 def names_seaorm_ungated(text: str) -> bool:

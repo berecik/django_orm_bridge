@@ -877,9 +877,18 @@ def lock_file(version, source='source = "registry+https://github.com/rust-lang/c
             f'[[package]]\nname = "django_orm_bridge"\nversion = "{version}"\n{source}')
 
 
-OLD_LOCK = ("Cargo.lock holds django_orm_bridge 0.5.0; the generated code needs 0.5.1 (a model has an auto_now or "
+def old_lock(lock, held="0.5.0"):
+    """The stop: it names the lock file it judged, by its path, and the way past a wrong stop."""
+    return (f"{lock} holds django_orm_bridge {held}; the generated code needs 0.5.1 (a model has an auto_now or "
             "auto_now_add field): run `cargo update -p django_orm_bridge` where that Cargo.lock is, then generate "
-            "again (see docs/upgrading.md, From 0.5.0 to 0.5.1)")
+            "again; if this crate does not build on that entry, pass --no-lock-check "
+            "(see docs/upgrading.md, From 0.5.0 to 0.5.1)")
+
+
+def two_releases(first, second):
+    """A lock holding two releases of the support crate from crates.io, as a workspace's may."""
+    return lock_file(first) + ('\n[[package]]\nname = "django_orm_bridge"\n'
+                               f'version = "{second}"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n')
 
 
 def on_crates_io(crate):
@@ -917,7 +926,7 @@ def test_an_old_lock_stops_before_writing_when_a_model_has_an_auto_field(tmp_pat
     (tmp_path / "Cargo.lock").write_text(lock_file("0.5.0"))
     path = stale(tmp_path)
     before = files_of(tmp_path)
-    with pytest.raises(CommandError, match=f"^{re.escape(OLD_LOCK)}$"):
+    with pytest.raises(CommandError, match=f"^{re.escape(old_lock(tmp_path.resolve() / 'Cargo.lock'))}$"):
         call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path))
     assert files_of(tmp_path) == before and path.read_text().endswith("// stale\n")
     # a workspace's lock, above the crate, is the one Cargo uses
@@ -925,7 +934,7 @@ def test_an_old_lock_stops_before_writing_when_a_model_has_an_auto_field(tmp_pat
     shutil.copytree(tmp_path, member, ignore=shutil.ignore_patterns("workspace", "Cargo.lock"))
     (member.parent / "Cargo.lock").write_text(lock_file("0.5.0"))
     in_member = files_of(member)
-    with pytest.raises(CommandError, match=f"^{re.escape(OLD_LOCK)}$"):
+    with pytest.raises(CommandError, match=f"^{re.escape(old_lock(member.parent.resolve() / 'Cargo.lock'))}$"):
         call_command("orm_bridge", "generate", "--target", "rust", "--out", str(member))
     assert files_of(member) == in_member
     shutil.rmtree(member.parent)
@@ -981,4 +990,51 @@ def test_without_a_lock_file_the_files_are_written_and_a_note_says_what_they_nee
     manifest.write_text(manifest.read_text().replace('django_orm_bridge = "0.5"',
                                                      'django_orm_bridge = { path = "../bridge" }'))
     call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path))
+    assert "note:" not in capsys.readouterr().err
+
+
+def test_a_lock_with_several_releases_passes_when_one_is_sufficient(tmp_path, capsys):
+    """A workspace's lock may hold the support crate twice (another member on 0.4): the check
+    cannot tell which entry this crate uses, and passes if any is sufficient."""
+    on_crates_io(tmp_path)
+    for lock in (two_releases("0.4.0", "0.5.1"), two_releases("0.5.2", "0.5.0"), two_releases("0.5.0", "0.6.0")):
+        (tmp_path / "Cargo.lock").write_text(lock)
+        path = stale(tmp_path)
+        call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path))
+        assert not path.read_text().endswith("// stale\n")
+    assert "note:" not in capsys.readouterr().err
+    # none sufficient: stopped, naming every release held
+    (tmp_path / "Cargo.lock").write_text(two_releases("0.5.0", "0.4.0"))
+    stale(tmp_path)
+    before = files_of(tmp_path)
+    stop = old_lock(tmp_path.resolve() / "Cargo.lock", held="0.4.0, 0.5.0")
+    with pytest.raises(CommandError, match=f"^{re.escape(stop)}$"):
+        call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path))
+    assert files_of(tmp_path) == before
+
+
+@pytest.mark.parametrize("dependency", ['{ path = "../../bridge" }',
+                                        '{ git = "https://github.com/berecik/django_orm_bridge" }'])
+def test_a_path_or_git_dependency_is_never_judged_whatever_a_lock_above_holds(tmp_path, dependency, capsys):
+    member = tmp_path / "workspace" / "models"
+    on_crates_io(member)
+    manifest = member / "Cargo.toml"
+    manifest.write_text(manifest.read_text().replace('django_orm_bridge = "0.5"', f"django_orm_bridge = {dependency}"))
+    # another member of the workspace is on crates.io's 0.5.0
+    (member.parent / "Cargo.lock").write_text(lock_file("0.5.0"))
+    path = stale(member)
+    call_command("orm_bridge", "generate", "--target", "rust", "--out", str(member))
+    assert not path.read_text().endswith("// stale\n")
+    assert "note:" not in capsys.readouterr().err
+
+
+def test_no_lock_check_is_the_way_past_a_wrong_stop(tmp_path, capsys):
+    on_crates_io(tmp_path)
+    (tmp_path / "Cargo.lock").write_text(lock_file("0.5.0"))
+    path = stale(tmp_path)
+    call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path), "--no-lock-check")
+    assert not path.read_text().endswith("// stale\n") and ".auto_now()" in path.read_text()
+    # and without a lock file it says nothing either
+    (tmp_path / "Cargo.lock").unlink()
+    call_command("orm_bridge", "generate", "--target", "rust", "--out", str(tmp_path), "--no-lock-check")
     assert "note:" not in capsys.readouterr().err
