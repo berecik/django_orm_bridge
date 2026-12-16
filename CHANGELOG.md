@@ -12,6 +12,10 @@ break; every break is listed here and has a section in [docs/upgrading.md](docs/
   README ("Example application"), the docs index, `layers.md`, `remote.md` and `quickstart.md`,
   and for agents in `AGENTS.md`, `docs/for-agents.md`, the skill, `llms.txt` and `context7.json`.
 
+### Fixed
+- The end-to-end policy test (`python/tests/e2e/remote_serve.rs`) works on rows it makes itself
+  and never commits, so it can no longer deadlock with the proof running beside it.
+
 ## [0.5.1] - 2026-12-16
 
 Fixes from the first application on the data API. Protocol 1, the same schema hashes, and a crate
