@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::protocol::{Answer, Closing, Hello, Op, PROTOCOL, Request, Response, Welcome};
-use super::transport::Transport;
+use super::transport::{Transport, TransportError};
 use crate::model::BridgeModel;
 use crate::query::{Query, RawQuery, Value};
 use crate::secret::with_secrets;
@@ -117,6 +117,8 @@ struct State {
     welcomed: bool,
     /// Why the connection closed; every later call fails with it.
     closed: Option<StoreError>,
+    /// The close frame the peer ended the connection with, if the transport saw one.
+    closed_with: Option<TransportError>,
     handles: usize,
 }
 
@@ -247,6 +249,27 @@ impl RemoteStore {
     /// How long a call waits for its answer.
     pub fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    /// The close frame the server ended the connection with, as an error that carries its code
+    /// and reason ([`TransportError::close_code`], [`TransportError::close_reason`]): a session
+    /// the service ended with a code of its own (4401, say) is told from a network loss.
+    ///
+    /// `None` while the connection is open, and when it ended without a close frame (the network
+    /// failed, the peer vanished) or on a transport that does not report one
+    /// ([`Transport::closed_with`]: `remote::tokio` and `remote::web` do). The calls fail with
+    /// [`StoreError::Unavailable`] either way, with the same texts as before; ask here why.
+    ///
+    /// ```ignore
+    /// if let Err(StoreError::Unavailable(_)) = store.count(Query::<Book>::all()).await {
+    ///     match store.closed_with().and_then(|closed| closed.close_code()) {
+    ///         Some(4401) => sign_in_again(),
+    ///         _ => reconnect_later(),
+    ///     }
+    /// }
+    /// ```
+    pub fn closed_with(&self) -> Option<TransportError> {
+        self.shared.lock().closed_with.clone()
     }
 
     /// How many calls wait for an answer now.
@@ -414,7 +437,7 @@ impl Drop for CloseOnDrop {
 }
 
 enum Event {
-    Message(Result<Option<String>, super::transport::TransportError>),
+    Message(Result<Option<String>, TransportError>),
     Send,
     Done,
 }
@@ -477,9 +500,15 @@ async fn drive<T: Transport>(
             Event::Send => continue,
             Event::Message(Ok(Some(text))) => text,
             Event::Message(Ok(None)) => {
+                // with what, if the transport saw a close frame
+                shared.lock().closed_with = transport.closed_with();
                 return Err(unavailable("the server closed the connection"));
             }
             Event::Message(Err(e)) => {
+                // a transport of the application's may give the close frame as its error
+                if e.close_code().is_some() {
+                    shared.lock().closed_with = Some(e.clone());
+                }
                 return Err(unavailable(format!("the connection failed: {e}")));
             }
         };

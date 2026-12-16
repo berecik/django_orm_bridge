@@ -33,8 +33,9 @@ pub struct Limits {
     /// The requests already started run to their end meanwhile.
     pub in_flight: usize,
     /// The largest message, in bytes (default 1 MiB). A larger one closes the connection with the
-    /// reason ([`Closing`]): a well-behaved client never sends one. A WebSocket transport should
-    /// refuse it before reading it whole (see `remote::tokio`).
+    /// reason ([`Closing`], then the transport's close frame with the code 1009,
+    /// [`Transport::close_with`]): a well-behaved client never sends one. A WebSocket transport
+    /// should refuse it before reading it whole (see `remote::tokio`).
     pub message_bytes: usize,
     /// How long an answer may wait for the peer to take it (default 30 s): a peer that stops
     /// reading loses the connection, and its requests still running are cancelled and rolled
@@ -265,6 +266,7 @@ where
             limit: limits.message_bytes,
         };
         closing(&mut transport, error.to_string(), limits, &mut Vec::new()).await;
+        too_large(&mut transport, &error, limits, &mut Vec::new()).await;
         return Err(error);
     }
     let Ok(hello) = serde_json::from_str::<Hello>(&text) else {
@@ -388,6 +390,7 @@ where
                 limit: limits.message_bytes,
             };
             closing(&mut transport, error.to_string(), limits, &mut running).await;
+            too_large(&mut transport, &error, limits, &mut running).await;
             break Err(error);
         }
         match serde_json::from_str::<Request>(&text) {
@@ -462,6 +465,30 @@ async fn closing<T: Transport>(
     poll_fn(|cx| {
         drive(running, &mut ignored, cx);
         if send.as_mut().poll(cx).is_ready() || timer.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// After the closing message for a message over the limit: the transport's close frame with the
+/// code 1009 and the same reason ([`Transport::close_with`]), within the send timeout while the
+/// requests in flight keep running. The connection then ends by the closing handshake where the
+/// transport has one, not by a reset.
+async fn too_large<T: Transport>(
+    transport: &mut T,
+    error: &ServeError,
+    limits: Limits,
+    running: &mut Vec<BoxFuture<'_, String>>,
+) {
+    let reason = error.to_string();
+    let mut ignored = VecDeque::new();
+    let mut close = pin!(transport.close_with(1009, &reason));
+    let mut timer = pin!(Timer::new(limits.send_timeout));
+    poll_fn(|cx| {
+        drive(running, &mut ignored, cx);
+        if close.as_mut().poll(cx).is_ready() || timer.as_mut().poll(cx).is_ready() {
             return Poll::Ready(());
         }
         Poll::Pending

@@ -8,11 +8,14 @@ use std::task::{Poll, Waker};
 
 use crate::store::MaybeSend;
 
-/// Why a transport could not send or receive.
+/// Why a transport could not send or receive; or, made by [`TransportError::closed`], the close
+/// frame a peer ended the connection with (its code and reason: [`Transport::closed_with`],
+/// `RemoteStore::closed_with`).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct TransportError {
     message: String,
+    close: Option<(u16, String)>,
 }
 
 impl TransportError {
@@ -20,12 +23,40 @@ impl TransportError {
     pub fn new(message: impl Into<String>) -> TransportError {
         TransportError {
             message: message.into(),
+            close: None,
+        }
+    }
+
+    /// The peer closed the connection with a close frame of this code (a WebSocket's: 1000 a
+    /// normal end, 1009 a message too large, 4000 to 4999 the application's own) and reason (may
+    /// be empty). Its message is `closed with code <code>: <reason>`.
+    pub fn closed(code: u16, reason: impl Into<String>) -> TransportError {
+        let reason = reason.into();
+        let message = if reason.is_empty() {
+            format!("closed with code {code}")
+        } else {
+            format!("closed with code {code}: {reason}")
+        };
+        TransportError {
+            message,
+            close: Some((code, reason)),
         }
     }
 
     /// The message.
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// The code of the close frame, when the error is one ([`TransportError::closed`]); `None`
+    /// for any other failure (a network loss, a refused upgrade).
+    pub fn close_code(&self) -> Option<u16> {
+        self.close.as_ref().map(|(code, _)| *code)
+    }
+
+    /// The reason of the close frame (empty when the peer gave none), when the error is one.
+    pub fn close_reason(&self) -> Option<&str> {
+        self.close.as_ref().map(|(_, reason)| reason.as_str())
     }
 }
 
@@ -50,6 +81,32 @@ pub trait Transport: MaybeSend {
     fn close(&mut self) -> impl Future<Output = ()> + MaybeSend {
         async {}
     }
+
+    /// [`Transport::close`] saying why: a WebSocket's close frame with this code and reason (at
+    /// most 123 bytes of it reach the peer). `serve` calls it after refusing a message over the
+    /// limit (1009). The default is `close`: a transport without codes loses nothing but them.
+    fn close_with(&mut self, code: u16, reason: &str) -> impl Future<Output = ()> + MaybeSend {
+        let _ = (code, reason);
+        self.close()
+    }
+
+    /// The close frame the peer ended the connection with, as an error that carries its code and
+    /// reason ([`TransportError::close_code`]): asked after `recv` gave `None`. `None` (the
+    /// default) when the connection is open, ended without a close frame (a network loss), or
+    /// the transport does not know.
+    fn closed_with(&self) -> Option<TransportError> {
+        None
+    }
+}
+
+/// A close frame's reason is at most 123 bytes: `reason` cut there, at a character.
+#[cfg(any(feature = "remote-tokio", feature = "remote-web"))]
+pub(crate) fn close_reason(reason: &str) -> &str {
+    let mut end = reason.len().min(123);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    &reason[..end]
 }
 
 /// Two [`Transport`]s joined in this process: what one sends the other receives, in order. For
