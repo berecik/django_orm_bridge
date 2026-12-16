@@ -608,3 +608,38 @@ fn keys_cross_exactly_through_a_request() {
         );
     }
 }
+
+/// 0.5.1 (K): the id of a frame, as `serve` reads it, for an application that must answer a frame
+/// itself (a rate limit in front of `serve`): a request's, and that of a frame which is no request
+/// but still names one (which `serve` answers with an error under that id).
+#[test]
+fn the_id_of_a_frame_as_serve_reads_it() {
+    use django_orm_bridge::remote::protocol::request_id;
+
+    let request = r#"{"id":7,"op":"get","model":"shop.Product","pk":1}"#;
+    assert_eq!(request_id(request), Some(7));
+    assert_eq!(
+        serde_json::from_str::<Request>(request).unwrap().id,
+        request_id(request).unwrap()
+    );
+    // not a request of protocol 1, but it names its id: `serve` answers it under that id
+    assert_eq!(request_id(r#"{"id":8,"op":"nope"}"#), Some(8));
+    assert_eq!(
+        request_id(r#"{"op":"get","id":18446744073709551615}"#),
+        Some(u64::MAX)
+    );
+    // no id `serve` can answer: it closes the connection
+    for frame in [
+        r#"{"op":"get","model":"shop.Product","pk":1}"#,
+        r#"{"id":"7","op":"get"}"#,
+        r#"{"id":-1,"op":"get"}"#,
+        r#"{"id":1.5,"op":"get"}"#,
+        r#"{"id":null}"#,
+        r#"[{"id":1}]"#,
+        r#"{"id":1"#,
+        "",
+        "7",
+    ] {
+        assert_eq!(request_id(frame), None, "{frame}");
+    }
+}

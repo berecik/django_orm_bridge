@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::protocol::{Answer, Closing, Hello, Op, PROTOCOL, Request, Response, Welcome};
-use super::transport::Transport;
+use super::transport::{Transport, TransportError};
 use crate::model::BridgeModel;
 use crate::query::{Query, RawQuery, Value};
 use crate::secret::with_secrets;
@@ -117,6 +117,8 @@ struct State {
     welcomed: bool,
     /// Why the connection closed; every later call fails with it.
     closed: Option<StoreError>,
+    /// The close frame the peer ended the connection with, if the transport saw one.
+    closed_with: Option<TransportError>,
     handles: usize,
 }
 
@@ -247,6 +249,27 @@ impl RemoteStore {
     /// How long a call waits for its answer.
     pub fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    /// The close frame the server ended the connection with, as an error that carries its code
+    /// and reason ([`TransportError::close_code`], [`TransportError::close_reason`]): a session
+    /// the service ended with a code of its own (4401, say) is told from a network loss.
+    ///
+    /// `None` while the connection is open, and when it ended without a close frame (the network
+    /// failed, the peer vanished) or on a transport that does not report one
+    /// ([`Transport::closed_with`]: `remote::tokio` and `remote::web` do). The calls fail with
+    /// [`StoreError::Unavailable`] either way, with the same texts as before; ask here why.
+    ///
+    /// ```ignore
+    /// if let Err(StoreError::Unavailable(_)) = store.count(Query::<Book>::all()).await {
+    ///     match store.closed_with().and_then(|closed| closed.close_code()) {
+    ///         Some(4401) => sign_in_again(),
+    ///         _ => reconnect_later(),
+    ///     }
+    /// }
+    /// ```
+    pub fn closed_with(&self) -> Option<TransportError> {
+        self.shared.lock().closed_with.clone()
     }
 
     /// How many calls wait for an answer now.
@@ -414,7 +437,7 @@ impl Drop for CloseOnDrop {
 }
 
 enum Event {
-    Message(Result<Option<String>, super::transport::TransportError>),
+    Message(Result<Option<String>, TransportError>),
     Send,
     Done,
 }
@@ -477,16 +500,32 @@ async fn drive<T: Transport>(
             Event::Send => continue,
             Event::Message(Ok(Some(text))) => text,
             Event::Message(Ok(None)) => {
+                // with what, if the transport saw a close frame
+                shared.lock().closed_with = transport.closed_with();
                 return Err(unavailable("the server closed the connection"));
             }
             Event::Message(Err(e)) => {
+                // a transport of the application's may give the close frame as its error
+                if e.close_code().is_some() {
+                    shared.lock().closed_with = Some(e.clone());
+                }
                 return Err(unavailable(format!("the connection failed: {e}")));
             }
         };
-        if welcomed {
-            answered(shared, &text)?;
+        let read_as = if welcomed {
+            answered(shared, &text)
         } else {
-            greeted(&schema, &text)?;
+            greeted(&schema, &text)
+        };
+        if let Err(error) = read_as {
+            // the server's closing message: its close frame follows; read on to it, so that the
+            // store can say with what the connection was closed
+            if serde_json::from_str::<Closing>(&text).is_ok() {
+                closed_after_closing(&mut transport, shared).await;
+            }
+            return Err(error);
+        }
+        if !welcomed {
             welcomed = true;
             let ready = {
                 let mut state = shared.lock();
@@ -502,6 +541,42 @@ async fn drive<T: Transport>(
         if read.is_multiple_of(YIELD_EVERY) {
             yield_now().await;
         }
+    }
+}
+
+/// How long the driver reads on after the server's closing message for the close frame that
+/// follows it (a server that sends none ends the connection at once, so nothing waits).
+const CLOSE_FRAME_WAIT: Duration = Duration::from_secs(2);
+
+/// After the server's closing message: what it still sends is read away until the connection
+/// ends, and the close frame it ended with is kept ([`RemoteStore::closed_with`]).
+async fn closed_after_closing<T: Transport>(transport: &mut T, shared: &Shared) {
+    let ended = {
+        let mut timer = pin!(Timer::new(CLOSE_FRAME_WAIT));
+        let mut read = pin!(async {
+            loop {
+                match transport.recv().await {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => return None,
+                    Err(error) => return Some(error),
+                }
+            }
+        });
+        poll_fn(|cx| {
+            if let Poll::Ready(ended) = read.as_mut().poll(cx) {
+                return Poll::Ready(Some(ended));
+            }
+            timer.as_mut().poll(cx).map(|()| None)
+        })
+        .await
+    };
+    let closed = match ended {
+        Some(None) => transport.closed_with(),
+        Some(Some(error)) => Some(error).filter(|e| e.close_code().is_some()),
+        None => None,
+    };
+    if closed.is_some() {
+        shared.lock().closed_with = closed;
     }
 }
 
@@ -663,160 +738,205 @@ fn refuse_secrets<M: BridgeModel, T: Serialize>(
     )))
 }
 
+// Each method gives a boxed future: a caller holds a pointer, not the call's whole state (the
+// request, the timer, a row), so an async function with many calls stays small, and fits a
+// default stack in a debug build, which keeps a slot for every call. One allocation per call,
+// beside a message over the network.
 impl Store for RemoteStore {
-    async fn get<M: BridgeModel>(&self, pk: M::Pk) -> Result<Option<M>, StoreError> {
-        let pk = encode(M::LABEL, &pk)?;
-        let op = Op::Get {
-            model: M::LABEL.to_owned(),
-            pk,
-        };
-        match self.call(op).await? {
-            Answer::Row(row) => row.map(|r| decode(M::LABEL, r)).transpose(),
-            other => Err(unexpected("get", &other)),
-        }
+    fn get<M: BridgeModel>(
+        &self,
+        pk: M::Pk,
+    ) -> impl Future<Output = Result<Option<M>, StoreError>> + MaybeSend {
+        Box::pin(async move {
+            let pk = encode(M::LABEL, &pk)?;
+            let op = Op::Get {
+                model: M::LABEL.to_owned(),
+                pk,
+            };
+            match self.call(op).await? {
+                Answer::Row(row) => row.map(|r| decode(M::LABEL, r)).transpose(),
+                other => Err(unexpected("get", &other)),
+            }
+        })
     }
 
-    async fn list<M: BridgeModel>(&self, query: Query<M>) -> Result<Vec<M>, StoreError> {
-        let op = Op::List {
-            model: M::LABEL.to_owned(),
-            query: query_of(query)?,
-        };
-        match self.call(op).await? {
-            Answer::Rows(rows) => rows.into_iter().map(|r| decode(M::LABEL, r)).collect(),
-            other => Err(unexpected("list", &other)),
-        }
+    fn list<M: BridgeModel>(
+        &self,
+        query: Query<M>,
+    ) -> impl Future<Output = Result<Vec<M>, StoreError>> + MaybeSend {
+        Box::pin(async move {
+            let op = Op::List {
+                model: M::LABEL.to_owned(),
+                query: query_of(query)?,
+            };
+            match self.call(op).await? {
+                Answer::Rows(rows) => rows.into_iter().map(|r| decode(M::LABEL, r)).collect(),
+                other => Err(unexpected("list", &other)),
+            }
+        })
     }
 
-    async fn count<M: BridgeModel>(&self, query: Query<M>) -> Result<u64, StoreError> {
-        let op = Op::Count {
-            model: M::LABEL.to_owned(),
-            query: query_of(query)?,
-        };
-        match self.call(op).await? {
-            Answer::Count(n) => Ok(n),
-            other => Err(unexpected("count", &other)),
-        }
+    fn count<M: BridgeModel>(
+        &self,
+        query: Query<M>,
+    ) -> impl Future<Output = Result<u64, StoreError>> + MaybeSend {
+        Box::pin(async move {
+            let op = Op::Count {
+                model: M::LABEL.to_owned(),
+                query: query_of(query)?,
+            };
+            match self.call(op).await? {
+                Answer::Count(n) => Ok(n),
+                other => Err(unexpected("count", &other)),
+            }
+        })
     }
 
-    async fn insert<M: BridgeModel>(&self, new: M::New) -> Result<M, StoreError> {
-        // its `New` either carries the secret, which never leaves, or lacks it, which every store
-        // refuses: both refused here
-        let secrets: Vec<&str> = M::FIELDS
-            .iter()
-            .filter(|f| f.secret)
-            .map(|f| f.name)
-            .collect();
-        if !secrets.is_empty() {
-            return Err(StoreError::Refused(format!(
-                "{}.{}: a model with a secret field cannot be inserted through a remote store (the secret never leaves the process); insert it in the service",
-                M::LABEL,
-                secrets.join(", ")
-            )));
-        }
-        let op = Op::Insert {
-            model: M::LABEL.to_owned(),
-            new: encode(M::LABEL, &new)?,
-        };
-        match self.call(op).await? {
-            Answer::Row(Some(row)) => decode(M::LABEL, row),
-            Answer::Row(None) => Err(written_unreadable(M::LABEL)),
-            other => Err(unexpected("insert", &other)),
-        }
+    fn insert<M: BridgeModel>(
+        &self,
+        new: M::New,
+    ) -> impl Future<Output = Result<M, StoreError>> + MaybeSend {
+        Box::pin(async move {
+            // its `New` either carries the secret, which never leaves, or lacks it, which every store
+            // refuses: both refused here
+            let secrets: Vec<&str> = M::FIELDS
+                .iter()
+                .filter(|f| f.secret)
+                .map(|f| f.name)
+                .collect();
+            if !secrets.is_empty() {
+                return Err(StoreError::Refused(format!(
+                    "{}.{}: a model with a secret field cannot be inserted through a remote store (the secret never leaves the process); insert it in the service",
+                    M::LABEL,
+                    secrets.join(", ")
+                )));
+            }
+            let op = Op::Insert {
+                model: M::LABEL.to_owned(),
+                new: encode(M::LABEL, &new)?,
+            };
+            match self.call(op).await? {
+                Answer::Row(Some(row)) => decode(M::LABEL, row),
+                Answer::Row(None) => Err(written_unreadable(M::LABEL)),
+                other => Err(unexpected("insert", &other)),
+            }
+        })
     }
 
-    async fn update<M: BridgeModel>(
+    fn update<M: BridgeModel>(
         &self,
         pk: M::Pk,
         changes: M::Changes,
-    ) -> Result<M, StoreError> {
-        refuse_secrets::<M, _>(&changes, "change", true)?;
-        let op = Op::Update {
-            model: M::LABEL.to_owned(),
-            pk: encode(M::LABEL, &pk)?,
-            changes: encode(M::LABEL, &changes)?,
-        };
-        match self.call(op).await? {
-            Answer::Row(Some(row)) => decode(M::LABEL, row),
-            Answer::Row(None) => Err(written_unreadable(M::LABEL)),
-            other => Err(unexpected("update", &other)),
-        }
+    ) -> impl Future<Output = Result<M, StoreError>> + MaybeSend {
+        Box::pin(async move {
+            refuse_secrets::<M, _>(&changes, "change", true)?;
+            let op = Op::Update {
+                model: M::LABEL.to_owned(),
+                pk: encode(M::LABEL, &pk)?,
+                changes: encode(M::LABEL, &changes)?,
+            };
+            match self.call(op).await? {
+                Answer::Row(Some(row)) => decode(M::LABEL, row),
+                Answer::Row(None) => Err(written_unreadable(M::LABEL)),
+                other => Err(unexpected("update", &other)),
+            }
+        })
     }
 
-    async fn save<M: BridgeModel>(&self, row: M) -> Result<M, StoreError> {
-        refuse_secrets::<M, _>(&row, "save", false)?;
-        let op = Op::Save {
-            model: M::LABEL.to_owned(),
-            row: encode(M::LABEL, &row)?,
-        };
-        match self.call(op).await? {
-            Answer::Row(Some(row)) => decode(M::LABEL, row),
-            Answer::Row(None) => Err(written_unreadable(M::LABEL)),
-            other => Err(unexpected("save", &other)),
-        }
+    fn save<M: BridgeModel>(
+        &self,
+        row: M,
+    ) -> impl Future<Output = Result<M, StoreError>> + MaybeSend {
+        Box::pin(async move {
+            refuse_secrets::<M, _>(&row, "save", false)?;
+            let op = Op::Save {
+                model: M::LABEL.to_owned(),
+                row: encode(M::LABEL, &row)?,
+            };
+            match self.call(op).await? {
+                Answer::Row(Some(row)) => decode(M::LABEL, row),
+                Answer::Row(None) => Err(written_unreadable(M::LABEL)),
+                other => Err(unexpected("save", &other)),
+            }
+        })
     }
 
-    async fn delete<M: BridgeModel>(&self, pk: M::Pk) -> Result<Deleted, StoreError> {
-        let op = Op::Delete {
-            model: M::LABEL.to_owned(),
-            pk: encode(M::LABEL, &pk)?,
-        };
-        match self.call(op).await? {
-            Answer::Deleted(deleted) => Ok(deleted),
-            other => Err(unexpected("delete", &other)),
-        }
+    fn delete<M: BridgeModel>(
+        &self,
+        pk: M::Pk,
+    ) -> impl Future<Output = Result<Deleted, StoreError>> + MaybeSend {
+        Box::pin(async move {
+            let op = Op::Delete {
+                model: M::LABEL.to_owned(),
+                pk: encode(M::LABEL, &pk)?,
+            };
+            match self.call(op).await? {
+                Answer::Deleted(deleted) => Ok(deleted),
+                other => Err(unexpected("delete", &other)),
+            }
+        })
     }
 
-    async fn expression_values<M: BridgeModel>(
+    fn expression_values<M: BridgeModel>(
         &self,
         name: &str,
         pks: Vec<M::Pk>,
-    ) -> Result<Vec<(M::Pk, Value)>, StoreError> {
-        let op = Op::ExpressionValues {
-            model: M::LABEL.to_owned(),
-            name: name.to_owned(),
-            pks: pks
-                .iter()
-                .map(|pk| encode(M::LABEL, pk))
-                .collect::<Result<_, _>>()?,
-        };
-        match self.call(op).await? {
-            Answer::Values(values) => values
-                .into_iter()
-                .map(|(pk, value)| Ok((decode(M::LABEL, pk)?, value)))
-                .collect(),
-            other => Err(unexpected("expression_values", &other)),
-        }
+    ) -> impl Future<Output = Result<Vec<(M::Pk, Value)>, StoreError>> + MaybeSend {
+        Box::pin(async move {
+            let op = Op::ExpressionValues {
+                model: M::LABEL.to_owned(),
+                name: name.to_owned(),
+                pks: pks
+                    .iter()
+                    .map(|pk| encode(M::LABEL, pk))
+                    .collect::<Result<_, _>>()?,
+            };
+            match self.call(op).await? {
+                Answer::Values(values) => values
+                    .into_iter()
+                    .map(|(pk, value)| Ok((decode(M::LABEL, pk)?, value)))
+                    .collect(),
+                other => Err(unexpected("expression_values", &other)),
+            }
+        })
     }
 
-    async fn update_where<M: BridgeModel>(
+    fn update_where<M: BridgeModel>(
         &self,
         query: Query<M>,
         changes: M::Changes,
-    ) -> Result<u64, StoreError> {
-        unsliced(&query, UPDATE_SLICED)?;
-        let query = query_of(query)?;
-        refuse_secrets::<M, _>(&changes, "change", true)?;
-        let op = Op::UpdateWhere {
-            model: M::LABEL.to_owned(),
-            query,
-            changes: encode(M::LABEL, &changes)?,
-        };
-        match self.call(op).await? {
-            Answer::Count(n) => Ok(n),
-            other => Err(unexpected("update_where", &other)),
-        }
+    ) -> impl Future<Output = Result<u64, StoreError>> + MaybeSend {
+        Box::pin(async move {
+            unsliced(&query, UPDATE_SLICED)?;
+            let query = query_of(query)?;
+            refuse_secrets::<M, _>(&changes, "change", true)?;
+            let op = Op::UpdateWhere {
+                model: M::LABEL.to_owned(),
+                query,
+                changes: encode(M::LABEL, &changes)?,
+            };
+            match self.call(op).await? {
+                Answer::Count(n) => Ok(n),
+                other => Err(unexpected("update_where", &other)),
+            }
+        })
     }
 
-    async fn delete_where<M: BridgeModel>(&self, query: Query<M>) -> Result<Deleted, StoreError> {
-        unsliced(&query, DELETE_SLICED)?;
-        let op = Op::DeleteWhere {
-            model: M::LABEL.to_owned(),
-            query: query_of(query)?,
-        };
-        match self.call(op).await? {
-            Answer::Deleted(deleted) => Ok(deleted),
-            other => Err(unexpected("delete_where", &other)),
-        }
+    fn delete_where<M: BridgeModel>(
+        &self,
+        query: Query<M>,
+    ) -> impl Future<Output = Result<Deleted, StoreError>> + MaybeSend {
+        Box::pin(async move {
+            unsliced(&query, DELETE_SLICED)?;
+            let op = Op::DeleteWhere {
+                model: M::LABEL.to_owned(),
+                query: query_of(query)?,
+            };
+            match self.call(op).await? {
+                Answer::Deleted(deleted) => Ok(deleted),
+                other => Err(unexpected("delete_where", &other)),
+            }
+        })
     }
 }
 

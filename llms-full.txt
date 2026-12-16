@@ -200,7 +200,10 @@ a `RemoteStore` connected to a service that serves the same models
 - **Three stores** under one contract, tested against Django's own answers:
   [docs/stores.md](docs/stores.md).
 - **The data API** (feature `remote`): a front's `RemoteStore`, the service's `serve`, a `Policy`
-  that allows nothing by default, protocol 1 over a WebSocket: [docs/remote.md](docs/remote.md);
+  that allows nothing by default, protocol 1 over a WebSocket (on Tokio, and in the browser with
+  the caller's token as a subprotocol; the close code of a session the service ended reaches the
+  front, `RemoteStore::closed_with`): [docs/remote.md](docs/remote.md), its known gaps in
+  [docs/roadmap.md](docs/roadmap.md);
   the three layers of an application and what is written once in each:
   [docs/layers.md](docs/layers.md).
 - **Django's write-time behaviour** (defaults, `auto_now`, `on_delete`) with SeaORM:
@@ -895,8 +898,9 @@ through the accessors; one that should run on other implementations too uses the
 
 **The metadata**: `Model` implements `django_orm_bridge::BridgeModel`: `LABEL`
 (`"shop.Product"`), `TABLE`, `PK` (the key's field name), `FIELDS` (each field's name, column,
-`FieldKind`, nullability, whether it is secret and Django's `max_length` when the field has one,
-`FieldMeta::max_length`, for a front's forms; in the struct's order), `RELATIONS` (each forward, reverse and
+`FieldKind`, nullability, whether it is secret, Django's `max_length` when the field has one,
+`FieldMeta::max_length`, for a front's forms, and whether Django sets it on a write,
+`FieldMeta::auto_now` and `FieldMeta::auto_now_add`, since 0.5.1; in the struct's order), `RELATIONS` (each forward, reverse and
 many-to-many relation: its kind, target label, the fields and columns it matches, and for a
 many-to-many the through table and its two columns), `EXPRESSIONS` (the `@expression` members),
 `ORDERING` (`Meta.ordering`, see [queries.md](queries.md#metaordering)), `META` (all of these in
@@ -2221,6 +2225,24 @@ The `query` kind carries a `QueryError` by its fields, a field's kind as its tex
 A response whose answer does not read as the model's fails that one call with `Backend` (naming
 the kind of value, never the value); the connection stays.
 
+**A `null` for a field that is not nullable** (in the `changes` of an `update` or an
+`update_where`, in the `new` of an `insert`, in the `row` of a `save`) is refused, `bad_json`
+naming the model and the field (``"what":"Changes: null for `title`, which is not nullable"``),
+and nothing is written. It is never read as "not given": a field not given is left out, which is
+what a typed client sends. (0.5.0 answered such an `update` with `ok` and the row unchanged.)
+Where `null` means something it is not refused:
+
+- **the JSON value `null` of a JSON field** (a `JSONField()` that is not nullable holds it as any
+  other JSON value): a row with `"meta":null` is saved, and reads back the same. In `Changes` and
+  in `New` the generated types still read it as "not given", as in 0.5.0 (the update changes
+  nothing, the insert takes the store's default): to set a JSON field to the JSON `null`, `save`
+  the row;
+- a field of a type the project maps itself (`FieldKind::Other`), whose JSON form may be `null`;
+- a key the database assigns, where `null` asks for the next one.
+
+A float that is not finite has no JSON form (`serde_json` writes `null`): it is refused like any
+`null` for a float column, where 0.5.0 answered such `Changes` with `ok` and wrote nothing.
+
 ## The policy
 
 `Policy<C>` says what a caller may do. `C` is what the application knows about the caller of a
@@ -2374,7 +2396,8 @@ as stored:
   row) and after.
 - **save**: whether it updates or inserts is decided in the unit, on the row locked
   (`SELECT ... FOR UPDATE` on `SeaOrmStore`): a stored row within the update rule is updated (its
-  read-only and set-on-insert fields unchanged); otherwise, where the caller may choose the key
+  read-only and set-on-insert fields unchanged; a read-only `auto_now` or `auto_now_add` field
+  ignored, below); otherwise, where the caller may choose the key
   (above), a new key is inserted, under the insert rule, by an `INSERT`, so a row committed with
   that key meanwhile is a conflict, never overwritten. A key taken by a row outside the update
   rule is refused: a key the caller chooses can tell whether it is taken, as a unique constraint
@@ -2393,6 +2416,17 @@ which `RemoteStore` reports as `StoreError::NotShown` (the write was made: do no
 counts only the changed rows the caller may read (0 when the changes change nothing, as Django's
 `update()` answers).
 - **delete**, **delete_where**: below.
+
+**A read-only field the store sets itself** (Django's `auto_now` and `auto_now_add`:
+`FieldMeta::auto_now`, `FieldMeta::auto_now_add`, written by the generator since 0.5.1) is
+ignored in a `save` onto a stored row: whatever the row says of it, the store is given the stored
+value, and sets an `auto_now` one as on any save. So a row read before another writer's update,
+which carries the `updated` it was read with, is saved (the last write wins, as Django's
+`save()`), where 0.5.0 refused it as `"<label>.updated: not allowed"`. Accept or refuse still
+tells nothing of a stored value: for such a field the answer does not depend on the value at all,
+and every other read-only field is compared as before. Naming such a field in `Changes` is a
+write of it and is refused as any read-only field's; a crate generated by 0.5.0 has no such
+metadata and behaves as 0.5.0 until it is generated again.
 
 A failed check undoes the whole unit and answers `"<label>: not allowed"`. A row outside the
 update or delete rule is answered as a missing one after the same store calls as a missing row.
@@ -2425,7 +2459,7 @@ listed and checked, and refuses a sliced query itself.
 |---|---|---|
 | `Limits::in_flight`: requests carried out at once on a connection, with the answers the peer has not taken yet | 32 | `serve` reads no more messages until an answer is taken: the transport's buffer fills and the client waits (back-pressure). Nothing is refused. The requests already started run to their end meanwhile: no unit waits on the peer |
 | `Limits::send_timeout`: how long an answer waits for the peer to take it | 30 s | the connection is closed (`ServeError::SendTimeout`); its requests still running are cancelled and rolled back |
-| `Limits::message_bytes`: the largest message | 1 MiB | `serve` sends `{"closing":"a message of <n> bytes is over the limit of <m>"}` and closes the connection |
+| `Limits::message_bytes`: the largest message | 1 MiB | `serve` sends `{"closing":"a message of <n> bytes is over the limit of <m>"}` and closes the connection with the close code 1009 and the same reason (`Transport::close_with`); the client's call fails with the reason in its text, and `RemoteStore::closed_with()` is 1009 (the driver reads on to the close frame, for at most 2 s) |
 | `Limits::relation_steps`: relation steps in one request, the policy's narrowings included | 16 | refused before any store call (`QueryError::TooLarge`) |
 | `Limits::hello_timeout`: how long `serve` waits for the hello | 30 s | `closing`, and the connection is closed (`ServeError::Timeout`) |
 | `Limits::idle_timeout`: a connection with no message and no request running | none | `closing`, and the connection is closed (`ServeError::Timeout`) |
@@ -2443,7 +2477,10 @@ whole (`fn(&ErrorEvent)`: the connection's number in this process, the request's
 hold a driver's text and row values, so log it and never send it to a client. `remote::tokio::accept_with(stream, limits)` bounds WebSocket frames at
 twice `message_bytes`, so a message a little over the limit reaches `serve` (which closes with the
 reason) and a much larger one is refused by the WebSocket before it is read whole. Pass the same
-limits to both. A request that does not parse is answered `refused` when it has an id; without
+limits to both. Either way the peer is told in a close frame (1009, and 1003 for a binary frame)
+and the connection ends by the closing handshake, not by a reset: the transport reads the rest of
+a refused frame away (at most 16 MiB, for at most 5 seconds: `remote::tokio::DRAIN_BYTES`,
+`CLOSE_WAIT`) so that a peer still sending can read the close frame; a longer frame is dropped. A request that does not parse is answered `refused` when it has an id; without
 one, the connection is closed with `closing`.
 
 ## The security rules
@@ -2483,16 +2520,84 @@ one, the connection is closed with `closing`.
   (`HTTP error: 401 Unauthorized`), before any `RemoteStore` exists;
 - ends the connection when the session ends (expiry, logout, a changed password) by dropping
   the `serve` future (aborting its task, or a `select!` with the session's end). The client's
-  calls then fail with `StoreError::Unavailable`, and its next `connect` gets the 401.
+  calls then fail with `StoreError::Unavailable`, and its next `connect` gets the 401. To say
+  why, close the WebSocket with a code of the application's own (4000 to 4999; 4401, say):
+  `serve` owns the transport, so give it one that ends with the session (below).
 
 There is no `StoreError` for "not authenticated" in 0.5. A front tells "logged out" from "the
-network is down" by connecting again: a 401 on the upgrade is the first, a connection error the
-second.
+network is down" by the close code, when the service sends one: after a call failed with
+`Unavailable`, `store.closed_with()` is the close frame the service ended the connection with
+(`close_code()`, `close_reason()`), and `None` when the connection was lost without one. Or by
+connecting again: a 401 on the upgrade is the first, a connection error the second.
+
+<!-- from: rust/examples/browser.rs -->
+```rust
+    /// Why the store's calls fail with `Unavailable`: the service ended the session (its own close
+    /// code, here 4401: sign in again), or the connection was lost (open a new store later).
+    pub fn session_ended(store: &RemoteStore) -> bool {
+        let closed = store.closed_with();
+        closed.and_then(|closed| closed.close_code()) == Some(4401)
+    }
+```
+
+The service's side, from a test that runs it (`rust/tests/remote_websocket.rs`): a transport
+around the WebSocket whose `recv` ends when the session does, after a close frame with the code.
+`serve` then ends as when the client closed, and the front's `closed_with()` is 4401.
+
+<!-- from: rust/tests/remote_websocket.rs -->
+```rust
+/// A transport that ends when the caller's session does, and says so with a close code: `serve`
+/// owns the transport, so the session's end reaches the connection through it.
+struct UntilSessionEnds<T> {
+    inner: T,
+    /// Set to true when the session ends (logout, expiry, a changed password).
+    ended: tokio::sync::watch::Receiver<bool>,
+}
+
+impl<T: Transport> Transport for UntilSessionEnds<T> {
+    async fn send(&mut self, text: String) -> Result<(), TransportError> {
+        self.inner.send(text).await
+    }
+
+    // cancel-safe as the transport inside is: the next message, or the session's end
+    async fn recv(&mut self) -> Result<Option<String>, TransportError> {
+        let ended = async {
+            let _ = self.ended.wait_for(|ended| *ended).await;
+        };
+        tokio::select! {
+            message = self.inner.recv() => message,
+            () = ended => {
+                // the application's own code (4000 to 4999): the front signs in again
+                self.inner.close_with(4401, "session ended").await;
+                Ok(None)
+            }
+        }
+    }
+
+    async fn close(&mut self) {
+        self.inner.close().await
+    }
+
+    async fn close_with(&mut self, code: u16, reason: &str) {
+        self.inner.close_with(code, reason).await
+    }
+
+    fn closed_with(&self) -> Option<TransportError> {
+        self.inner.closed_with()
+    }
+}
+```
+
+An application that must answer a frame itself, in front of `serve` (a limit of requests per
+minute, say), reads the frame's id with `protocol::request_id(&text)`, the function `serve` uses:
+`Some(id)` is answered with a `Response` of that id, `None` cannot be answered.
 
 ## The transports
 
 A `Transport` carries text messages both ways, in order: `send(text)`, `recv() -> Option<text>`
-(`None` when the other side closed), and `close()` (default: nothing). `recv` must be
+(`None` when the other side closed), `close()` (default: nothing), `close_with(code, reason)`
+(a close frame that says why; default: `close()`) and `closed_with()` (the close frame the peer
+ended the connection with, as a `TransportError` carrying its code and reason; default: none). `recv` must be
 cancel-safe: the client's driver drops a pending `recv` to send a request, so dropping its future
 must lose no message (a channel's or a WebSocket stream's `next()` is). `transport::loopback()`
 gives two transports joined in one process, for tests and for a client and a server in one
@@ -2502,8 +2607,11 @@ program.
 
 `remote::tokio::connect(url, headers)` opens a client's WebSocket (`ws://`; for `wss://` enable a
 TLS feature of `tokio-tungstenite` in the application, `rustls-tls-webpki-roots` say, which Cargo
-unifies). `accept(stream)` and `accept_with(stream, limits)` upgrade an accepted `TcpStream` on
-the server. `WebSocket::from_stream` wraps a WebSocket the application opened itself, for
+unifies); `connect_with_protocols(url, headers, protocols)` also offers subprotocols, and the
+WebSocket's `protocol()` is the one the server selected. The server must select one of them, as
+for a browser: against a service that selects none (`accept`, any 0.5.0 service) the handshake
+fails, `SubProtocol error: Server sent no subprotocol`. `accept(stream)` and
+`accept_with(stream, limits)` upgrade an accepted `TcpStream` on the server. `WebSocket::from_stream` wraps a WebSocket the application opened itself, for
 example to read the upgrade request's headers, as the example's server does:
 
 <!-- from: examples/library/app/src/bin/server.rs -->
@@ -2536,7 +2644,13 @@ connection closed.
 
 ### The browser (feature `remote-web`, on wasm32)
 
-A browser sets no headers on a WebSocket: the caller is a cookie, or a token in the URL's query.
+A browser sets no headers on a WebSocket. The caller is a cookie (the service must then check
+the `Origin` of the upgrade request), a token in the URL's query (`remote::web::connect(url)`;
+servers and proxies log URLs), or a token among the subprotocols, the one field of the upgrade
+request a page can set: `connect_with_protocols(url, &protocols)`, and `protocol()` for the one
+the service selected. The service reads the token from `Sec-WebSocket-Protocol` and must select
+one of the offered protocols (never the token), or the browser fails the connection; the example's
+server does both. `from_socket(socket)` takes a `web_sys::WebSocket` the page made itself.
 
 <!-- from: rust/examples/browser.rs -->
 ```rust
@@ -2554,12 +2668,49 @@ A browser sets no headers on a WebSocket: the caller is a cookie, or a token in 
         });
         Ok(store)
     }
+
+    /// The same, the caller named by a token that is neither in the URL nor a cookie: offered as a
+    /// subprotocol beside the application's own (`app.v1`), which the service selects.
+    pub async fn open_as(url: &str, token: &str, schema: &str) -> Result<RemoteStore, StoreError> {
+        let offered = ["app.v1".to_owned(), format!("bearer.{token}")];
+        let transport = django_orm_bridge::remote::web::connect_with_protocols(url, &offered)
+            .await
+            .map_err(|e| StoreError::Unavailable(e.to_string()))?;
+        if transport.protocol().as_deref() != Some("app.v1") {
+            return Err(StoreError::Unavailable(
+                "not this application's service".into(),
+            ));
+        }
+        let (store, driver) = RemoteStore::connect(transport, schema).await?;
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = driver.await;
+        });
+        Ok(store)
+    }
 ```
+
+On the service, the token read from the subprotocols and one of them selected:
+
+<!-- from: examples/library/app/src/bin/server.rs -->
+```rust
+                // a browser sets no header on a WebSocket: a front there offers the subprotocols
+                // `library.v1` and `bearer.<token>`, and the server selects the first
+                let offered = header("sec-websocket-protocol").unwrap_or_default();
+                let mut offered = offered.split(',').map(str::trim);
+                let token = header("authorization")
+                    .and_then(|v| v.strip_prefix("Bearer "))
+                    .or_else(|| offered.clone().find_map(|p| p.strip_prefix("bearer.")));
+```
+
+The transport runs in a real browser in `rust/tests/web/` ([developing.md](developing.md#tests)):
+the example's models on a `RemoteStore` in headless Chrome, against the example's server.
 
 ### axum (no dependency of the crate)
 
 A server on another WebSocket library adapts it in a few lines. With axum, the adapter and the
-route, from a test that runs them (`rust/tests/remote_axum.rs`):
+route, from a test that runs them (`rust/tests/remote_axum.rs`). `close_with` and the two close
+frames in `recv` are what makes a refused frame end with a code (1009, 1003) instead of a reset;
+an adapter without them still works, as in 0.5.0.
 
 <!-- from: rust/tests/remote_axum.rs -->
 ```rust
@@ -2579,16 +2730,34 @@ impl Transport for Axum {
                 None | Some(Ok(Message::Close(_))) => return Ok(None),
                 Some(Ok(Message::Text(text))) => return Ok(Some(text.to_string())),
                 Some(Ok(Message::Binary(_))) => {
+                    self.close_with(1003, "a binary message").await;
                     return Err(TransportError::new("a binary message"));
                 }
                 Some(Ok(_)) => continue, // ping, pong
-                Some(Err(e)) => return Err(TransportError::new(e.to_string())),
+                Some(Err(e)) => {
+                    // a message over the WebSocket's own limit: the peer is told why
+                    if e.to_string().contains("too long") {
+                        self.close_with(1009, "message too large").await;
+                    }
+                    return Err(TransportError::new(e.to_string()));
+                }
             }
         }
     }
 
     async fn close(&mut self) {
         let _ = self.0.send(Message::Close(None)).await;
+    }
+
+    // a close frame with the code (`serve`: 1009 for a message over its limit), then the peer's
+    // own close, so the connection ends by the closing handshake
+    async fn close_with(&mut self, code: u16, reason: &str) {
+        let reason = reason.chars().take(100).collect::<String>().into();
+        let frame = CloseFrame { code, reason };
+        if self.0.send(Message::Close(Some(frame))).await.is_ok() {
+            let closed = async { while let Some(Ok(_)) = self.0.recv().await {} };
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), closed).await;
+        }
     }
 }
 
@@ -2634,6 +2803,41 @@ async fn data(ws: WebSocketUpgrade, headers: HeaderMap, State(app): State<Arc<Ap
 
 A call on a closed connection, a server that sent `closing`, or a refused handshake fail with
 the server's reason in the error's text.
+
+## Known limits
+
+What the first application on the data API asked for and 0.5 does not do; each changes the
+policy, the limits or the wire, so it waits for 0.6 ([roadmap.md](roadmap.md)). Until then:
+
+- **Hiding one field of a model from readers** (a nullable column of a model you do not own,
+  `auth.User.last_login`): there is no rule per field. A field is on the wire or it is secret
+  (never on the wire, and a secret may not be nullable), and `EXCLUDE_FIELDS` takes relations
+  only. Workaround: give the callers no read rule on that model and serve what they need from a
+  model of your own (a profile with the fields to show), or from an endpoint of the application.
+- **A check before each request** (the session is still valid, the caller's memberships as they
+  are now): `serve` has no hook per request and fixes the caller for the connection. Workaround:
+  do it in the `Transport` you give `serve` (its `recv` sees every frame: check the session
+  there and end the connection), and end the connection when the caller's rights change.
+- **A constraint's refusal has no kind of its own**: a check constraint the database refuses is
+  `backend`, like a broken database (a unique one is `conflict`, a foreign key `foreign_key`).
+  Workaround: validate in the front with the model's `@shared` rules before writing, and treat
+  `backend` on a write as "refused or failed"; the operator's hook (`Limits::on_error`) sees the
+  database's text.
+- **One update rule for the row before and after**: a row that left the rule through another
+  writer cannot be repaired by a caller the rule would let write it back (`does_not_exist`).
+  Workaround: make the rule the wider of the two conditions and hold the narrower one with the
+  field rules (`readonly_fields`, `set_on_insert`) or in the service.
+- **No limit of connections or of requests per caller, and no idle timeout by default**:
+  `Limits` bounds one connection. Workaround: set `Limits::idle_timeout`, count connections per
+  caller where the upgrade is accepted, and count requests in the `Transport` (answer one over
+  the rate yourself, under the id `protocol::request_id` gives).
+- **`@shared` carries no pattern or character rule** (`strip`, `lower`, `upper`, `startswith`,
+  `endswith` only). Workaround: write the rule twice (a Django validator and a `rust="native"`
+  member in the custom file) and hold the two together with a test over the same samples.
+
+Two more, of the transports: a frame of more than 16 MiB over the limit is still dropped without
+a close frame (`remote::tokio`), and a page cannot send the close codes 1003 and 1009 (a browser
+allows 1000 and 3000 to 4999 only).
 
 ====================================================================================================
 docs/writes.md
@@ -3191,10 +3395,57 @@ docs/upgrading.md
 
 # Upgrading
 
-Step-by-step upgrades from 0.4 to 0.5, from 0.3 to 0.4, from 0.2 to 0.3 and from 0.1 to 0.2: what to change in the created-once
+Step-by-step upgrades from 0.5.0 to 0.5.1, from 0.4 to 0.5, from 0.3 to 0.4, from 0.2 to 0.3 and from 0.1 to 0.2: what to change in the created-once
 files, what the tool refuses until you do, and the exact fix of each compiler error.
 
 The list of changes of each release is in [CHANGELOG.md](../CHANGELOG.md).
+
+## From 0.5.0 to 0.5.1
+
+A patch: the protocol is 1 and the schema hashes are the same, so a 0.5.0 front talks to a 0.5.1
+service and the reverse, and a crate generated by 0.5.0 builds and behaves the same on the support
+crate 0.5.1. **After upgrading to 0.5.1, regenerate once**: a project with an `auto_now` or
+`auto_now_add` field gets three or so changed lines of metadata; projects without such a field see
+no difference (every file is byte for byte what 0.5.0 wrote).
+
+1. **Install 0.5.1** (`pip install -U django-orm-bridge`) and run `cargo update -p
+   django_orm_bridge` in each crate that depends on the support crate.
+2. **Generate again.** For a model with an `auto_now` or `auto_now_add` field the generated
+   metadata now says that the store sets it (`FieldMeta::auto_now()`, `.auto_now_add()`), and a
+   `save` of the data API onto a stored row ignores such a field when the policy makes it
+   read-only ([remote.md](remote.md#writes-checked-on-the-stored-rows)). Two things follow for
+   these projects, and only for them:
+   - **`generate --check` reports the crate 0.5.0 generated as stale** (`differs:
+     src/generated/<app>/<model>.rs`) until it is generated again. A CI job that runs
+     `generate --check` with an unpinned `django-orm-bridge` goes red on the upgrade: pin the
+     version, or regenerate and commit with the upgrade.
+   - **The new code needs the support crate 0.5.1** (step 1). `generate` checks the `Cargo.lock`
+     of the crate (its own, or the nearest above it) and, when it still holds 0.5.0 from a
+     registry, stops before writing anything: ``Cargo.lock holds django_orm_bridge 0.5.0; the
+     generated code needs 0.5.1 (a model has an auto_now or auto_now_add field): run `cargo
+     update -p django_orm_bridge` where that Cargo.lock is, then generate again``, the lock named
+     by its path. A crate that takes the support crate by `path` or `git` is not checked: keep
+     it current yourself, or the build fails with `no method named auto_now found for struct
+     FieldMeta`. A dependency inherited from the workspace (`workspace = true`) is judged by
+     the workspace root's entry in `[workspace.dependencies]`: a registry requirement as the
+     crate's own, `path` or `git` not at all, and with the `note:` when the entry is not found.
+     A lock holding several releases passes when any is sufficient (the check cannot
+     tell which one the crate builds on). With no `Cargo.lock`, the files are written and a
+     `note:` says what they need. `generate --no-lock-check` skips the check, for a stop that is
+     wrong for the crate ([commands.md](commands.md)).
+3. **A client that is not this crate's** and sends `null` for a field that is not nullable (in
+   `changes`, `new` or a `row`) is now refused, `bad_json`, before anything else is looked at (an
+   `update` of a missing row with such a `null` answers `bad_json`, no longer `does_not_exist`);
+   it was answered `ok` and nothing was written. Leave the field out instead. Not refused: the
+   JSON value `null` of a JSON field, and `null` for a key the database assigns (`"id": null` for
+   a key that has a default of its own is refused: leave it out).
+4. **A typed client** sends such a `null` in one case only, a float that is not finite (it has no
+   JSON form): `Changes` with one was answered `ok` and wrote nothing, and is now refused.
+5. **A `Transport` of your own** builds unchanged. To end a refused frame with a close code
+   instead of a reset, and to give the close code to `RemoteStore::closed_with`, implement
+   `close_with` and `closed_with` ([remote.md](remote.md#the-transports)). `serve` now calls its
+   `close()` (through `close_with`'s default) after a message over the limit; 0.5.0 never called
+   it.
 
 ## Upgrading from 0.4
 
@@ -3415,6 +3666,73 @@ yours: the generator never edits them. In order:
    `django_orm_bridge::types`.
 
 ====================================================================================================
+docs/roadmap.md
+====================================================================================================
+
+# Roadmap
+
+What is known to be missing, and where it is planned. Each entry is a request from an application
+that uses the library, with what was expected; the workaround of today is in
+[remote.md](remote.md#known-limits). Nothing here is a promise of a date.
+
+## 0.6: the data API's policy, limits and wire
+
+These change the policy's interface, the limits or the protocol, so a patch release cannot carry
+them.
+
+**Rules per field for reading.** Request: keep one column of a model off the wire for some or all
+callers, a nullable column of a model the project does not own included (`auth.User.last_login`).
+Expected: a field left out of the answers by the policy (for every caller, or by a condition of
+the caller), or any field excluded at export. Today a field is either on the wire or secret, a
+secret may not be nullable, and `EXCLUDE_FIELDS` takes relations only.
+
+**A hook per request in `serve`.** Request: check the session again, and read the caller's rights
+again, before each request is carried out. Expected: a documented hook that may refuse the
+request or end the connection, or a caller built per request instead of per connection. Today the
+caller is fixed when `serve` is called, and such a check lives in the application's `Transport`.
+
+**A `constraint` kind of error.** Request: tell a write the database refused by a check
+constraint from a database that failed. Expected: a kind of its own on the wire (`constraint`,
+with the request's id and no text of the database), as `conflict` is for a unique constraint and
+`foreign_key` for a foreign key. Today it is `backend`. It adds a kind to the protocol's errors.
+
+**Update rules for the row before and after.** Request: let a caller repair a row that left the
+rule through another writer, while refusing writes that leave it. Expected: separate conditions
+for the stored row and for the row as written, or a rule that holds only afterwards, or a rule
+that sees the change. Today one condition is checked both before and after an update.
+
+**Limits of connections and of requests, and an idle timeout by default.** Request: bound what
+one caller can hold open and send. Expected: `Limits` for connections per caller and for requests
+per connection in a span of time, and a default for `Limits::idle_timeout`. Today `Limits` bounds
+one connection (requests in flight, message size, timeouts) and an idle connection lives until
+the application ends it.
+
+**Patterns in `@shared`.** Request: one rule for the characters of a title, written on the Django
+model and used by Rust. Expected: a `@shared` member that tests characters or a pattern (a
+character class, `re.fullmatch` of a subset both sides run alike). Today the accepted string
+methods are `strip`, `lower`, `upper`, `startswith` and `endswith`.
+
+## Later
+
+- A `save` that inserts treats a read-only `auto_now` field as any read-only field (a value in
+  the row is refused); only a `save` onto a stored row ignores it (0.5.1).
+- A message of more than 16 MiB over the limit is dropped without a close frame; a transport
+  that reads frames itself could refuse it at the header and still end in order.
+- A connection the client closes in order (the store dropped: a close frame) still ends with a
+  reset on the client's side, in 0.5.0 and in 0.5.1: the service ends `serve` on the close frame
+  and drops the socket without answering it. Nothing is lost (the client has left), but a proxy
+  logs a reset.
+- A connection refused for a frame it will not read is held for up to 5 seconds
+  (`remote::tokio::CLOSE_WAIT`) while the peer keeps sending or does not answer the close frame;
+  0.5.0 dropped it at once, with a reset. Bounded, with no memory held, and no longer than an idle
+  connection lives; a limit of connections (above) is what bounds a flood of them.
+- Two of the end-to-end tests can deadlock on each other (`python/tests/e2e/remote_serve.rs`: the
+  policy test keeps one transaction, and its row locks, across its requests, beside a case that
+  locks every product in key order). The library answers `conflict`, as it should, and the proof
+  then fails: the two tests should be made independent.
+- The browser proof (`rust/tests/web/`) is run by hand: the CI images have no browser.
+
+====================================================================================================
 docs/commands.md
 ====================================================================================================
 
@@ -3566,7 +3884,7 @@ $ python manage.py orm_bridge interface | head -4
 
 ```
 orm_bridge generate --target TARGET --out OUT [--crate-name CRATE_NAME] [--bridge-crate BRIDGE_CRATE]
-                    [--check] [--format {text,json}] [--database DATABASE]
+                    [--no-lock-check] [--check] [--format {text,json}] [--database DATABASE]
 ```
 
 Writes the crate of a target (today one target, `rust`: [generated-crate.md](generated-crate.md))
@@ -3630,6 +3948,34 @@ $ python manage.py orm_bridge generate --target rust --out models_rs --check --f
 ```
 
 What each kind means and what to do: [cookbook.md](cookbook.md#fix-a-failing-generate---check-in-ci).
+
+`generate` also stops before writing anything when the code it would write needs a newer patch
+release of the support crate than the crate's `Cargo.lock` holds (the lock beside the crate, or
+the nearest above it, a workspace's). In 0.5.1 that is a model with an `auto_now` or
+`auto_now_add` field on a lock at 0.5.0; the message names the lock file it judged:
+
+```sh
+$ python manage.py orm_bridge generate --target rust --out models_rs
+CommandError: /work/shop/models_rs/Cargo.lock holds django_orm_bridge 0.5.0; the generated code needs 0.5.1 (a model has an auto_now or auto_now_add field): run `cargo update -p django_orm_bridge` where that Cargo.lock is, then generate again; if this crate does not build on that entry, pass --no-lock-check (see docs/upgrading.md, From 0.5.0 to 0.5.1)
+```
+
+What is judged, and what is not:
+
+- only a release the lock takes from a registry, and only for a crate whose own `Cargo.toml`
+  asks a registry for the support crate: a crate that takes it by `path` or `git` is never
+  judged, whatever a lock above it holds;
+- a dependency inherited from the workspace (`django_orm_bridge = { workspace = true }`, or
+  `django_orm_bridge.workspace = true`) is the workspace root's: the entry of
+  `[workspace.dependencies]` in the nearest `Cargo.toml` above with a `[workspace]` table is read
+  as the crate's own would be (a registry requirement is asked of the lock; `path` or `git` is not
+  judged). When that root or its entry is not found, the files are written with the `note:`;
+- a lock that holds several releases (a workspace whose members are on different ones): the
+  check cannot tell which entry the generated crate builds on, so it passes when any of them is
+  sufficient, and stops only when none is;
+- with no `Cargo.lock` the files are written and a `note:` on stderr says what they need;
+- `--check` writes nothing and is not stopped: it lists the files as they differ;
+- `--no-lock-check` skips the check, for a stop that is wrong for the crate (a lock above it
+  that it does not build on).
 
 A file the generator would rewrite that exists without the generated header is never overwritten:
 `generate` stops before writing anything with `<file> exists and is not a generated file; move it
@@ -3882,6 +4228,7 @@ cd rust && cargo check --target wasm32-unknown-unknown --features remote
 cd rust && cargo clippy --target wasm32-unknown-unknown --features remote-web --example browser -- -D warnings
 cd rust && cargo fmt --check && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 cd rust && cargo +1.94 test --no-default-features     # the floor (rustup toolchain install 1.94)
+cd rust/tests/web && npm install && DATABASE_URL=... node run.mjs   # remote-web in a real browser (below)
 ```
 
 The data API's tests are `rust/tests/remote_*.rs`: the protocol, the client, the dispatcher, the
@@ -3891,7 +4238,24 @@ database too), a WebSocket on localhost (`remote-tokio`), the axum adapter of
 example of the policy (`remote_family.rs`), and `remote_docs.rs`, which reads `docs/remote.md` and
 checks every message on it against the protocol. `rust/examples/browser.rs` is the page's browser
 front; it builds only for wasm32. The dev-dependencies are native-only, so nothing of Tokio's
-`net` reaches a wasm32 build.
+`net` reaches a wasm32 build. The fixes of 0.5.1 each have a file: `remote_null.rs` (a `null` for
+a NOT NULL field), `remote_auto_fields.rs` (a stale row's `auto_now` fields), `remote_websocket.rs`
+(close frames and codes, subprotocols, on localhost; a 0.5.0 peer played by the WebSocket library
+read as 0.5.0's transport read it) and `remote_stack.rs` (640 calls in one async function on a
+2 MiB stack).
+
+**The browser proof** (`rust/tests/web/`, run by hand: the CI images have no browser). `run.mjs`
+builds `front/` (a crate of its own: the example's generated models on a `RemoteStore` over
+`remote::web`) for wasm32, binds it with the `wasm-bindgen` command of the release the front is
+locked to (installed on the first run into `rust/tests/web/.tools/`, nowhere else), starts the
+example's data API server on a free port and a page on another, and drives a headless browser
+through `playwright-core` (Google Chrome as installed, no browser is downloaded;
+`BROWSER_CHANNEL` or `BROWSER_PATH` for another Chromium). The page opens the WebSocket with
+subprotocols, runs a query, an insert and two refusals, sends a request over the limit and reads
+the close code 1009, is refused with a wrong token, and opens a store on a socket it made
+itself; the script compares the lines with what it expects and exits 1 otherwise. It needs the
+example's database ([its README](../examples/library/README.md): `createdb`, `migrate`,
+`loaddata library`) in `DATABASE_URL`.
 
 The test project (`python/tests/example/`) reads its database from `BRIDGE_DB_HOST`,
 `BRIDGE_DB_PORT`, `BRIDGE_DB_NAME`, `BRIDGE_DB_USER` and `BRIDGE_DB_PASSWORD`; the support crate's
@@ -3954,7 +4318,7 @@ Before tagging: set the version in `python/pyproject.toml`, `rust/Cargo.toml`,
 `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` and the skill's frontmatter; in
 `CHANGELOG.md`, date the release's heading and point its compare link at the new tag
 (`compare/vA.B.C...vX.Y.Z`); run `uv lock` in `python/` and `cargo update -p django_orm_bridge` in
-`rust/` and `examples/library/app/`.
+`rust/`, `examples/library/app/` and `rust/tests/web/front/`.
 
 Tag `vX.Y.Z` on `main`. The tag's pipeline runs every test job, then `build_package` and
 `publish_pypi`:

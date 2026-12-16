@@ -106,6 +106,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     shutil.copy(PYTHON / "tests/e2e/proof/mod.rs", crate / "tests/proof/mod.rs")
     shutil.copy(PYTHON / "tests/e2e/remote_dispatch.rs", crate / "tests/remote_dispatch.rs")
     shutil.copy(PYTHON / "tests/e2e/remote_serve.rs", crate / "tests/remote_serve.rs")
+    shutil.copy(PYTHON / "tests/e2e/remote_fixes.rs", crate / "tests/remote_fixes.rs")
     assert f'path = "{REPO / "rust"}"' in (crate / "Cargo.toml").read_text()
 
     # 1. plain: no database, no SeaORM; the serde test, and the models' interface, metadata and
@@ -117,7 +118,7 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     assert "warning" not in result.stdout, result.stdout
     ran = ran_tests(result.stdout)
     assert ran == {"serde": 1, "smoke": 0, "parity": 0, "interface": 7, "queries": 1, "manager": 2, "secrets": 6,
-                   "remote_dispatch": 0, "remote_serve": 0, **{name: 0 for name in E2E_SEAORM}}, ran
+                   "remote_dispatch": 0, "remote_serve": 0, "remote_fixes": 0, **{name: 0 for name in E2E_SEAORM}}, ran
     found = re.search(r"queries: (\d+) queries answered as Django", result.stdout)
     n_queries = len(json.loads(queries.read_text(encoding="utf-8")))
     assert found and int(found[1]) == n_queries > 80, result.stdout
@@ -159,13 +160,16 @@ def test_generated_crate_end_to_end(crate, migrated_database, tmp_path):
     # WebSocket on localhost; the members that use the database on a row fetched through it; the
     # policy on real rows (each server on a transaction rolled back)
     result = cargo(crate, "test", "--features", "seaorm,remote-tokio", "--test", "remote_serve", "--test", "parity",
+                   "--test", "remote_fixes",
                    "--", "--show-output", bridge_path=REPO / "rust", merged=True,
                    env={"DATABASE_URL": migrated_database.url, "BRIDGE_QUERIES_FILE": str(queries),
                         "BRIDGE_QUERY_ROWS_FILE": str(query_rows), "BRIDGE_PARITY_FILE": str(parity),
                         "BRIDGE_MEDIA_URL": settings.MEDIA_URL})
     assert result.returncode == 0, result.stdout
     assert "warning" not in result.stdout, result.stdout
-    assert ran_tests(result.stdout) == {"remote_serve": 6, "parity": 2}, result.stdout
+    assert ran_tests(result.stdout) == {"remote_serve": 6, "parity": 2, "remote_fixes": 1}, result.stdout
+    assert ("0.5.1: a null for a NOT NULL field refused on both stores, the JSON null of a JSON field saved; a "
+            "stale row saved, its auto fields the store's") in result.stdout, result.stdout
     assert (f"remote serve: {n_queries} queries answered as Django through RemoteStore, serve and SeaOrmStore"
             in result.stdout), result.stdout
     assert f"websocket: {n_queries} queries answered as Django over a WebSocket on localhost" in result.stdout

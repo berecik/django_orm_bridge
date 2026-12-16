@@ -146,7 +146,7 @@ $ python manage.py orm_bridge interface | head -4
 
 ```
 orm_bridge generate --target TARGET --out OUT [--crate-name CRATE_NAME] [--bridge-crate BRIDGE_CRATE]
-                    [--check] [--format {text,json}] [--database DATABASE]
+                    [--no-lock-check] [--check] [--format {text,json}] [--database DATABASE]
 ```
 
 Writes the crate of a target (today one target, `rust`: [generated-crate.md](generated-crate.md))
@@ -210,6 +210,34 @@ $ python manage.py orm_bridge generate --target rust --out models_rs --check --f
 ```
 
 What each kind means and what to do: [cookbook.md](cookbook.md#fix-a-failing-generate---check-in-ci).
+
+`generate` also stops before writing anything when the code it would write needs a newer patch
+release of the support crate than the crate's `Cargo.lock` holds (the lock beside the crate, or
+the nearest above it, a workspace's). In 0.5.1 that is a model with an `auto_now` or
+`auto_now_add` field on a lock at 0.5.0; the message names the lock file it judged:
+
+```sh
+$ python manage.py orm_bridge generate --target rust --out models_rs
+CommandError: /work/shop/models_rs/Cargo.lock holds django_orm_bridge 0.5.0; the generated code needs 0.5.1 (a model has an auto_now or auto_now_add field): run `cargo update -p django_orm_bridge` where that Cargo.lock is, then generate again; if this crate does not build on that entry, pass --no-lock-check (see docs/upgrading.md, From 0.5.0 to 0.5.1)
+```
+
+What is judged, and what is not:
+
+- only a release the lock takes from a registry, and only for a crate whose own `Cargo.toml`
+  asks a registry for the support crate: a crate that takes it by `path` or `git` is never
+  judged, whatever a lock above it holds;
+- a dependency inherited from the workspace (`django_orm_bridge = { workspace = true }`, or
+  `django_orm_bridge.workspace = true`) is the workspace root's: the entry of
+  `[workspace.dependencies]` in the nearest `Cargo.toml` above with a `[workspace]` table is read
+  as the crate's own would be (a registry requirement is asked of the lock; `path` or `git` is not
+  judged). When that root or its entry is not found, the files are written with the `note:`;
+- a lock that holds several releases (a workspace whose members are on different ones): the
+  check cannot tell which entry the generated crate builds on, so it passes when any of them is
+  sufficient, and stops only when none is;
+- with no `Cargo.lock` the files are written and a `note:` on stderr says what they need;
+- `--check` writes nothing and is not stopped: it lists the files as they differ;
+- `--no-lock-check` skips the check, for a stop that is wrong for the crate (a lock above it
+  that it does not build on).
 
 A file the generator would rewrite that exists without the generated header is never overwritten:
 `generate` stops before writing anything with `<file> exists and is not a generated file; move it

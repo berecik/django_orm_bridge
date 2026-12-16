@@ -28,6 +28,9 @@ class Rust(Target):
     def refusals(self, out) -> list[str]:
         return upgrade.refusals(out)
 
+    def support(self, out, rendered) -> tuple[list[str], list[str]]:
+        return upgrade.support(out, rendered.support)
+
     def after_write(self, out) -> list[str]:
         return upgrade.after_write(out)
 

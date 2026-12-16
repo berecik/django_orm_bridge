@@ -58,6 +58,9 @@ class Command(BaseCommand):
                          help="The Cargo dependency on the support crate django_orm_bridge, written into a new "
                               "Cargo.toml: a version string or a TOML inline table on one line, such as "
                               "'{ path = \"../rust\" }' (default: %(default)s, the release on crates.io).")
+        gen.add_argument("--no-lock-check", action="store_true",
+                         help="Do not read Cargo.lock for the support crate's release (a stop that is wrong for "
+                              "this crate: a lock above it that it does not build on).")
         gen.add_argument("--check", action="store_true",
                          help="Write nothing; exit 1 listing the files that differ, are missing or are stale, "
                               "and what Cargo.toml lacks.")
@@ -114,7 +117,8 @@ class Command(BaseCommand):
         if found.get("refused") or any(m["refused"] for m in found.get("members", [])):
             sys.exit(1)
 
-    def _generate(self, target, out, crate_name, bridge_crate, check, database, format="text", **_):
+    def _generate(self, target, out, crate_name, bridge_crate, check, database, format="text",
+                  no_lock_check=False, **_):
         out = Path(out)
         if out.exists() and not out.is_dir():
             raise CommandError(f"--out {out} is not a directory")
@@ -142,8 +146,10 @@ class Command(BaseCommand):
             if lines + refused:
                 raise CommandError("\n".join(lines + refused))
             return
-        if refused:
-            raise CommandError("\n".join(refused))
+        # and the support crate its Cargo.lock holds, when the code needs a newer patch release
+        locked, notes = ([], []) if no_lock_check else chosen.support(out, rendered)
+        if refused + locked:
+            raise CommandError("\n".join(refused + locked))
         gone = [rel for rel in generate.orphans(rendered, out) if rel.startswith(generate.CUSTOM_DIR + "/")]
         foreign = generate.foreign(rendered, out)
         try:
@@ -157,6 +163,8 @@ class Command(BaseCommand):
             self.stdout.write(f"kept: {rel} (not a generated file)")
         for warning in chosen.after_write(out):
             self.stderr.write(f"warning: {warning}")
+        for note in notes:
+            self.stderr.write(f"note: {note}")
 
     def _parity(self, out, rows, database, **_):
         if not out and not rows:

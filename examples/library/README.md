@@ -211,7 +211,8 @@ has no database and no SQL: each call is one JSON message over the WebSocket
 (`library_models/remote` and the support crate's `remote-tokio`).
 
 The server knows its caller from the token on the WebSocket's upgrade request (a fixed table:
-`lem` is the author Stanisław Lem). Its policy lets every author read the catalogue and write
+`lem` is the author Stanisław Lem): the `Authorization` header, or, for a front in a browser,
+which sets no header, a subprotocol `bearer.<token>` offered beside `library.v1`. Its policy lets every author read the catalogue and write
 their own books only:
 
 <!-- from: examples/library/app/src/bin/server.rs -->

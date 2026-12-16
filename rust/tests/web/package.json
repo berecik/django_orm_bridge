@@ -1,0 +1,12 @@
+{
+  "name": "bridge-web-proof",
+  "private": true,
+  "description": "Drives a real browser through rust/tests/web/run.mjs (the support crate's remote-web transport)",
+  "type": "module",
+  "scripts": {
+    "test": "node run.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.65.2"
+  }
+}

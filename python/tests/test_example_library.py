@@ -4,6 +4,7 @@ the PostgreSQL one against a fresh database the example's Django project migrate
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 import uuid
@@ -113,6 +114,36 @@ def test_the_committed_crate_is_what_generate_writes(example):
                     f"@expression SQL differs from Django {django.get_version()}'s")
     done = example.django(*GENERATE, "--check")
     assert done.returncode == 0, done.stdout + done.stderr
+
+
+@pytest.mark.rust
+def test_models_without_auto_fields_generate_as_0_5_0_did_on_a_lock_at_0_5_0(example, tmp_path):
+    """The committed crate is what 0.5.0 generated, and the library has no `auto_now` field: a
+    project like it, on crates.io's support crate and locked to 0.5.0, generates with 0.5.1
+    without a stop or a note, and every file is byte for byte what 0.5.0 wrote."""
+    if django.VERSION[:2] != GENERATED_WITH:
+        pytest.skip(f"the committed crate was generated with Django {GENERATED_WITH[0]}.{GENERATED_WITH[1]}")
+    crate = tmp_path / "models_rs"
+    shutil.copytree(CRATE, crate, ignore=shutil.ignore_patterns("target", "Cargo.lock"))
+    manifest = crate / "Cargo.toml"
+    text = manifest.read_text(encoding="utf-8")
+    assert 'django_orm_bridge = { path = "../../../rust" }' in text
+    manifest.write_text(text.replace('django_orm_bridge = { path = "../../../rust" }', 'django_orm_bridge = "0.5"'),
+                        encoding="utf-8")
+    (crate / "Cargo.lock").write_text(
+        'version = 4\n\n[[package]]\nname = "django_orm_bridge"\nversion = "0.5.0"\n'
+        'source = "registry+https://github.com/rust-lang/crates.io-index"\n', encoding="utf-8")
+    generated = sorted(p.relative_to(CRATE) for p in CRATE.rglob("*.rs"))
+    # every generated file made stale, so that this run writes them all
+    for rel in generated:
+        if "generated" in rel.parts:
+            (crate / rel).write_text((crate / rel).read_text(encoding="utf-8") + "// stale\n", encoding="utf-8")
+    done = example.django("orm_bridge", "generate", "--target", "rust", "--out", str(crate),
+                          "--crate-name", "library_models")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "note:" not in done.stderr and "Cargo.lock" not in done.stderr, done.stderr
+    assert generated and all((crate / rel).read_bytes() == (CRATE / rel).read_bytes() for rel in generated)
+    assert not any(b".auto_now" in (crate / rel).read_bytes() for rel in generated)
 
 
 @pytest.mark.rust
