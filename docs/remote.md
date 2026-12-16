@@ -193,8 +193,19 @@ the kind of value, never the value); the connection stays.
 `update_where`, in the `new` of an `insert`, in the `row` of a `save`) is refused, `bad_json`
 naming the model and the field (``"what":"Changes: null for `title`, which is not nullable"``),
 and nothing is written. It is never read as "not given": a field not given is left out, which is
-what a typed client sends. The one exception is a key the database assigns, where `null` asks for
-the next one. (0.5.0 answered such an `update` with `ok` and the row unchanged.)
+what a typed client sends. (0.5.0 answered such an `update` with `ok` and the row unchanged.)
+Where `null` means something it is not refused:
+
+- **the JSON value `null` of a JSON field** (a `JSONField()` that is not nullable holds it as any
+  other JSON value): a row with `"meta":null` is saved, and reads back the same. In `Changes` and
+  in `New` the generated types still read it as "not given", as in 0.5.0 (the update changes
+  nothing, the insert takes the store's default): to set a JSON field to the JSON `null`, `save`
+  the row;
+- a field of a type the project maps itself (`FieldKind::Other`), whose JSON form may be `null`;
+- a key the database assigns, where `null` asks for the next one.
+
+A float that is not finite has no JSON form (`serde_json` writes `null`): it is refused like any
+`null` for a float column, where 0.5.0 answered such `Changes` with `ok` and wrote nothing.
 
 ## The policy
 
@@ -412,7 +423,7 @@ listed and checked, and refuses a sliced query itself.
 |---|---|---|
 | `Limits::in_flight`: requests carried out at once on a connection, with the answers the peer has not taken yet | 32 | `serve` reads no more messages until an answer is taken: the transport's buffer fills and the client waits (back-pressure). Nothing is refused. The requests already started run to their end meanwhile: no unit waits on the peer |
 | `Limits::send_timeout`: how long an answer waits for the peer to take it | 30 s | the connection is closed (`ServeError::SendTimeout`); its requests still running are cancelled and rolled back |
-| `Limits::message_bytes`: the largest message | 1 MiB | `serve` sends `{"closing":"a message of <n> bytes is over the limit of <m>"}` and closes the connection with the close code 1009 and the same reason (`Transport::close_with`) |
+| `Limits::message_bytes`: the largest message | 1 MiB | `serve` sends `{"closing":"a message of <n> bytes is over the limit of <m>"}` and closes the connection with the close code 1009 and the same reason (`Transport::close_with`); the client's call fails with the reason in its text, and `RemoteStore::closed_with()` is 1009 (the driver reads on to the close frame, for at most 2 s) |
 | `Limits::relation_steps`: relation steps in one request, the policy's narrowings included | 16 | refused before any store call (`QueryError::TooLarge`) |
 | `Limits::hello_timeout`: how long `serve` waits for the hello | 30 s | `closing`, and the connection is closed (`ServeError::Timeout`) |
 | `Limits::idle_timeout`: a connection with no message and no request running | none | `closing`, and the connection is closed (`ServeError::Timeout`) |
@@ -474,8 +485,8 @@ one, the connection is closed with `closing`.
 - ends the connection when the session ends (expiry, logout, a changed password) by dropping
   the `serve` future (aborting its task, or a `select!` with the session's end). The client's
   calls then fail with `StoreError::Unavailable`, and its next `connect` gets the 401. To say
-  why, close the WebSocket with a code of the application's own (4000 to 4999; 4401, say)
-  before dropping it.
+  why, close the WebSocket with a code of the application's own (4000 to 4999; 4401, say):
+  `serve` owns the transport, so give it one that ends with the session (below).
 
 There is no `StoreError` for "not authenticated" in 0.5. A front tells "logged out" from "the
 network is down" by the close code, when the service sends one: after a call failed with
@@ -491,6 +502,54 @@ connecting again: a 401 on the upgrade is the first, a connection error the seco
         let closed = store.closed_with();
         closed.and_then(|closed| closed.close_code()) == Some(4401)
     }
+```
+
+The service's side, from a test that runs it (`rust/tests/remote_websocket.rs`): a transport
+around the WebSocket whose `recv` ends when the session does, after a close frame with the code.
+`serve` then ends as when the client closed, and the front's `closed_with()` is 4401.
+
+<!-- from: rust/tests/remote_websocket.rs -->
+```rust
+/// A transport that ends when the caller's session does, and says so with a close code: `serve`
+/// owns the transport, so the session's end reaches the connection through it.
+struct UntilSessionEnds<T> {
+    inner: T,
+    /// Set to true when the session ends (logout, expiry, a changed password).
+    ended: tokio::sync::watch::Receiver<bool>,
+}
+
+impl<T: Transport> Transport for UntilSessionEnds<T> {
+    async fn send(&mut self, text: String) -> Result<(), TransportError> {
+        self.inner.send(text).await
+    }
+
+    // cancel-safe as the transport inside is: the next message, or the session's end
+    async fn recv(&mut self) -> Result<Option<String>, TransportError> {
+        let ended = async {
+            let _ = self.ended.wait_for(|ended| *ended).await;
+        };
+        tokio::select! {
+            message = self.inner.recv() => message,
+            () = ended => {
+                // the application's own code (4000 to 4999): the front signs in again
+                self.inner.close_with(4401, "session ended").await;
+                Ok(None)
+            }
+        }
+    }
+
+    async fn close(&mut self) {
+        self.inner.close().await
+    }
+
+    async fn close_with(&mut self, code: u16, reason: &str) {
+        self.inner.close_with(code, reason).await
+    }
+
+    fn closed_with(&self) -> Option<TransportError> {
+        self.inner.closed_with()
+    }
+}
 ```
 
 An application that must answer a frame itself, in front of `serve` (a limit of requests per
@@ -513,7 +572,9 @@ program.
 `remote::tokio::connect(url, headers)` opens a client's WebSocket (`ws://`; for `wss://` enable a
 TLS feature of `tokio-tungstenite` in the application, `rustls-tls-webpki-roots` say, which Cargo
 unifies); `connect_with_protocols(url, headers, protocols)` also offers subprotocols, and the
-WebSocket's `protocol()` is the one the server selected. `accept(stream)` and
+WebSocket's `protocol()` is the one the server selected. The server must select one of them, as
+for a browser: against a service that selects none (`accept`, any 0.5.0 service) the handshake
+fails, `SubProtocol error: Server sent no subprotocol`. `accept(stream)` and
 `accept_with(stream, limits)` upgrade an accepted `TcpStream` on the server. `WebSocket::from_stream` wraps a WebSocket the application opened itself, for
 example to read the upgrade request's headers, as the example's server does:
 

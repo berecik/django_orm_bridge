@@ -211,6 +211,20 @@ $ python manage.py orm_bridge generate --target rust --out models_rs --check --f
 
 What each kind means and what to do: [cookbook.md](cookbook.md#fix-a-failing-generate---check-in-ci).
 
+`generate` also stops before writing anything when the code it would write needs a newer patch
+release of the support crate than the crate's `Cargo.lock` holds (the lock beside the crate, or
+the nearest above it; only a release from a registry is judged, never a `path` or `git`
+dependency). In 0.5.1 that is a model with an `auto_now` or `auto_now_add` field on a lock at
+0.5.0:
+
+```sh
+$ python manage.py orm_bridge generate --target rust --out models_rs
+CommandError: Cargo.lock holds django_orm_bridge 0.5.0; the generated code needs 0.5.1 (a model has an auto_now or auto_now_add field): run `cargo update -p django_orm_bridge` where that Cargo.lock is, then generate again (see docs/upgrading.md, From 0.5.0 to 0.5.1)
+```
+
+With no `Cargo.lock` the files are written and a `note:` on stderr says what they need.
+`--check` writes nothing and is not stopped: it lists the files as they differ.
+
 A file the generator would rewrite that exists without the generated header is never overwritten:
 `generate` stops before writing anything with `<file> exists and is not a generated file; move it
 away or delete it` (for example your own `tests/smoke.rs`):

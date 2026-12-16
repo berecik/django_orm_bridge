@@ -47,4 +47,12 @@ methods are `strip`, `lower`, `upper`, `startswith` and `endswith`.
   the row is refused); only a `save` onto a stored row ignores it (0.5.1).
 - A message of more than 16 MiB over the limit is dropped without a close frame; a transport
   that reads frames itself could refuse it at the header and still end in order.
+- A connection the client closes in order (the store dropped: a close frame) still ends with a
+  reset on the client's side, in 0.5.0 and in 0.5.1: the service ends `serve` on the close frame
+  and drops the socket without answering it. Nothing is lost (the client has left), but a proxy
+  logs a reset.
+- A connection refused for a frame it will not read is held for up to 5 seconds
+  (`remote::tokio::CLOSE_WAIT`) while the peer keeps sending or does not answer the close frame;
+  0.5.0 dropped it at once, with a reset. Bounded, with no memory held, and no longer than an idle
+  connection lives; a limit of connections (above) is what bounds a flood of them.
 - The browser proof (`rust/tests/web/`) is run by hand: the CI images have no browser.
